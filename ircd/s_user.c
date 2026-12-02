@@ -28,6 +28,7 @@
 #include "account_id.h"
 
 #include "s_user.h"
+#include "chathistory.h"
 #include "webpush.h"
 #include "bouncer_session.h"
 #include "bouncer_rebind_auth.h"
@@ -38,6 +39,7 @@
 #include "channel.h"
 #include "chathistory_presence.h"
 #include "class.h"
+#include "fakelag.h"
 #include "authtoken.h"
 #include "client.h"
 #include "hash.h"
@@ -50,6 +52,7 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
+#include "ircd_relay.h"
 #include "ircd_string.h"
 #include "list.h"
 #include "mark.h"
@@ -59,6 +62,7 @@
 #include "motd.h"
 #include "msg.h"
 #include "msgq.h"
+#include "nick_delay.h"
 #include "numeric.h"
 #include "numnicks.h"
 #include "parse.h"
@@ -130,6 +134,10 @@ void free_user(struct User* user)
   if (--user->refcnt == 0) {
     if (user->away)
       MyFree(user->away);
+    if (user->own_away_msg)
+      MyFree(user->own_away_msg);
+    if (user->own_away_ev)
+      MyFree(user->own_away_ev);
     if (user->opername)
       MyFree(user->opername);
     /*
@@ -224,6 +232,28 @@ struct Client *next_client(struct Client *next, const char* ch)
   return next;
 }
 
+/** A command forwarded on for another server's user (we are a hop on
+ * its way) keeps the compact msgid it arrived with: the asker's server
+ * matches the replies to the command by it, and the destination echoes
+ * the msgid of the line it receives (reply_tags()).  Without it a
+ * command over two fork hops reached its destination untagged, and its
+ * replies came back with no msgid.  Only the line being handled is
+ * relayed (its link's stash is current); send.c drops the tag toward a
+ * legacy peer, as for any line.
+ * @param[in] from The command's source, a remote user (anything else is
+ *   left alone). */
+static void hunt_relay_msgid(struct Client *from)
+{
+  struct Client *link;
+
+  if (MyConnect(from) || !IsUser(from) || !feature_bool(FEAT_P10_MESSAGE_TAGS))
+    return;
+  link = cli_from(from);
+  if (!sendcmdto_stash_is_current(link) || !cli_s2s_msgid(link)[0])
+    return;
+  sendcmdto_set_s2s_tags(cli_s2s_time_ms(link), cli_s2s_msgid(link));
+}
+
 /** Find the destination server for a command, and forward it if that is not us.
  *
  * \a server may be a nickname, server name, server mask (if \a from
@@ -245,7 +275,7 @@ int hunt_server_cmd(struct Client *from, const char *cmd, const char *tok,
                     struct Client *one, int MustBeOper, const char *pattern,
                     int server, int parc, char *parv[])
 {
-  struct Client *acptr;
+  struct Client *acptr, *asker;
   char *to;
 
   /* Assume it's me, if no server or an unregistered client */
@@ -297,32 +327,47 @@ int hunt_server_cmd(struct Client *from, const char *cmd, const char *tok,
    * unless the route heads toward the primary's own server, which
    * knows the alias (and where a primary-sourced line would be a fake
    * direction).  Replies then arrive addressed to the primary; the
-   * numeric relay mirrors them to the session's local aliases. */
+   * command is remembered below, and the numeric relay hands a reply to
+   * the connection that asked (do_numeric()). */
+  asker = from;
   if (IsBouncerAlias(from) && cli_user(from) && cli_user(from)->alias_primary) {
     struct Client *prim = cli_user(from)->alias_primary;
     if (MyUser(prim) || cli_from(prim) != cli_from(acptr))
       from = prim;
   }
 
-  /* Save label and generate compact tag for forwarded labeled commands.
-   * Must happen before sendcmdto_one which picks up the s2s overrides.
-   *
-   * Only toward an IRCv3-aware destination: the label is correlated to
-   * the reply by the compact msgid, which a legacy server neither
-   * receives (send.c gates the @A prefix on IsIRCv3Aware) nor echoes.
-   * With no possible correlation the honest outcome is the plain
-   * labeled ACK now and untagged numerics when they arrive. */
-  if (MyConnect(from) && cli_label(from)[0] &&
-      feature_bool(FEAT_CAP_labeled_response) &&
-      CapActive(from, CAP_LABELEDRESP) && CapActive(from, CAP_BATCH) &&
-      IsIRCv3Aware(acptr)) {
+  /* Track the command for the asker's labeled-response, and arm its
+   * compact msgid -- before sendcmdto_one, which picks up the s2s
+   * overrides.  A fork server answers with the msgid, and the reply is
+   * matched to the command by it; a legacy server (send.c gates the @A
+   * prefix on IsIRCv3Aware) answers without one, and the reply is
+   * matched by what it names (fwd_label_match()).  On the way for
+   * another server's user, the command keeps the msgid it came with. */
+  if (MyConnect(asker)) {
+    /* The label, and so the entry, is the connection's that sent the
+     * command -- a bouncer device's own, though the command goes out
+     * under its primary's numeric, whichever server that primary is on:
+     * the reply comes back through this server, addressed to the primary,
+     * and is handed to the device here (do_numeric()). */
     char msgid[S2S_MSGID_BUFSIZE];
     uint64_t time_ms;
-    if (fwd_label_save(from, cmd, msgid, &time_ms)) {
+    if (fwd_label_forward(asker, NULL, cmd, acptr, parc, parv, msgid, &time_ms)
+        && feature_bool(FEAT_P10_MESSAGE_TAGS))
+      sendcmdto_set_s2s_tags(time_ms, msgid);
+  } else if (asker != from && MyUser(from)) {
+    /* Another server's device, whose command we send on under its
+     * primary's numeric -- our user's.  The reply will come here addressed
+     * to the primary: the primary's entry remembers which device it is
+     * for, and the reply is sent on to it. */
+    char msgid[S2S_MSGID_BUFSIZE];
+    uint64_t time_ms;
+    if (fwd_label_forward(from, asker, cmd, acptr, parc, parv, msgid, &time_ms)) {
       if (feature_bool(FEAT_P10_MESSAGE_TAGS))
         sendcmdto_set_s2s_tags(time_ms, msgid);
-    }
-  }
+    } else
+      hunt_relay_msgid(asker);
+  } else
+    hunt_relay_msgid(asker);
 
   sendcmdto_one(from, cmd, tok, acptr, pattern, parv[1], parv[2], parv[3],
                 parv[4], parv[5], parv[6], parv[7], parv[8]);
@@ -355,7 +400,7 @@ int hunt_server_prio_cmd(struct Client *from, const char *cmd, const char *tok,
 			 const char *pattern, int server, int parc,
 			 char *parv[])
 {
-  struct Client *acptr;
+  struct Client *acptr, *asker;
   char *to;
 
   /* Assume it's me, if no server or an unregistered client */
@@ -399,26 +444,42 @@ int hunt_server_prio_cmd(struct Client *from, const char *cmd, const char *tok,
    * unless the route heads toward the primary's own server, which
    * knows the alias (and where a primary-sourced line would be a fake
    * direction).  Replies then arrive addressed to the primary; the
-   * numeric relay mirrors them to the session's local aliases. */
+   * command is remembered below, and the numeric relay hands a reply to
+   * the connection that asked (do_numeric()). */
+  asker = from;
   if (IsBouncerAlias(from) && cli_user(from) && cli_user(from)->alias_primary) {
     struct Client *prim = cli_user(from)->alias_primary;
     if (MyUser(prim) || cli_from(prim) != cli_from(acptr))
       from = prim;
   }
 
-  /* Save label and generate compact tag for forwarded labeled commands.
-   * IRCv3-aware destinations only -- see hunt_server_cmd. */
-  if (MyConnect(from) && cli_label(from)[0] &&
-      feature_bool(FEAT_CAP_labeled_response) &&
-      CapActive(from, CAP_LABELEDRESP) && CapActive(from, CAP_BATCH) &&
-      IsIRCv3Aware(acptr)) {
+  /* Labeled-response tracking and the compact msgid -- see
+   * hunt_server_cmd. */
+  if (MyConnect(asker)) {
+    /* The label, and so the entry, is the connection's that sent the
+     * command -- a bouncer device's own, though the command goes out
+     * under its primary's numeric, whichever server that primary is on:
+     * the reply comes back through this server, addressed to the primary,
+     * and is handed to the device here (do_numeric()). */
     char msgid[S2S_MSGID_BUFSIZE];
     uint64_t time_ms;
-    if (fwd_label_save(from, cmd, msgid, &time_ms)) {
+    if (fwd_label_forward(asker, NULL, cmd, acptr, parc, parv, msgid, &time_ms)
+        && feature_bool(FEAT_P10_MESSAGE_TAGS))
+      sendcmdto_set_s2s_tags(time_ms, msgid);
+  } else if (asker != from && MyUser(from)) {
+    /* Another server's device, whose command we send on under its
+     * primary's numeric -- our user's.  The reply will come here addressed
+     * to the primary: the primary's entry remembers which device it is
+     * for, and the reply is sent on to it. */
+    char msgid[S2S_MSGID_BUFSIZE];
+    uint64_t time_ms;
+    if (fwd_label_forward(from, asker, cmd, acptr, parc, parv, msgid, &time_ms)) {
       if (feature_bool(FEAT_P10_MESSAGE_TAGS))
         sendcmdto_set_s2s_tags(time_ms, msgid);
-    }
-  }
+    } else
+      hunt_relay_msgid(asker);
+  } else
+    hunt_relay_msgid(asker);
 
   sendcmdto_prio_one(from, cmd, tok, acptr, pattern, parv[1], parv[2], parv[3],
 		     parv[4], parv[5], parv[6], parv[7], parv[8]);
@@ -551,6 +612,8 @@ int register_user(struct Client *cptr, struct Client *sptr)
   char             ip_base64[25];
   struct Shun*     ashun = NULL;
   int              res = 0;
+  int              catchup = 0;      /* start the catch-up replay at the end */
+  time_t           catchup_since = 0;
   struct SHostConf* sconf = NULL;
   struct Channel*  chptr;
   struct BouncerSession* auto_session = NULL;
@@ -718,8 +781,8 @@ int register_user(struct Client *cptr, struct Client *sptr)
         revive_target = NULL;
       }
       /* Never a revive into another identity (ruling W3-T12c-2b-f1b): a
-       * session whose primary's account changed under it (an OAUTHBEARER
-       * re-auth) is listed under this account with a primary of another;
+       * session whose primary's account changed under it (a services
+       * rename, AC M) is listed under this account with a primary of another;
        * the chooser in bounce_auto_resume() below lets this login register
        * in no session then. */
       if (revive_target && revive_target->hs_client
@@ -735,6 +798,11 @@ int register_user(struct Client *cptr, struct Client *sptr)
         revive_target = NULL;
       }
 
+      /* Did the reviving socket say AWAY before registration -- present
+       * included (draft/pre-away; mu_away stamps every one)?  Read before
+       * the revive moves it onto the ghost and the socket's client goes. */
+      int pre_away_said = cli_connect(sptr)
+                          && con_pre_away_ms(cli_connect(sptr)) != 0;
       int revived = revive_target ? bounce_revive(revive_target, sptr) : -1;
 
       /* The event engine would not take this connection's socket for the
@@ -770,8 +838,22 @@ int register_user(struct Client *cptr, struct Client *sptr)
         if (IsSASLComplete(sptr) && IsIPChecked(ghost))
           IPcheck_login_refund(ghost, cli_user(ghost)->account);
 
+        /* labeled-response: the registration line is answered on the
+         * ghost, which now has the socket -- the mirror of the fresh
+         * path's batch.  The label was the temp's (its Connection); it
+         * goes with the line's answer. */
+        ircd_strncpy(cli_label(ghost), cli_label(sptr), sizeof(cli_label(ghost)));
+        cli_label_responded(ghost) = cli_label_responded(sptr);
+
+        /* draft/metadata-2: what the reviving connection wrote to itself
+         * before registration (before-connect) goes with it: merged into
+         * the account at the burst below, as the session's SET. */
+        metadata_prereg_move(ghost, sptr);
+
         /* Free the temp client (no network messages) */
         bounce_free_temp_client(sptr);
+
+        labeled_batch_start(ghost);
 
         /* Send welcome sequence to the revived ghost.
          * Note: We can't use the normal register_user flow because
@@ -810,28 +892,18 @@ int register_user(struct Client *cptr, struct Client *sptr)
         if (CapActive(ghost, CAP_DRAFT_PERSISTENCE) && IsAccount(ghost))
           persistence_send_status(ghost);
 
-        motd_signon(ghost);
-        /* Post-registration fakelag credit: modern clients burst init
-         * commands (MONITOR, METADATA SUB, WHO, MODE...) right after 001;
-         * the default ~10s cli_since headroom covers only ~5 of them.
-         * A credit the first charges absorb (fakelag_charge()) -- every
-         * command is still CHARGED (credit, not exemption), the one-shot
-         * grace just raises the initial burst budget; recvq byte caps still
-         * bound the wire.  Not a clock set below now: read_packet() floors
-         * the clock to the last read time and would erase that.
-   * Authenticated clients only: an anonymous connection (the
-   * drive-by/WS-flood surface) keeps the classic ~5-command burst. */
-        {
-          int grace = feature_int(FEAT_POSTREG_GRACE);
-          if (grace > 0 && IsAccount(ghost))
-            cli_lagcredit(ghost) = grace;
-        }
+        /* IRCv3 draft/metadata-2: mirror of the normal path's self-
+         * metadata batch, before the MOTD end, so a reviving client sees
+         * its persisted keys (or an empty batch) in its registration
+         * burst.  See project_bouncer_revive_alias_emit_gaps.md.  The
+         * ghost is known to the network: a before-connect write merged
+         * here goes out as the session's SET would. */
+        metadata_burst_self_to_client(ghost, MD_REG_REVIVE);
 
-        /* IRCv3 draft/metadata-2: mirror the normal-path self-metadata
-         * BATCH so a reviving client sees its persisted keys at attach
-         * time rather than waiting for an explicit METADATA SUB.  See
-         * project_bouncer_revive_alias_emit_gaps.md. */
-        metadata_burst_self_to_client(ghost);
+        motd_signon(ghost);
+        /* Post-registration fake-lag credit, and the shared-pool allowance:
+         * see fakelag_grant(). */
+        fakelag_grant(ghost);
 
         /* Notify client if their nick changed (ghost had different nick) */
         if (ircd_strcmp(original_nick, cli_name(ghost)) != 0) {
@@ -845,15 +917,27 @@ int register_user(struct Client *cptr, struct Client *sptr)
         /* The reviving socket's pre-registration AWAY (draft/pre-away),
          * carried over by bounce_revive(); applied here as the fresh
          * path does after the MOTD.  Through away_apply() so the
-         * session re-aggregates and the channels get away-notify. */
-        if (con_pre_away(cli_connect(ghost)))
+         * session re-aggregates and the channels get away-notify.  A
+         * declared present (AWAY with no text) is an explicit action too
+         * and is decided (W3 Task 16 fix round 3, item 4). */
+        if (pre_away_said || con_pre_away(cli_connect(ghost)))
           away_apply(ghost, ghost,
-                     con_pre_away(cli_connect(ghost)) == 2
-                       ? (char *)"*" : con_pre_away_msg(cli_connect(ghost)),
+                     con_pre_away(cli_connect(ghost)) == 2 ? (char *)"*"
+                     : con_pre_away(cli_connect(ghost)) == 1
+                       ? con_pre_away_msg(cli_connect(ghost)) : NULL,
                      0);
 
         /* Replay channel state */
         bounce_send_channel_state(ghost);
+
+        /* The line's answer ends here: its labeled batch (and anything
+         * nested in it) closes, and its label is done with -- parse_client()
+         * does neither for a CPTR_KILLED line.  The catch-up replay comes
+         * after, outside it. */
+        batch_end_line(ghost);
+        send_labeled_ack(ghost);
+        cli_label(ghost)[0] = '\0';
+        cli_label_responded(ghost) = 0;
 
         /* Async auto-replay missed messages for legacy clients,
          * unless the user has disabled it via PERSISTENCE REPLAY SET
@@ -878,7 +962,13 @@ int register_user(struct Client *cptr, struct Client *sptr)
      * N token; other servers learn about it through BX C. */
     if ((auto_resumed == BOUNCE_RESUME_ALIAS_REMOTE
          || auto_resumed == BOUNCE_RESUME_ALIAS_LOCAL) && auto_session) {
-      int alias_result = bounce_setup_local_alias(sptr, auto_session);
+      int alias_result;
+
+      /* The registration line's labeled batch is opened inside the alias
+       * setup, once nothing in it can fail (before its IPcheck notice),
+       * and ended there before its catch-up replay: a setup that fails
+       * below has sent nothing, and its exit leaves no batch open. */
+      alias_result = bounce_setup_local_alias(sptr, auto_session);
       if (alias_result == 0)
         return 0;  /* Alias setup complete — client is alive */
       /* Alias setup failed for an account with a live primary already
@@ -943,10 +1033,10 @@ int register_user(struct Client *cptr, struct Client *sptr)
       int again = bounce_is_draining_registration(sptr);
       if (bounce_defer_registration(sptr) == 0) {
         register_user_unwind(sptr, pre_status, pre_handler, !again);
-        if (!again)
-          sendrawto_one(sptr,
-                        "NOTICE * :*** Bouncer: waiting for peer session "
-                        "announcement to settle before registering");
+        if (!again)   /* the registration line's answer: its label */
+          sendrawto_one_answer(sptr,
+                               "NOTICE * :*** Bouncer: waiting for peer session "
+                               "announcement to settle before registering");
         return 0;
       }
       /* defer failed (OOM?) — fall through to create as best-effort */
@@ -1020,6 +1110,18 @@ int register_user(struct Client *cptr, struct Client *sptr)
                   ? cli_user(sptr)->account : "<none>");
       return exit_client(cptr, sptr, &me, "Registration failed: no nickname");
     }
+
+    /* labeled-response: the line that completed registration (CAP END,
+     * NICK or USER, with a label) is answered by everything from here on
+     * -- the shun notice, 001 ... the MOTD, the channel state -- many
+     * lines: one labeled batch, opened right after the last early return
+     * and closed by parse_client() when the line is done (or before the
+     * catch-up replay below, which is not the line's answer).  Batches the
+     * burst opens (metadata, authtoken, persistence) nest in it.  Nothing
+     * is opened when registration completes later (DNS, ident, iauth): no
+     * line is being answered then.  Mirrored on the bouncer fast paths
+     * (the revive below, bounce_setup_local_alias()). */
+    labeled_batch_start(sptr);
 
     if ((ashun = shun_lookup(sptr, 0))) {
        sendto_opmask_butone_global(&me, SNO_GLINE, "Shun active for %s%s",
@@ -1102,28 +1204,20 @@ int register_user(struct Client *cptr, struct Client *sptr)
     if (CapActive(sptr, CAP_DRAFT_PERSISTENCE) && IsAccount(sptr))
       persistence_send_status(sptr);
 
-    motd_signon(sptr);
-    /* Post-registration fakelag credit: modern clients burst init
-     * commands (MONITOR, METADATA SUB, WHO, MODE...) right after 001;
-     * the default ~10s cli_since headroom covers only ~5 of them.
-     * A credit the first charges absorb (fakelag_charge()) -- every
-     * command is still CHARGED (credit, not exemption), the one-shot
-     * grace just raises the initial burst budget; recvq byte caps still
-     * bound the wire.  Not a clock set below now: read_packet() floors
-     * the clock to the last read time and would erase that.
-   * Authenticated clients only: an anonymous connection (the
-   * drive-by/WS-flood surface) keeps the classic ~5-command burst. */
-    {
-      int grace = feature_int(FEAT_POSTREG_GRACE);
-      if (grace > 0 && IsAccount(sptr))
-        cli_lagcredit(sptr) = grace;
-    }
+    /* IRCv3 draft/metadata-2: the client's own metadata, in a metadata
+     * batch with its nick as target (empty when it has none), "as part of
+     * the registration burst, i.e. before RPL_ENDOFMOTD or ERR_NOMOTD".
+     * The account's rows were loaded above (metadata_load_account(), at
+     * the top), and what the client wrote before registration is merged
+     * into them here when it is logged in (metadata_registration_check():
+     * before the N below, so silently for this client).  Mirrored on both
+     * bouncer fast paths (invariant #4). */
+    metadata_burst_self_to_client(sptr, MD_REG_FRESH);
 
-    /* IRCv3 draft/metadata-2: burst client's own metadata after registration.
-     * Spec requires METADATA commands in a metadata batch with target param.
-     * Same helper is invoked from the bouncer-revive and alias-setup fast
-     * paths so all three registration tails stay in sync. */
-    metadata_burst_self_to_client(sptr);
+    motd_signon(sptr);
+    /* Post-registration fake-lag credit, and the shared-pool allowance:
+     * see fakelag_grant(). */
+    fakelag_grant(sptr);
 
     if (cli_snomask(sptr) & SNO_NOISY)
       set_snomask(sptr, cli_snomask(sptr) & SNO_NOISY, SNO_ADD);
@@ -1148,11 +1242,16 @@ int register_user(struct Client *cptr, struct Client *sptr)
         bounce_send_channel_state(sptr);
 
       /* Async auto-replay for legacy clients (no chathistory CAP),
-       * unless the user has disabled it via PERSISTENCE REPLAY. */
+       * unless the user has disabled it via PERSISTENCE REPLAY.  Started
+       * at the end of the registration, after the labeled batch of the
+       * line ends: the replay is not that line's answer, and a page that
+       * pauses on the sendQ would outlive the batch. */
       if ((!CapOwnHas(sptr, CAP_DRAFT_CHATHISTORY)
            || cli_attach_cursor(sptr)[0])
-          && persistence_replay_enabled_for(sptr))
-        replay_start_catchup(sptr, saved_since_time, 0);
+          && persistence_replay_enabled_for(sptr)) {
+        catchup = 1;
+        catchup_since = saved_since_time;
+      }
     }
   }
   else {
@@ -1284,6 +1383,13 @@ int register_user(struct Client *cptr, struct Client *sptr)
                  ? (char *)"*" : con_pre_away_msg(cli_connect(sptr)),
                0);
 
+  /* draft/metadata-2: the keys a metadata-aware client set before
+   * registration (kept by the registration check in the welcome block
+   * above, held in its memory until now) go to the network here, after
+   * the N for the same reason as the AWAY above. */
+  if (MyUser(sptr))
+    metadata_announce_registered(sptr);
+
   clear_privs(sptr);
 
   /* Send user mode to client */
@@ -1388,6 +1494,11 @@ int register_user(struct Client *cptr, struct Client *sptr)
   if (!IsBouncerAlias(sptr))
     check_status_watch(sptr, RPL_LOGON);
 
+  if (catchup) {
+    labeled_batch_end(sptr);
+    replay_start_catchup(sptr, catchup_since, 0);
+  }
+
   return 0;
 }
 
@@ -1437,6 +1548,109 @@ static const struct UserMode {
 /** Nasty global buffer used for communications with umode_str() and others. */
 static char umodeBuf[BUFSIZE];
 
+/** Whether the session user is told of a refusal of its bouncer device's
+ * nick request (437/438/433/432 and the NICKDELAY bounce NICK).  0 (the
+ * owner's default for single writer): only the device that asked is told
+ * -- the user did not ask.  1: the user is told as well, as before. */
+#define NICK_REFUSAL_TELLS_PRIMARY 0
+
+/** Tell the server a bouncer device's nick request came from what the
+ * session user's nick now is, after this server -- the primary's, the one
+ * authority for it -- accepted or refused the request.
+ *
+ * The device's server renamed the user before asking (m_nick()), and so
+ * did every server on its side that the rename reached; all of them are in
+ * @a cptr's direction.  A refusal (a ban, NICKDELAY) sends the current nick
+ * back, a correction; an acceptance sends the new one: a no-op where it
+ * already matches, and the tie-breaker when the primary's own rename
+ * crossed the device's on the link.  It is a plain N from the user, a nick
+ * change every server, stock ones too, applies.  It carries a msgid and
+ * time of its own: where it changes the nick it is a new event (the
+ * request's msgid is already stored on the device's side).
+ * @param[in] cptr The server link the request came from.
+ * @param[in] sptr The session user, ours.
+ */
+static void nick_request_answer(struct Client *cptr, struct Client *sptr)
+{
+  char msgid[64];
+
+  if (!MyUser(sptr) || !IsServer(cptr))
+    return;
+  if (feature_bool(FEAT_MSGID)) {
+    generate_msgid(msgid, sizeof(msgid));
+    sendcmdto_set_s2s_tags(history_event_time_ms(NULL), msgid);
+  }
+  sendcmdto_one(sptr, CMD_NICK, cptr, "%s %Tu", cli_name(sptr),
+                cli_lastnick(sptr));
+  /* sendcmdto_set_s2s_tags() also armed the client-facing event time;
+   * no client line belongs to this event here. */
+  sendcmdto_set_client_msgid(NULL);
+}
+
+/** Send a refusal of a nick change to the bouncer device that asked for
+ * it, as well as to the user: a device of ours, or another server's
+ * device whose request reached us over an IRCv3-aware link (a numeric
+ * addressed to a device's numeric means nothing to a legacy server).
+ * @param[in] device The device that asked, or NULL.
+ * @param[in] reply The numeric.
+ * @param[in] arg Its argument (a channel name, or the nick asked for).
+ * @param[in] secs ERR_NICKTOOFAST's wait; unused otherwise.
+ */
+static void nick_refusal_to_device(struct Client *device, int reply,
+                                   const char *arg, time_t secs)
+{
+  if (!device || !IsUser(device)
+      || !(MyConnect(device) || IsIRCv3Aware(cli_from(device))))
+    return;
+  if (reply == ERR_NICKTOOFAST)
+    send_reply(device, reply, arg, secs);
+  else
+    send_reply(device, reply, arg);
+}
+
+/** Refuse a nick change another server's bouncer device asked its session
+ * user, our client, for, before set_nick_name()'s own checks: the nick is
+ * held here by someone else (433, nick_change_meets() says
+ * NICK_MEET_REFUSE), juped here (433), or not a valid nick here (432).
+ * As a ban or NICKDELAY refuses it: the user and the device that asked
+ * are told, the user keeps its nick, nobody is killed, and a device's
+ * server that renamed already (an alias-numeric N, @a cptr a link) is
+ * answered with the user's nick (the correction).  A BX W request
+ * (@a cptr is &me) renamed nothing and needs no answer.
+ * @param[in] cptr The server link the request came from, or &me.
+ * @param[in] sptr The session user, ours.
+ * @param[in] device The device that asked, or NULL.
+ * @param[in] reply ERR_NICKNAMEINUSE or ERR_ERRONEUSNICKNAME.
+ * @param[in] nick The nick asked for.
+ * @return Zero.
+ */
+/** The NICK event set_nick_name_event() armed (empty: none). */
+static char nick_event_msgid[64] = "";
+static uint64_t nick_event_ms = 0;
+
+/** See s_user.h. */
+void set_nick_name_event(const char *msgid, uint64_t time_ms)
+{
+  if (msgid && msgid[0]) {
+    ircd_strncpy(nick_event_msgid, msgid, sizeof(nick_event_msgid));
+    nick_event_ms = time_ms;
+  } else {
+    nick_event_msgid[0] = '\0';
+    nick_event_ms = 0;
+  }
+}
+
+int set_nick_name_refused(struct Client *cptr, struct Client *sptr,
+                          struct Client *device, int reply,
+                          const char *nick)
+{
+  if (!device || NICK_REFUSAL_TELLS_PRIMARY)
+    send_reply(sptr, reply, nick);
+  nick_refusal_to_device(device, reply, nick, 0);
+  nick_request_answer(cptr, sptr);
+  return 0;
+}
+
 /** Try to set a user's nickname.
  * If \a sptr is a server, the client is being introduced for the first time.
  * @param[in] cptr Client to set nickname.
@@ -1450,6 +1664,26 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
                   const char* nick, int parc, char* parv[],
                   int svsnick)
 {
+  return set_nick_name_device(cptr, sptr, NULL, nick, parc, parv, svsnick);
+}
+
+/** set_nick_name() for a nick change a bouncer device asked its session
+ * user for.
+ * @param[in] device The device whose NICK this is, when it is another
+ * server's (ms_nick() rewrote its request to our primary, and @a cptr is
+ * the link it came over).  A device of ours is @a cptr itself and is found
+ * without it (m_nick() rewrote its request to the primary, here or not).
+ */
+int set_nick_name_device(struct Client* cptr, struct Client* sptr,
+                         struct Client* device, const char* nick,
+                         int parc, char* parv[], int svsnick)
+{
+  /* The device that asked: given, or our connection the NICK came from
+   * when the rename is its primary's (cptr == sptr for the user's own
+   * NICK, and for SVSNICK). */
+  if (!device && cptr != sptr && MyUser(cptr))
+    device = cptr;
+
   if (IsServer(sptr)) {
 
     /*
@@ -1505,7 +1739,11 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
       struct Membership *member;
       if ((channel_name = find_no_nickchange_channel(sptr))
           && !IsXtraOp(sptr) && !svsnick) {
-        return send_reply(sptr, ERR_BANNICKCHANGE, channel_name);
+        if (!device || NICK_REFUSAL_TELLS_PRIMARY)
+          send_reply(sptr, ERR_BANNICKCHANGE, channel_name);
+        nick_refusal_to_device(device, ERR_BANNICKCHANGE, channel_name, 0);
+        nick_request_answer(cptr, sptr);
+        return 0;
       }
       /*
        * Refuse nick change if the last nick change was less
@@ -1520,33 +1758,47 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
        * an alias-source NICK was rewritten to its local primary (see
        * m_nick.c:401), or under SVSNICK / oper-forced rename paths.
        */
-      {
-        int nick_delay = feature_int(FEAT_NICKDELAY);
-        if (nick_delay > 0 && CurrentTime < cli_nextnick(sptr))
-        {
-          cli_nextnick(sptr) += 2;
+      if (nick_delay_refuses(&cli_nextnick(sptr), CurrentTime,
+                             feature_int(FEAT_NICKDELAY))) {
+        if (!device || NICK_REFUSAL_TELLS_PRIMARY) {
           send_reply(sptr, ERR_NICKTOOFAST, parv[1],
                      cli_nextnick(sptr) - CurrentTime);
           /* Send error message */
           sendcmdto_one(sptr, CMD_NICK, sptr, "%s", cli_name(sptr));
           /* bounce NICK to user */
-          return 0;                /* ignore nick change! */
         }
-        else if (nick_delay > 0) {
-          /* Limit total to 1 change per NICKDELAY seconds: */
-          cli_nextnick(sptr) += nick_delay;
-          /* However allow _maximal_ 1 extra consecutive nick change: */
-          if (cli_nextnick(sptr) < CurrentTime)
-            cli_nextnick(sptr) = CurrentTime;
-        }
+        nick_refusal_to_device(device, ERR_NICKTOOFAST, parv[1],
+                               cli_nextnick(sptr) - CurrentTime);
+        /* The bounce NICK goes to the device that asked, when it is ours
+         * (a NICK line cannot be sent to another server's client). */
+        if (device && MyUser(device))
+          sendcmdto_one(device, CMD_NICK, device, "%s", cli_name(device));
+        nick_request_answer(cptr, sptr);
+        return 0;                /* ignore nick change! */
       }
       /* Invalidate all bans against the user so we check them again */
       for (member = (cli_user(sptr))->channel; member;
 	   member = member->next_channel) {
         ClearBanValid(member);
         ClearBanValidNick(member);
+        ClearBanValidQuiet(member);
         ClearExceptValid(member);
         ClearExceptValidNick(member);
+        ClearExceptValidQuiet(member);
+      }
+    }
+    else if (device && MyUser(device)) {
+      /* A device of ours asks for its primary's rename, and the primary is
+       * on another server, which judges it (bans, its own NICKDELAY) and
+       * answers (nick_request_answer()).  The device's own connection
+       * still has a NICKDELAY here -- its own, never the primary's: the
+       * primary's Connection on this server is its link's. */
+      if (nick_delay_refuses(&cli_nextnick(device), CurrentTime,
+                             feature_int(FEAT_NICKDELAY))) {
+        send_reply(device, ERR_NICKTOOFAST, parv[1],
+                   cli_nextnick(device) - CurrentTime);
+        sendcmdto_one(device, CMD_NICK, device, "%s", cli_name(device));
+        return 0;
       }
     }
     /*
@@ -1564,6 +1816,11 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
     {
     int case_only_change = IsUser(sptr) && (ircd_strcmp(cli_name(sptr), nick) == 0);
     if (IsUser(sptr)) {
+      /* The event's msgid and time: the live NICK, the stored rows, the
+       * relay and the device pass below all carry them. */
+      char nick_msgid[64] = "";
+      uint64_t nick_ms;
+
       /* Notify exit user — skip for case-only nick changes (same nick per
        * RFC1459) and for aliases (which share the primary's nick; the
        * primary's own NICK handling fires the LOGOFF for this nick). */
@@ -1572,7 +1829,6 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
 
       /* Generate msgid for NICK change so clients get @msgid tag */
       {
-        char nick_msgid[64] = "";
         /* The event's ONE msgid and time, from one source.  A remote
          * nick change reuses the tags its NICK line carried (cptr's
          * stash), so all servers share one id -- but only while cptr's
@@ -1580,32 +1836,52 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
          * the target user as cptr, and its stash is the target's link's
          * last line, wherever the SVSNICK came from: another event,
          * whose msgid and time the NICK went out and was stored under.
-         * Without such a source, mint, as for a local change. */
-        struct Client *tag_src = (!MyUser(sptr)
+         * Without such a source, mint, as for a local change.  Our own
+         * user renamed from a link is another server's bouncer device's
+         * request (ms_nick()): the device's server stored and relayed it
+         * under the tags it sent, so this side does too. */
+        struct Client *tag_src = ((!MyUser(sptr) || IsServer(cptr))
                                   && sendcmdto_stash_is_current(cptr)
                                   && cli_s2s_msgid(cptr)[0]) ? cptr : NULL;
-        uint64_t nick_ms;
 
-        if (feature_bool(FEAT_MSGID)) {
-          if (tag_src)
-            ircd_strncpy(nick_msgid, cli_s2s_msgid(tag_src), sizeof(nick_msgid));
-          else
-            generate_msgid(nick_msgid, sizeof(nick_msgid));
+        /* An armed event (set_nick_name_event(): SVSNICK) wins: its
+         * caller chose it from the SVSNICK line, or minted it to send on
+         * the SVSNICK it relays. */
+        if (nick_event_msgid[0] && feature_bool(FEAT_MSGID)) {
+          ircd_strncpy(nick_msgid, nick_event_msgid, sizeof(nick_msgid));
+          nick_ms = nick_event_ms ? nick_event_ms : history_event_time_ms(NULL);
+        } else {
+          if (feature_bool(FEAT_MSGID)) {
+            if (tag_src)
+              ircd_strncpy(nick_msgid, cli_s2s_msgid(tag_src), sizeof(nick_msgid));
+            else
+              generate_msgid(nick_msgid, sizeof(nick_msgid));
+          }
+          /* After any mint: the origin's tag time for a reused msgid, the
+           * mint time for a minted one.  The live NICK, the stored rows
+           * and the relay all carry it. */
+          nick_ms = history_event_time_ms(tag_src);
         }
-        /* After any mint: the origin's tag time for a reused msgid, the
-         * mint time for a minted one.  The live NICK, the stored rows
-         * and the relay all carry it. */
-        nick_ms = history_event_time_ms(tag_src);
+        set_nick_name_event(NULL, 0);
         if (feature_bool(FEAT_MSGID))
           sendcmdto_set_client_event(nick_msgid, nick_ms);
 
         /* If sender has a labeled-response label, send them a labeled NICK
-         * echo first, then skip them in the broadcast to other members. */
+         * echo first, then skip them in the broadcast to other members.
+         * The user's own bouncer devices here are left to the device pass
+         * below, which tells each of them once, in a channel or not (a
+         * device is a member of its primary's channels, and was told
+         * twice). */
         if (MyConnect(sptr) && cli_label(sptr)[0]
             && feature_bool(FEAT_CAP_labeled_response)
-            && CapActive(sptr, CAP_LABELEDRESP)) {
+            && LabeledResponseInUse(sptr)) {
           sendcmdto_one_tags(sptr, CMD_NICK, sptr, ":%s", nick);
-          sendcmdto_common_channels_butone(sptr, CMD_NICK, sptr, ":%s", nick);
+          if (IsAccount(sptr))
+            sendcmdto_common_channels_but_devices(sptr, CMD_NICK, sptr, ":%s", nick);
+          else
+            sendcmdto_common_channels_butone(sptr, CMD_NICK, sptr, ":%s", nick);
+        } else if (IsAccount(sptr)) {
+          sendcmdto_common_channels_but_devices(sptr, CMD_NICK, NULL, ":%s", nick);
         } else {
           sendcmdto_common_channels_butone(sptr, CMD_NICK, NULL, ":%s", nick);
         }
@@ -1637,6 +1913,12 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
           for (chan = cli_user(sptr)->channel; chan; chan = chan->next_channel) {
             if (chan->channel->mode.exmode & EXMODE_NOSTORAGE)
               continue;
+            /* The storage gate every channel row passes (W5 Task 13), per
+             * channel: our own user's NICK is ours; a remote one is stored
+             * only where a member of ours is in the channel; and the
+             * CHATHISTORY_REQUIRE_AUTH rule. */
+            if (!channel_store_wanted(chan->channel, MyUser(sptr)))
+              continue;
             history_store_message(nick_msgid, timestamp, chan->channel->chname,
                                   NULL, old_sender, account, HISTORY_NICK,
                                   nick, NULL, owner);
@@ -1654,6 +1936,14 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
       }
       }
       add_history(sptr, 1);
+      /* Another server's device asked for another server's user (we are
+       * a middle server on a route without BX W, its server renamed
+       * already): toward the primary the line keeps the device's
+       * numeric, so the primary's server judges it as a device's request
+       * (under the primary's numeric it is dropped there as a fake
+       * direction); elsewhere the primary's. */
+      if (device && !MyConnect(device) && !MyUser(sptr))
+        sendcmdto_set_alias_source(device);
       sendcmdto_serv_butone(sptr, CMD_NICK, cptr, "%s %Tu", nick,
                             cli_lastnick(sptr));
 
@@ -1679,10 +1969,15 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
        *      the primary's home-server BX N triggered when it
        *      processes our NICK relay.  Either way, our local aliases
        *      need their cli_name updated here.
-       * Aliases are not in the nick hash, so no hRemClient/hAddClient. */
+       * Aliases are not in the nick hash, so no hRemClient/hAddClient.
+       * This is each local device's one NICK line (the channel walk above
+       * skipped them), with the event's msgid and time, and the label of
+       * the device whose own NICK this answers. */
       if (IsAccount(sptr) && IsUser(sptr)) {
         struct AccountSessions *as_sib =
             bounce_find_by_account(cli_user(sptr)->account);
+        if (nick_msgid[0])
+          sendcmdto_set_client_event(nick_msgid, nick_ms);
         if (as_sib) {
           struct BouncerSession *sib_session;
           for (sib_session = as_sib->as_sessions; sib_session;
@@ -1701,13 +1996,31 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
                  * though the server's cli_name is already up to date —
                  * violating the lockstep invariant from the alias's POV
                  * (bouncer-design-intent.md §"Nick lockstep invariant"). */
-                sendcmdto_one(sib_alias, CMD_NICK, sib_alias, ":%s", nick);
-                ircd_strncpy(cli_name(sib_alias), nick, NICKLEN);
+                sendcmdto_one_event(sib_alias, CMD_NICK, sib_alias,
+                                    sib_alias == device, ":%s", nick);
+                /* Its own request (BX W) for this nick is answered: a
+                 * return of it can no longer be applied. */
+                if (cli_nickask_ts(sib_alias)
+                    && 0 == strcmp(cli_nickask(sib_alias), nick))
+                  cli_nickask_ts(sib_alias) = 0;
+                ircd_strncpy(cli_name(sib_alias), nick, NICKLEN + 1);
+                cli_name(sib_alias)[NICKLEN] = '\0';
+              } else if (sib_alias && IsBouncerAlias(sib_alias)
+                         && cli_alias_primary(sib_alias) == sptr) {
+                /* Another server's device: no socket here to tell, but
+                 * its name must follow too.  A promote of it here puts
+                 * that name in our nick hash and on the wire (BX P);
+                 * left stale, the promoted user kept its old nick here
+                 * while every other server had the new one.  (The BX N
+                 * handler does the same on the other servers; BX N is
+                 * never sent back to the primary's own server.) */
+                ircd_strncpy(cli_name(sib_alias), nick, NICKLEN + 1);
                 cli_name(sib_alias)[NICKLEN] = '\0';
               }
             }
           }
         }
+        sendcmdto_set_client_msgid(NULL);
       }
     }
     else
@@ -1730,12 +2043,33 @@ int set_nick_name(struct Client* cptr, struct Client* sptr,
       hRemClient(sptr);
     strcpy(cli_name(sptr), nick);
     hAddClient(sptr);
+    /* A connection of ours renamed: any request it made as a device
+     * (BX W) is overtaken -- a late return of it must not undo this. */
+    if (MyConnect(sptr))
+      cli_nickask_ts(sptr) = 0;
+    /* A session's primary or held ghost renamed (its own NICK, an
+     * SVSNICK, a device's request): its stored record carries the nick
+     * it had when last written, and a crash-restore would bring the
+     * session back under that -- while the old nick, free now, may be
+     * taken and kept by someone else, and two ghosts then come back.
+     * Write the new one now, not at the next persist tick: a crash
+     * inside the tick's window was that case.  A failed write leaves it
+     * to the tick; a session with no holder here writes nothing. */
+    {
+      struct BouncerSession *nick_sess = bounce_session_of_primary(sptr);
+
+      if (nick_sess && nick_sess->hs_client == sptr)
+        bounce_session_persist_now(nick_sess, 0);
+    }
 
     /* Notify change nick local/remote user — skip for case-only changes
      * and for aliases (shared primary nick — see RPL_LOGOFF site above). */
     if (!case_only_change && !IsBouncerAlias(sptr))
       check_status_watch(sptr, RPL_LOGON);
     } /* end case_only_change scope */
+
+    /* A device's request from another server: the answer goes back. */
+    nick_request_answer(cptr, sptr);
   }
   else {
     /* Local client setting NICK the first time */
@@ -1881,6 +2215,7 @@ int whisper(struct Client* source, const char* nick, const char* channel,
   struct Client*     dest;
   struct Channel*    chptr;
   struct Membership* membership;
+  char               cutbuf[BUFSIZE];
 
   assert(0 != source);
   assert(0 != nick);
@@ -1931,7 +2266,15 @@ int whisper(struct Client* source, const char* nick, const char* channel,
     send_reply(source, ERR_PRIVDEAF, cli_name(dest), (is_notice) ? "CNOTICE" : "CPRIVMSG", cli_name(dest));
     return 0;
   }
-          
+
+  /* The recipient gets ":nick!user@host PRIVMSG|NOTICE <their nick> :" --
+   * the channel parameter is gone -- so cut the text to that line once,
+   * here (relay_cut_text), not per recipient at output.  Not for a
+   * service (ChanServ sits in channels): it reads the P10 line, whole. */
+  if (!IsServiceClient(dest))
+    text = relay_cut_text(source, is_notice ? MSG_NOTICE : MSG_PRIVATE,
+                          strlen(cli_name(dest)), 0, text, cutbuf, sizeof(cutbuf));
+
   if (is_notice)
     sendcmdto_one(source, CMD_NOTICE, dest, "%C :%s", dest, text);
   else
@@ -1969,6 +2312,133 @@ void send_umode_out(struct Client *cptr, struct Client *sptr,
 }
 
 
+/** send_umode_out() for a mode change a local device (alias) made to its
+ * session's primary on ANOTHER server.
+ *
+ * The line used to go to every link under the primary's numeric.  The
+ * primary's own server drops a line for its user that arrives from another
+ * server (a wrong direction), so it never learned the change: it told
+ * nobody behind it, the primary's socket was not told, and a -o left that
+ * server, the legacy servers behind it and X3 holding an oper.
+ *
+ * Toward the primary's server the line now goes under the DEVICE's numeric,
+ * the carrier /OPER on a device already uses (m_mode.c, "Alias->primary
+ * mode sync"): that server applies it to its user as a server's mode
+ * change, tells the socket and its own devices, and announces it under the
+ * primary's numeric to every link.  The other links are told here, under
+ * the primary's numeric, as before.  The user rules (no self +o, the +p
+ * rule) were applied by this server, where the device typed the command.
+ *
+ * @param[in] device  The local device that changed the mode.
+ * @param[in] primary Its session's primary, another server's user.
+ * @param[in] old     The primary's flags before the change.
+ * @param[in] prop    If non-zero, also include FLAG_OPER. */
+static void send_umode_out_device(struct Client *device, struct Client *primary,
+                                  struct Flags *old, int prop)
+{
+  struct Client *toward = cli_from(primary);
+  struct Client *acptr;
+  int i;
+
+  send_umode(NULL, primary, old, prop ? SEND_UMODES : SEND_UMODES_BUT_OPER);
+
+  for (i = HighestFd; i >= 0; i--)
+  {
+    if (!(acptr = LocalClientArray[i]) || !IsServer(acptr) || !*umodeBuf)
+      continue;
+    sendcmdto_one(acptr == toward ? device : primary, CMD_MODE, acptr,
+                  "%s %s", cli_name(primary), umodeBuf);
+  }
+  send_umode(device, primary, old, ALL_UMODES);
+}
+
+
+/** The first half of telling the network about an /OPER on a device, for a
+ * primary that is ANOTHER server's user: the device's own mode line, under
+ * the device's numeric, toward that server only.  It applies the line to
+ * its user and takes the device's privilege list for it (m_mode.c).
+ *
+ * Sent BEFORE the session sync, as it always was: the sync sends the
+ * session's notice mask (BX K) to the primary's server, and a mask that
+ * arrives before the +o is cut down to a non-oper's there and kept so.
+ *
+ * @param[in] device     The local device that opered.
+ * @param[in] primary    Its session's primary.
+ * @param[in] device_old The device's flags before the grant. */
+void send_umode_out_device_toward_primary(struct Client *device,
+                                          struct Client *primary,
+                                          struct Flags *device_old)
+{
+  struct Client *toward;
+  int global = (IsOper(device) && HasPriv(device, PRIV_PROPAGATE)) ? 1 : 0;
+
+  if (MyConnect(primary))
+    return;
+  toward = cli_from(primary);
+  if (!IsIRCv3Aware(toward))
+    return;
+  send_umode(NULL, device, device_old,
+             global ? SEND_UMODES : SEND_UMODES_BUT_OPER);
+  if (*umodeBuf)
+    sendcmdto_one(device, CMD_MODE, toward, "%s %s", cli_name(primary),
+                  umodeBuf);
+}
+
+/** Tell the network that a session's user became an oper by an /OPER on
+ * one of its devices, here: the session sync has just given @a primary
+ * (our user, or our copy of another server's) the device's oper state.
+ *
+ * Under the PRIMARY's numeric, the one every server knows: its privilege
+ * list (a global grant only), then its mode change.  The device's own
+ * mode line used to go to every link under the device's numeric, which a
+ * legacy server and X3 do not know; and a fork server that had already
+ * set +o on its copy passed on no change when the primary's server
+ * announced it -- so the legacy servers and X3 behind it never saw the
+ * oper (a device beside its primary, and a device between the primary's
+ * server and them).
+ *
+ * The link toward a primary on another server is not told here: it got the
+ * DEVICE's line before the sync (send_umode_out_device_toward_primary()),
+ * and its server tells its own side.  A local grant (+O) is no network
+ * state: no list is sent, and the mode change goes without +o.
+ *
+ * @param[in] device      The local device that opered.
+ * @param[in] primary     Its session's primary.
+ * @param[in] primary_old The primary's flags before the session sync. */
+void send_umode_out_device_oper(struct Client *device, struct Client *primary,
+                                struct Flags *primary_old)
+{
+  struct Client *toward = MyConnect(primary) ? NULL : cli_from(primary);
+  struct Client *acptr;
+  char modes[BUFSIZE];
+  /* What the DEVICE was granted decides what is announced, never what
+   * our copy of the primary happens to hold: a global grant is +o with
+   * PRIV_PROPAGATE on the connection that authenticated. */
+  int global = (IsOper(device) && HasPriv(device, PRIV_PROPAGATE)) ? 1 : 0;
+  int i;
+
+  send_umode(NULL, primary, primary_old,
+             global ? SEND_UMODES : SEND_UMODES_BUT_OPER);
+  ircd_strncpy(modes, umodeBuf, sizeof(modes));
+
+  /* A first hop that does not know devices: told as every other link. */
+  if (toward && !IsIRCv3Aware(toward))
+    toward = NULL;
+
+  for (i = HighestFd; i >= 0; i--)
+  {
+    if (!(acptr = LocalClientArray[i]) || !IsServer(acptr))
+      continue;
+    if (acptr == toward)
+      continue;   /* told already: send_umode_out_device_toward_primary() */
+    if (global)
+      client_send_privs(cli_user(primary)->server, acptr, primary);
+    if (*modes)
+      sendcmdto_one(primary, CMD_MODE, acptr, "%s %s", cli_name(primary), modes);
+  }
+}
+
+
 /** Call \a fmt for each Client named in \a names.
  * @param[in] sptr Client requesting information.
  * @param[in] names Space-delimited list of nicknames.
@@ -2001,6 +2471,23 @@ void send_user_info(struct Client* sptr, char* names, int rpl, InfoFormatter fmt
   }
   send_reply_buffer(sptr, mb);
   msgq_clean(mb);
+}
+
+/** Tell the clients that see \a cptr, and \a cptr itself, that its
+ * user@host becomes \a user@\a host: CHGHOST to the chghost clients in its
+ * channels and to its own connection if it negotiated chghost.  Call it
+ * before the new user@host is stored, so the line's prefix is the old one
+ * (the chghost spec's ":nick!olduser@oldhost CHGHOST newuser newhost").
+ * The caller arms the event's msgid; the user's own copy carries it, as an
+ * event's line (sendcmdto_one_event()), not as an answer to a command.
+ */
+static void send_chghost(struct Client *cptr, const char *user,
+                         const char *host)
+{
+  sendcmdto_common_channels_capab_butone(cptr, CMD_CHGHOST, cptr,
+                CAP_CHGHOST, CAP_NONE, "%s %s", user, host);
+  if (MyConnect(cptr) && CapOwnHas(cptr, CAP_CHGHOST))
+    sendcmdto_one_event(cptr, CMD_CHGHOST, cptr, 0, "%s %s", user, host);
 }
 
 /** Set \a flag on \a cptr and possibly hide the client's hostmask.
@@ -2085,25 +2572,27 @@ hide_hostmask(struct Client *cptr)
     char hh_msgid[64] = "";
     if (feature_bool(FEAT_MSGID)) {
       generate_msgid(hh_msgid, sizeof(hh_msgid));
-      sendcmdto_set_client_msgid(hh_msgid);
+      /* its own time, the msgid's mint time */
+      sendcmdto_set_client_event(hh_msgid, history_event_time_ms(NULL));
     }
 
     /* For clients without chghost capability, use QUIT+JOIN if enabled */
     if (feature_bool(FEAT_HIDDEN_HOST_QUIT))
-      sendcmdto_common_channels_capab_butone(cptr, CMD_QUIT, cptr,
+      sendcmdto_common_channels_capab_but_session(cptr, CMD_QUIT,
                     CAP_NONE, CAP_CHGHOST, ":%s",
                     feature_str(FEAT_HIDDEN_HOST_SET_MESSAGE));
+
+    /* CHGHOST to clients with the chghost capability, under the
+     * user@host they know (the old one, as the spec has it), and to the
+     * user itself, which otherwise learns its new host only from 396. */
+    if (feature_bool(FEAT_CAP_chghost))
+      send_chghost(cptr, newuser[0] ? newuser : cli_user(cptr)->username,
+                   newhost);
 
     /* Finally copy the new host to the users current host. */
     ircd_strncpy(cli_user(cptr)->host, newhost, HOSTLEN + 1);
     if (newuser[0] != '\0')
       ircd_strncpy(cli_user(cptr)->username, newuser, USERLEN + 1);
-
-    /* Send CHGHOST to clients with the chghost capability */
-    if (feature_bool(FEAT_CAP_chghost))
-      sendcmdto_common_channels_capab_butone(cptr, CMD_CHGHOST, cptr,
-                    CAP_CHGHOST, CAP_NONE, "%s %s",
-                    cli_user(cptr)->username, cli_user(cptr)->host);
 
     sendcmdto_set_client_msgid(NULL);
   }
@@ -2127,9 +2616,9 @@ hide_hostmask(struct Client *cptr)
      * Skip clients with chghost capability - they got CHGHOST instead.
      */
     if (!IsDelayedJoin(chan)) {
-      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                          CAP_NONE, CAP_EXTJOIN, "%H", chan->channel);
-      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                          CAP_EXTJOIN, CAP_NONE, "%H %s :%s", chan->channel,
                                          IsAccount(cptr) ? cli_account(cptr) : "*",
                                          cli_info(cptr));
@@ -2137,23 +2626,23 @@ hide_hostmask(struct Client *cptr)
         away_notify_channel(cptr, chan->channel, cli_user(cptr)->away);
     }
     if (IsChanOp(chan) && IsHalfOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +ohv %C %C %C", chan->channel, cptr,
                                        cptr, cptr);
     else if (IsChanOp(chan) && IsHalfOp(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +oh %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsChanOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +ov %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsHalfOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +hv %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsChanOp(chan) || IsHalfOp(chan) || HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
         "%H +%c %C", chan->channel, IsChanOp(chan) ? 'o' : (IsHalfOp(chan) ? 'h' : 'v'), cptr);
   }
   return 0;
@@ -2191,21 +2680,21 @@ unhide_hostmask(struct Client *cptr)
     char uh_msgid[64] = "";
     if (feature_bool(FEAT_MSGID)) {
       generate_msgid(uh_msgid, sizeof(uh_msgid));
-      sendcmdto_set_client_msgid(uh_msgid);
+      /* its own time, the msgid's mint time */
+      sendcmdto_set_client_event(uh_msgid, history_event_time_ms(NULL));
     }
 
     /* For clients without chghost capability, use QUIT+JOIN if enabled */
     if (feature_bool(FEAT_HIDDEN_HOST_QUIT))
-      sendcmdto_common_channels_capab_butone(cptr, CMD_QUIT, cptr,
+      sendcmdto_common_channels_capab_but_session(cptr, CMD_QUIT,
                     CAP_NONE, CAP_CHGHOST, ":%s",
                     feature_str(FEAT_HIDDEN_HOST_UNSET_MESSAGE));
-    ircd_strncpy(cli_user(cptr)->host, cli_user(cptr)->realhost, HOSTLEN + 1);
-
-    /* Send CHGHOST to clients with the chghost capability */
+    /* CHGHOST under the old user@host, to channel members and the user
+     * itself (see hide_hostmask()). */
     if (feature_bool(FEAT_CAP_chghost))
-      sendcmdto_common_channels_capab_butone(cptr, CMD_CHGHOST, cptr,
-                    CAP_CHGHOST, CAP_NONE, "%s %s",
-                    cli_user(cptr)->username, cli_user(cptr)->host);
+      send_chghost(cptr, cli_user(cptr)->username, cli_user(cptr)->realhost);
+
+    ircd_strncpy(cli_user(cptr)->host, cli_user(cptr)->realhost, HOSTLEN + 1);
 
     sendcmdto_set_client_msgid(NULL);
   }
@@ -2228,9 +2717,9 @@ unhide_hostmask(struct Client *cptr)
       continue;
     /* Send a JOIN unless the user's join has been delayed. */
     if (!IsDelayedJoin(chan)) {
-      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                          CAP_NONE, CAP_EXTJOIN, "%H", chan->channel);
-      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_capab_butserv_butone(cptr, CMD_JOIN, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                          CAP_EXTJOIN, CAP_NONE, "%H %s :%s", chan->channel,
                                          IsAccount(cptr) ? cli_account(cptr) : "*",
                                          cli_info(cptr));
@@ -2238,23 +2727,23 @@ unhide_hostmask(struct Client *cptr)
         away_notify_channel(cptr, chan->channel, cli_user(cptr)->away);
     }
     if (IsChanOp(chan) && IsHalfOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +ohv %C %C", chan->channel, cptr,
                                        cptr, cptr);
     else if (IsChanOp(chan) && IsHalfOp(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +oh %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsChanOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +ov %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsHalfOp(chan) && HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
                                        "%H +hv %C %C", chan->channel, cptr,
                                        cptr);
     else if (IsChanOp(chan) || IsHalfOp(chan) || HasVoice(chan))
-      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST,
+      sendcmdto_channel_butserv_butone(&his, CMD_MODE, chan->channel, cptr, SKIP_CHGHOST | SKIP_SESSION,
         "%H +%c %C", chan->channel, IsChanOp(chan) ? 'o' : (IsHalfOp(chan) ? 'h' : 'v'), cptr);
   }
   return 0;
@@ -2328,7 +2817,32 @@ void userstats_count_clear(struct Client *cptr)
   }
 }
 
+int umode_class_default(struct Client *cptr, int flag)
+{
+  const char *m = cptr ? client_get_default_umode(cptr) : NULL;
+  int sign = 1, on = 0;
+  unsigned int i;
+
+  for (; m && *m; m++) {
+    if (*m == '+')
+      sign = 1;
+    else if (*m == '-')
+      sign = 0;
+    else
+      for (i = 0; i < USERMODELIST_SIZE; i++)
+        if (userModeList[i].c == *m && userModeList[i].flag == (unsigned int)flag)
+          on = sign;
+  }
+  return on;
+}
+
 void umode_sync_apply(struct Client *cptr, int flag, int on)
+{
+  umode_sync_apply_butone(cptr, flag, on, NULL);
+}
+
+void umode_sync_apply_butone(struct Client *cptr, int flag, int on,
+                             struct Client *untold)
 {
   struct Flags before;
 
@@ -2361,12 +2875,18 @@ void umode_sync_apply(struct Client *cptr, int flag, int on)
    * gets it over an IRCv3-aware link changes memory only and writes no
    * row (umode_md_write). */
   send_umode_out(NULL, cptr, &before, 0);
-  /* Told as its own mode change, unless no one is on the socket. */
-  if (!IsBouncerHold(cptr) && !IsDead(cptr))
+  /* Told as its own mode change, unless no one is on the socket, or it is
+   * in its registration burst (@a untold: its sign-on mode line says it). */
+  if (cptr != untold && !IsBouncerHold(cptr) && !IsDead(cptr))
     send_umode(cptr, cptr, &before, ALL_UMODES);
   /* Its session's devices here follow it through the existing mirror,
-   * each told its own change once; this connection was told above. */
-  bounce_sync_session_umodes(cptr, NULL, cptr);
+   * each told its own change once; this connection was told above, and a
+   * device in its registration burst is told by its sign-on. */
+  bounce_sync_session_umodes_butone(cptr, NULL, cptr, untold);
+  /* The hold preference is what a crash restore reads from the session's
+   * record (bounce_record_stamp()); this path ends no session. */
+  if (flag == FLAG_BNC_HOLDPREF)
+    bounce_hold_pref_changed(cptr, on);
 }
 
 /** One mode-synced metadata key a MODE command changed (umode.*,
@@ -2617,6 +3137,13 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
   struct umode_md umd[UMODE_MD_MAX];
   int umd_n = 0;
   int asker_device = 0;
+  /* remote_device: the command was typed by a device of our user on
+   * another server, which sends it here under the device's numeric
+   * (send_umode_out_device()); ms_mode() applies it as the link's mode
+   * change with ALLOWMODES_ALIAS_SYNC, so the device itself is not
+   * sptr here.  Such a change only changes the mode here: that server
+   * ends a session (BS E) and writes the account's rows. */
+  int remote_device = 0;
   /* This command logged a registered user in (+r): the account's modes
    * follow, after the write (metadata_mode_sync_restore). */
   int account_login = 0;
@@ -2670,47 +3197,14 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
         }
         sendcmdto_serv_butone(sptr, CMD_MODE, cptr, "%s", bufh);
 
-        /* If this remote primary has local aliases, parse the mode
-         * string and apply flag changes to the primary's Client struct,
-         * then sync to aliases so they stay in mode-sync. */
-        if (!IsBouncerAlias(acptr)) {
-          struct BouncerSession *sess = bounce_get_session(acptr);
-          if (sess && sess->hs_alias_count > 0) {
-            char **pp;
-            char *mm;
-            int mwhat = MODE_ADD;
-            unsigned int mi;
-            for (pp = &parv[2]; *pp && pp < &parv[parc]; pp++) {
-              char **mode_arg = pp;  /* last parameter this mode string used */
-              for (mm = *pp; *mm; mm++) {
-                if (*mm == '+') { mwhat = MODE_ADD; continue; }
-                if (*mm == '-') { mwhat = MODE_DEL; continue; }
-                /* The modes that take an argument consume the next
-                 * parameter, as the parse below does: an account, a
-                 * cloaked host or a sethost is not a string of mode
-                 * letters (the 'o' in a host set +o on the replica, and
-                 * the sync handed it to the local aliases). */
-                if (mode_arg + 1 < &parv[parc] && *(mode_arg + 1)
-                    && ((*mm == 's' && is_snomask(*(mode_arg + 1)))
-                        || (mwhat == MODE_ADD
-                            && (*mm == 'r' || *mm == 'C' || *mm == 'c'
-                                || *mm == 'f' || *mm == 'h'))))
-                  mode_arg++;
-                for (mi = 0; mi < USERMODELIST_SIZE; mi++) {
-                  if (userModeList[mi].c == *mm) {
-                    if (mwhat == MODE_ADD)
-                      SetFlag(acptr, userModeList[mi].flag);
-                    else
-                      ClrFlag(acptr, userModeList[mi].flag);
-                    break;
-                  }
-                }
-              }
-              pp = mode_arg;
-            }
-            bounce_sync_session_umodes(acptr, NULL, NULL);
-          }
-        }
+        /* Our copy of the user, and our devices of its session, follow
+         * the user's own server: it applies the change and announces it
+         * to every link, this one included.  The copy used to be changed
+         * here at once when the session had a device; that announcement
+         * was then no change here and was not passed on, so the servers
+         * on the line's own side (the legacy servers, X3 itself) never
+         * saw a mode X3 had set -- an oper they did not know of -- and a
+         * -o left the copy its privileges. */
 
         return 0;
       }
@@ -2735,6 +3229,8 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
     snoc = sptr;
   asker_device = MyConnect(sptr) && IsBouncerAlias(sptr)
                  && cli_alias_primary(sptr) == acptr;
+  remote_device = MyUser(acptr) && IsServer(sptr)
+                  && (allow_modes & ALLOWMODES_ALIAS_SYNC);
 
   if (parc < 3)
   {
@@ -2850,11 +3346,12 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
           if (_oper_sess && _oper_sess->hs_oper_name[0]) {
             _oper_sess->hs_oper_name[0] = '\0';
             _oper_sess->hs_oper_granted_at = 0;
-            /* bounce_mark_dirty arms the persist timer; a manual
-             * hs_dirty=1 alone leaves the grant-clear unflushed
-             * until either another dirty event or a graceful
-             * shutdown — abrupt termination would lose the clear. */
-            bounce_mark_dirty(acptr);
+            /* Written at once, durably, keyed on the session (a held
+             * ghost's too): a record still carrying the revoked grant
+             * would give it back at a restart, a crash restore
+             * included (bounce_record_stamp()).  A deferred dirty mark
+             * left a window of one persist tick. */
+            bounce_session_persist_now(_oper_sess, 1);
             bounce_broadcast(_oper_sess, 'O', NULL);
           }
         }
@@ -2880,9 +3377,8 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
           if (_oper_sess && _oper_sess->hs_oper_name[0]) {
             _oper_sess->hs_oper_name[0] = '\0';
             _oper_sess->hs_oper_granted_at = 0;
-            /* bounce_mark_dirty arms the persist timer (see -o
-             * branch above). */
-            bounce_mark_dirty(acptr);
+            /* Written at once, durably (see the -o branch above). */
+            bounce_session_persist_now(_oper_sess, 1);
             bounce_broadcast(_oper_sess, 'O', NULL);
           }
         }
@@ -3017,8 +3513,11 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
            * function, after the mode line and the session sync (joining
            * mid-loop would send this command's mode line from an alias).
            * A refusal sets nothing: no +b, no preference, nothing on the
-           * wire (U2); an earlier -b in this command then stands. */
-          if (MyUser(acptr)) {
+           * wire (U2); an earlier -b in this command then stands.
+           * Not for a +b a device of ours on another server typed: that
+           * device is in the session already, and its server decided the
+           * mode (remote_device: the mode only changes here). */
+          if (MyUser(acptr) && !remote_device) {
             plan = bounce_hold_on_plan_for(acptr);
             if (bounce_hold_on_refused(plan)) {
               /* Whoever asked: a user of ours (an oper's SVSMODE too), else
@@ -3044,8 +3543,16 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
           struct BouncerSession *session = NULL;
 
           /* The session to end: ours, or the one a device of ours of a
-           * primary on another server is in. */
-          if (MyUser(acptr) || asker_device)
+           * primary on another server is in.  Not when a device of ours
+           * on another server typed it: its server sends the end itself
+           * (BS E, bounce_end_carry()), and the holder ends the session
+           * and writes the preference from that (owner, 2026-11-25: one
+           * route for the end; the mode line only changes the mode).
+           * Toward a holder without the carry the device's server ends
+           * its own copy and tells the preference by METADATA; this
+           * server's session stays.  No row is written here either
+           * (umode_md_write() below). */
+          if ((MyUser(acptr) && !remote_device) || asker_device)
             session = bounce_get_session(acptr);
           ClearBncHoldPref(acptr);
           /* A +b earlier in this command does not stand: its join or
@@ -3294,6 +3801,10 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
       } else
 	cli_user(acptr)->kc_id[0] = '\0';   /* +r arrived without one */
       ircd_strncpy(cli_user(acptr)->account, account, len);
+      /* Account bans (~a:) match it now: a member of ours forgets its
+       * cached ban verdicts. */
+      if (MyConnect(acptr))
+        member_ban_cache_clear(acptr);
       /* P1 A3 residue: eager metadata load for a live client that just
        * attached an account via SVSMODE/server MODE +r.  Guarded on
        * IsRegistered so a client mid N-burst-intro (not yet registered —
@@ -3407,7 +3918,14 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
 
     assert(UserStats.opers <= UserStats.clients + UserStats.unknowns);
     assert(UserStats.inv_clients <= UserStats.clients + UserStats.unknowns);
-    send_umode_out(cptr, acptr, &setflags, prop);
+    if (MyUser(sptr) && IsBouncerAlias(sptr) && sptr != acptr
+        && !MyConnect(acptr) && IsIRCv3Aware(cli_from(acptr)))
+      /* +o is network state for another server's user whatever privilege
+       * list our copy of it holds: a -o read from a copy without
+       * PRIV_PROPAGATE would be told to nobody. */
+      send_umode_out_device(sptr, acptr, &setflags, 1);
+    else
+      send_umode_out(cptr, acptr, &setflags, prop);
 
     if (force) /* Let the user know */
       send_umode_out(acptr, acptr, &setflags, 1);
@@ -3455,7 +3973,18 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
     umode_md_note(umd, &umd_n, acptr, "draft/persistence/hold", "0",
                   METADATA_VIS_PRIVATE);
   umode_md_finalize(umd, &umd_n, acptr, &setflags);
-  umode_md_write(umd, umd_n, cptr, acptr, asker_device);
+  /* One writer for a device's mode change (owner, 2026-11-25): the server
+   * of the device that typed it writes the account's rows (asker_device);
+   * the primary's server, which takes the change under the device's
+   * numeric, changes the mode and writes none (it wrote them too, so each
+   * row went out twice, the second back toward the device's server). */
+  if (!remote_device)
+    umode_md_write(umd, umd_n, cptr, acptr, asker_device);
+  /* Channel messages skip a deaf member, so +d/-d on a local user may
+   * change whether this server receives its channels (receive windows,
+   * W5 Task 9).  Before the hold tail below, which may exit acptr. */
+  if (MyConnect(acptr) && !FlagHas(&setflags, FLAG_DEAF) != !IsDeaf(acptr))
+    channel_recv_member_changed(acptr);
   /* A login by this command (an SVSMODE/OPMODE +r of a registered user):
    * our connection takes the account's modes, each change echoed with
    * its M line (push-2 final fix wave, I-1) -- after this command's own
@@ -3860,6 +4389,25 @@ void set_snomask(struct Client *cptr, unsigned int newmask, int what)
   cli_snomask(cptr) = newmask;
 }
 
+/** Whether \a cptr's SILENCE list holds a positive (non-~) mask.
+ * Channel messages from a matching sender skip it (FEAT_SILENCE_CHANMSGS,
+ * applied on the sender's server), so the receive windows never count it
+ * (W5 Task 9).
+ * @param[in] cptr Client whose SILENCE list to read.
+ * @return Non-zero if it holds at least one positive mask.
+ */
+int has_positive_silence(const struct Client *cptr)
+{
+  const struct Ban *sile;
+
+  if (!cptr || !cli_user(cptr))
+    return 0;
+  for (sile = cli_user(cptr)->silence; sile; sile = sile->next)
+    if (!(sile->flags & BAN_EXCEPTION))
+      return 1;
+  return 0;
+}
+
 /** Check whether \a sptr is allowed to send a message to \a acptr.
  * If \a sptr is a remote user, it means some server has an outdated
  * SILENCE list for \a acptr, so send the missing SILENCE mask(s) back
@@ -4063,39 +4611,69 @@ void del_isupport(const char *name)
   touch_isupport();
 }
 
-/** Populate #isupport_lines from #isupport. */
+/** Populate #isupport_lines from #isupport.
+ *
+ * ircd_snprintf() returns the C99 "would-be" length even when its
+ * write was truncated (see its own doc comment).  This used to render
+ * each item directly into `buf + used` and then do `used += len` on
+ * that would-be length regardless -- so one ISUPPORT value longer
+ * than the room left on the current line (`usable - used`) made
+ * `used` run past `usable`, and on an unlucky value (long enough:
+ * CLIENTTAGDENY can run close to BUFSIZE since the hotfix 6 series)
+ * past BUFSIZE outright.  `used`/`usable`/`len` were plain `int`, so
+ * `usable - used` going negative became a huge size_t the next time
+ * it was handed to ircd_snprintf() as a buffer size, or the final
+ * `buf[used] = '\0'` wrote straight past buf[BUFSIZE].  Any
+ * add_isupport_s() value can trigger this given a long enough
+ * string, not just CLIENTTAGDENY -- NETWORK, a custom draft/ICON or
+ * draft/FILEHOST URL, the VAPID key, etc.  Reachable by an operator
+ * via config or SET, so this is reachable without a compromised
+ * client.
+ *
+ * Now: each item renders into its own scratch buffer first, so
+ * `used` only ever advances by what's ACTUALLY there (strlen() of
+ * that scratch buffer), never by a would-be length that might exceed
+ * it.  An item that doesn't fit on the current line starts a fresh
+ * one instead of overflowing it; an item too long to fit even alone
+ * on an empty line is logged and skipped, never written at all. */
 static void
 build_isupport_lines(void)
 {
   struct ISupport *is;
   struct SLink **plink;
   char buf[BUFSIZE];
-  int used, len, usable, item = 0;
+  char tmp[BUFSIZE];
+  size_t used, actual;
+  int len, usable, item = 0;
 
-  /* Extra buffer space for :me.name 005 ClientNick <etc> */
+  /* Extra buffer space for :me.name 005 ClientNick <etc>.  The nick is
+   * budgeted at the compile-time NICKLEN, the hard cap on any nick
+   * (m_nick.c clamps to IRCD_MIN(NICKLEN, FEAT_NICKLEN)): FEAT_NICKLEN
+   * is an unchecked oper setting, and a value outside [0, NICKLEN]
+   * would push `usable` below 0 or past BUFSIZE.  With server names at
+   * most HOSTLEN, `usable` stays within buf. */
   assert(isupport_lines == 0);
   usable = BUFSIZE - 10
       - strlen(cli_name(&me))
       - strlen(get_error_numeric(RPL_ISUPPORT)->format)
-      - feature_int(FEAT_NICKLEN);
+      - NICKLEN;
   plink = &isupport_lines;
   used = 0;
 
   /* For each ISUPPORT feature, */
-  for (is = isupport; is; ) {
-    /* Try to append it to the buffer. */
+  for (is = isupport; is; is = is->is_next) {
+    /* Render into a scratch buffer, not into `buf` directly -- see
+     * the function comment for why `len` (ircd_snprintf()'s return)
+     * is never trusted for arithmetic that writes into `buf`. */
     switch (is->is_type) {
     case OPT_NONE:
-      len = ircd_snprintf(NULL, buf + used, usable - used,
-                          " %s", is->is_name);
+      len = ircd_snprintf(NULL, tmp, sizeof(tmp), " %s", is->is_name);
       break;
     case OPT_INT:
-      len = ircd_snprintf(NULL, buf + used, usable - used,
-                          " %s=%d", is->is_name, is->is_value.iv);
+      len = ircd_snprintf(NULL, tmp, sizeof(tmp), " %s=%d", is->is_name, is->is_value.iv);
       break;
     case OPT_STRING:
-      len = ircd_snprintf(NULL, buf + used, usable - used,
-                          " %s=%s", is->is_name, is->is_value.sv);
+      len = ircd_snprintf(NULL, tmp, sizeof(tmp), " %s=%s", is->is_name, is->is_value.sv);
       break;
     default:
       assert(0 && "Unhandled ISUPPORT option type");
@@ -4103,20 +4681,46 @@ build_isupport_lines(void)
       break;
     }
 
-    item++;
-    is = is->is_next;
+    actual = strlen(tmp);   /* what's ACTUALLY in tmp, truncated or not */
 
-    if (item < 13) {
-      used += len;
-    } else {
-      assert(used > 0);
-      *plink = make_link();
-      DupString((*plink)->value.cp, buf + 1);
-      (*plink)->next = 0;
-      plink = &(*plink)->next;
+    if (len < 0 || (size_t)len != actual) {
+      /* Truncated even inside a fresh BUFSIZE-sized scratch buffer:
+       * this one token cannot be advertised on any line, full or
+       * empty.  Skip it rather than clip it silently mid-value. */
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "ISUPPORT token %s is too long to advertise (%d bytes, max %zu)",
+                is->is_name, len, sizeof(tmp) - 1);
+      continue;
+    }
+
+    if (actual > (size_t)usable) {
+      /* Fits in the scratch buffer but not within one 005 line's
+       * byte budget even alone on an otherwise-empty line. */
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "ISUPPORT token %s is too long to advertise (%zu bytes, line budget %d)",
+                is->is_name, actual, usable);
+      continue;
+    }
+
+    if (used + actual > (size_t)usable || item >= 13) {
+      /* Doesn't fit on the current line, or the line already holds
+       * the usual 13-item cap -- flush it and start a fresh one.
+       * `actual <= usable` is already established above, so this
+       * item is guaranteed to fit once `used` resets to 0. */
+      if (used > 0) {
+        buf[used] = '\0';
+        *plink = make_link();
+        DupString((*plink)->value.cp, buf + 1);
+        (*plink)->next = 0;
+        plink = &(*plink)->next;
+      }
       used = 0;
       item = 0;
     }
+
+    memcpy(buf + used, tmp, actual + 1);
+    used += actual;
+    item++;
   }
 
   if (used > 0) {
@@ -4245,7 +4849,9 @@ void init_isupport(void)
      * not a permission: older requests are still answered honestly.
      * Storage servers only; federated peers may keep more or less.
      * Vendor-prefixed like draft/ICON (network-icon spec): fork-only
-     * tokens belong under evilnet/ (bare RELOCATE predates that rule;
+     * tokens take a DNS-name prefix, evilnet.github.io/, as vendor
+     * capability names must; the old evilnet/ name is advertised beside
+     * it for a transition release (bare RELOCATE predates the rule;
      * VAPID is draft/webpush's own).  See docs/features/chathistory.md. */
     chathistory_update_retention_isupport(0);   /* widest over the reachable stores */
   }
@@ -4264,15 +4870,28 @@ void init_isupport(void)
     }
   }
 
-  /* evilnet/channel-relocate: relocation mode + tombstone grace period */
+  /* evilnet.github.io/channel-relocate: relocation mode + tombstone grace period */
   if (feature_bool(FEAT_RENAME_CONSENT))
     add_isupport_i("RELOCATE", feature_int(FEAT_RELOCATE_GRACE));
 
-  /* IRCv3 CLIENTTAGDENY - advertise blocked client-only tag patterns */
+  /* IRCv3 CLIENTTAGDENY - advertise blocked client-only tag patterns.
+   * Sanitised through ircd_clienttagdeny_isupport() (ircd_string.c),
+   * the SAME pure helper set_isupport_clienttagdeny()'s change notify
+   * uses -- this call runs at boot and unconditionally on every
+   * REHASH (s_conf.c rehash()).  (A REHASH resetting a SET-only value
+   * back to its config/default is normal and by design, via
+   * feature_mark(); that part was never the bug.)  Using the raw
+   * feature value here instead of this sanitiser used to skip the
+   * "+" normalisation on whatever value WAS current post-REHASH --
+   * config-set or still-SET, either way. */
   {
     const char *deny_list = feature_str(FEAT_CLIENTTAGDENY);
-    if (deny_list && *deny_list)
-      add_isupport_s("CLIENTTAGDENY", deny_list);
+    char clean[BUFSIZE];
+    ircd_clienttagdeny_isupport(deny_list, clean, sizeof(clean));
+    if (clean[0])
+      add_isupport_s("CLIENTTAGDENY", clean);
+    else
+      del_isupport("CLIENTTAGDENY");
   }
 }
 
@@ -4330,48 +4949,58 @@ int
 send_supported_batched(struct Client *cptr)
 {
   struct SLink *line;
-  char batchid[12];
-  static unsigned long isupport_batch_counter = 0;
 
   if (isupport && !isupport_lines)
     build_isupport_lines();
 
-  /* Check if we should use batch wrapping */
-  if (!CapActive(cptr, CAP_BATCH)) {
-    /* No batch support, fall back to regular ISUPPORT */
-    for (line = isupport_lines; line; line = line->next)
-      send_reply(cptr, RPL_ISUPPORT, line->value.cp);
-    webpush_note_key_seen(cptr);
-    return 0;
+  /* Check if we should use batch wrapping: this connection's own batch
+   * (as the batch stack decides, send.c's batch_wire()), never the bouncer
+   * session's union -- a device without batch is sent no batch. */
+  if (!feature_bool(FEAT_CAP_batch) || !CapOwnHas(cptr, CAP_BATCH)) {
+    /* No batch support: the plain 005 lines, the same tokens as the
+     * batch below sends (draft/ACCOUNTREQUIRED included), and the key
+     * note -- send_supported() does all of it. */
+    return send_supported(cptr);
   }
 
-  /* Generate unique batch ID */
-  ircd_snprintf(0, batchid, sizeof(batchid), "%s%lu",
-                cli_yxx(&me), ++isupport_batch_counter);
+  /* Start batch: BATCH +id draft/isupport -- through the connection's
+   * batch helper, so a labeled ISUPPORT's label goes on it and it nests in
+   * any batch open on the answer (send.c's nesting model). */
+  send_batch_start(cptr, "draft/isupport");
 
-  /* Start batch: BATCH +id draft/isupport */
-  sendcmdto_one(&me, CMD_BATCH_CMD, cptr, "+%s draft/isupport", batchid);
-
-  /* Send each ISUPPORT line with batch tag */
+  /* Send each ISUPPORT line with batch tag -- the innermost open batch
+   * (draft/isupport, or the one it is nested in past the depth cap); with
+   * none, untagged: never an empty "@batch=". */
   for (line = isupport_lines; line; line = line->next) {
-    sendrawto_one(cptr, "@batch=%s :%s 005 %s %s :are supported by this server",
-                  batchid, cli_name(&me),
-                  IsRegistered(cptr) ? cli_name(cptr) : "*",
-                  line->value.cp);
+    if (cli_batch_id(cptr)[0])
+      sendrawto_one(cptr, "@batch=%s :%s 005 %s %s :are supported by this server",
+                    cli_batch_id(cptr), cli_name(&me),
+                    IsRegistered(cptr) ? cli_name(cptr) : "*",
+                    line->value.cp);
+    else
+      sendrawto_one(cptr, ":%s 005 %s %s :are supported by this server",
+                    cli_name(&me), IsRegistered(cptr) ? cli_name(cptr) : "*",
+                    line->value.cp);
   }
 
   /* Per-connection draft/ACCOUNTREQUIRED (see send_supported) */
   {
     struct ConnectionClass *cclass = get_client_class_conf(cptr);
-    if (cclass && FlagHas(&cclass->restrictflags, CRFLAG_REQUIRE_SASL))
-      sendrawto_one(cptr, "@batch=%s :%s 005 %s draft/ACCOUNTREQUIRED "
-                    ":are supported by this server",
-                    batchid, cli_name(&me),
-                    IsRegistered(cptr) ? cli_name(cptr) : "*");
+    if (cclass && FlagHas(&cclass->restrictflags, CRFLAG_REQUIRE_SASL)) {
+      if (cli_batch_id(cptr)[0])
+        sendrawto_one(cptr, "@batch=%s :%s 005 %s draft/ACCOUNTREQUIRED "
+                      ":are supported by this server",
+                      cli_batch_id(cptr), cli_name(&me),
+                      IsRegistered(cptr) ? cli_name(cptr) : "*");
+      else
+        sendrawto_one(cptr, ":%s 005 %s draft/ACCOUNTREQUIRED "
+                      ":are supported by this server",
+                      cli_name(&me), IsRegistered(cptr) ? cli_name(cptr) : "*");
+    }
   }
 
   /* End batch: BATCH -id */
-  sendcmdto_one(&me, CMD_BATCH_CMD, cptr, "-%s", batchid);
+  send_batch_end(cptr);
 
   webpush_note_key_seen(cptr);
 
@@ -4390,7 +5019,10 @@ send_isupport_update(void)
   for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
     if (!MyConnect(cptr) || IsServer(cptr) || !IsUser(cptr))
       continue;
-    if (!CapActive(cptr, CAP_DRAFT_EXTISUPPORT))
+    /* This connection's own capability, not the bouncer session's union:
+     * a device that never negotiated draft/extended-isupport is sent no
+     * unsolicited 005 lines because a sibling did. */
+    if (!CapOwnHas(cptr, CAP_DRAFT_EXTISUPPORT))
       continue;
     send_supported_batched(cptr);
   }

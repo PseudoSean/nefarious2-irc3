@@ -88,6 +88,7 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_string.h"
+#include "history.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -190,6 +191,15 @@ int ms_create(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
         continue;
       }
 
+      /* A CREATE for a channel this server has a window open on: two
+       * servers created it at about the same time, and the remote creator
+       * could speak before our CREATE reached its server -- not routed here.
+       * Whatever the TS (a same-second or a bounced one keeps ours), the
+       * window's creation start no longer holds: start over (receive
+       * windows, W5 Task 9 fix round 2, M1). */
+      if (chptr->recv_open)
+        history_recv_reset(chptr);
+
       /* Check if we need to bounce a mode */
       if (TStime() - chanTS > TS_LAG_TIME ||
 	  (chptr->creationtime && chanTS > chptr->creationtime &&
@@ -246,8 +256,23 @@ int ms_create(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       chptr = get_channel(sptr, name, CGT_CREATE);
 
     if (!badop) {
+      time_t old_ts = chptr->creationtime;
+
       /* Set (or correct) our copy of the TS */
       chptr->creationtime = chanTS;
+      /* Another incarnation's TS: what this server received was not its
+       * traffic (receive windows, W5 Task 9 fix round 1, M6).  A channel
+       * new here (old_ts 0) takes a remote TS as well: a record left by an
+       * earlier incarnation of the name says nothing about this one, as for
+       * a channel new in a BURST. */
+      if (old_ts != chanTS)
+        history_recv_reset(chptr);
+      /* An existing channel re-stamped and otherwise left as it is.  To
+       * an older timestamp it is the same channel, corrected; to a later
+       * one (only an empty channel takes that) it is a channel made anew
+       * under the name.  The relocation engine tells the two apart. */
+      if (old_ts && old_ts != chanTS)
+        relocate_channel_restamped(chptr, old_ts);
       /* Pre-populate per-channel msgid from incoming S2S tag (positional).
        * The tag has MAXJOINARGS slots: a channel past them, or one whose
        * slot is empty, mints its own -- clear the joinbuf slot so it

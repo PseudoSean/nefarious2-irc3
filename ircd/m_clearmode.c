@@ -177,7 +177,11 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   modebuf_mode(&mbuf, MODE_DEL | (del_mode & chptr->mode.mode));
   modebuf_mode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
   chptr->mode.mode &= ~del_mode; /* and of course actually delete them */
-  chptr->mode.exmode &= ~del_exmode;
+  {
+    unsigned int old_exmode = chptr->mode.exmode;
+    chptr->mode.exmode &= ~del_exmode;
+    channel_store_modes_changed(chptr, old_exmode);   /* ±H/±P: R43 */
+  }
 
   /* If we're removing invite, remove all the invites */
   if (del_mode & MODE_INVITEONLY)
@@ -203,6 +207,11 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
     modebuf_mode_string(&mbuf, MODE_DEL | MODE_REDIRECT, chptr->mode.redir, 0);
     *chptr->mode.redir = '\0';
   }
+
+  /* A relocation tombstone that has just lost its redirect or its persist
+   * flag is over at once (m_rename.c). */
+  if ((del_mode & MODE_REDIRECT) || (del_exmode & EXMODE_PERSIST))
+    relocate_tombstone_marks_changed(chptr);
 
   /*
    * Go through and mark the bans for deletion; note that we can't

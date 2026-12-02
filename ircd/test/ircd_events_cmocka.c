@@ -21,6 +21,9 @@
  * This links the real event core and the real epoll engine.  A failure is
  * produced the way it happens in production: the file behind a registered
  * descriptor is replaced (dup2), so EPOLL_CTL_MOD on it fails with ENOENT.
+ * The one failure that cannot be produced that way -- the engine refusing
+ * the signal pipe at start-up -- goes through epoll_ctl() wrapped
+ * (--wrap=epoll_ctl), in a child process.
  * The event core's assert() comes here (events_assert.h), so a case can
  * see one fire, or run past it as a release build does.
  */
@@ -34,7 +37,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <cmocka.h>
@@ -119,6 +124,21 @@ void events_assert(int ok, const char *expression, const char *file, int line)
     mock_assert(0, expression, file, line);
 }
 
+/* The engine's epoll_ctl() (--wrap=epoll_ctl): a case can make it refuse
+ * every registration. */
+static int refuse_epoll_add;
+
+int __real_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+
+int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+  if (refuse_epoll_add && op == EPOLL_CTL_ADD) {
+    errno = ENOMEM;
+    return -1;
+  }
+  return __real_epoll_ctl(epfd, op, fd, event);
+}
+
 /* ------------------------------------------------------------------ */
 /* Sockets under test                                                  */
 /* ------------------------------------------------------------------ */
@@ -133,6 +153,7 @@ struct probe {
   int last_data;
   struct probe *other;          /* for the cascade case */
   int free_on_destroy;
+  int stop_on_read;             /* a read ends the loop, as DIE does */
 };
 
 static void probe_cb(struct Event *ev)
@@ -150,6 +171,8 @@ static void probe_cb(struct Event *ev)
     p->inline_calls++;
   p->last = ev_type(ev);
   p->last_data = ev_data(ev);
+  if (p->stop_on_read && ev_type(ev) == ET_READ)
+    running = 0;
 
   /* An error callback that touches another socket, as exit_client()
    * sends to everyone it shares a channel with. */
@@ -535,8 +558,134 @@ static void errors_raised_while_delivering_are_delivered_too(void **state)
   probe_close(&b);
 }
 
+/* An engine without signal support (epoll) takes signals through a pipe
+ * that event_init() registers with it.  If the engine refuses that pipe,
+ * the server must not start: running on, no signal would be delivered --
+ * SIGHUP would never rehash, SIGTERM never stop it.  event_init() exits 8
+ * and says why on stderr (the log is not open yet).  Runs in a child, and
+ * before any other case has called event_init(). */
+static void refused_signal_pipe_fails_startup(void **state)
+{
+  char out[512];
+  size_t got = 0;
+  ssize_t n;
+  int err[2], status;
+  pid_t pid;
+
+  (void)state;
+  assert_int_equal(pipe(err), 0);
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  assert_true(pid >= 0);
+  if (pid == 0) {
+    dup2(err[1], 2);
+    close(err[0]);
+    refuse_epoll_add = 1;
+    event_init(64);
+    _exit(0);                   /* it ran on */
+  }
+  close(err[1]);
+  while (got < sizeof(out) - 1
+         && (n = read(err[0], out + got, sizeof(out) - 1 - got)) > 0)
+    got += n;
+  out[got] = '\0';
+  close(err[0]);
+  assert_int_equal(waitpid(pid, &status, 0), pid);
+  assert_true(WIFEXITED(status));
+  assert_int_equal(WEXITSTATUS(status), 8);
+  assert_non_null(strstr(out, "Failed to register signal pipe"));
+}
+
+/* An error the engine raises while it unregisters a socket (devpoll's
+ * POLLREMOVE write can fail) belongs to a socket that is going away: it is
+ * dropped with the socket, not left counted after the socket left the
+ * list, where socket_run_errors() found a count and no socket to deliver
+ * it to. */
+extern struct Engine engine_epoll;
+static void (*real_closing)(struct Socket *);
+
+static void closing_raises_error(struct Socket *sock)
+{
+  real_closing(sock);
+  socket_error(sock, EBADF);
+}
+
+static void error_raised_while_deleting_is_dropped(void **state)
+{
+  struct probe p;
+  char out[512];
+  FILE *tmp;
+  int saved, n;
+
+  (void)state;
+  probe_open(&p);
+  real_closing = engine_epoll.eng_closing;
+  engine_epoll.eng_closing = closing_raises_error;
+  probe_close(&p);
+  engine_epoll.eng_closing = real_closing;
+
+  /* Nothing left to deliver: no "pending engine errors" complaint. */
+  tmp = tmpfile();
+  assert_non_null(tmp);
+  fflush(stderr);
+  saved = dup(2);
+  dup2(fileno(tmp), 2);
+  socket_run_errors();
+  fflush(stderr);
+  dup2(saved, 2);
+  close(saved);
+  rewind(tmp);
+  n = fread(out, 1, sizeof(out) - 1, tmp);
+  out[n] = '\0';
+  fclose(tmp);
+  assert_null(strstr(out, "pending engine errors"));
+  assert_int_equal(p.calls, 0);
+}
+
+/* DIE in the middle of a batch: the loop stops at once -- no other
+ * handler of the batch, no timer -- and forgets the rest of the batch.  The engine frees its event array on the way out, so
+ * a socket deleted afterwards (the exit path closes what is left) must not
+ * walk entries that are no longer there. */
+static int late_timer_runs;
+
+static void late_timer(struct Event *ev)
+{
+  if (ev_type(ev) == ET_EXPIRE)
+    late_timer_runs++;
+}
+
+static void socket_deleted_after_die_mid_batch(void **state)
+{
+  struct probe a, b;
+  struct Timer late;
+
+  (void)state;
+  probe_open(&a);
+  probe_open(&b);
+  a.stop_on_read = b.stop_on_read = 1;
+  assert_int_equal(write(a.peer, "x", 1), 1);
+  assert_int_equal(write(b.peer, "x", 1), 1);
+  CurrentTime = time(NULL);
+  late_timer_runs = 0;
+  timer_add(timer_init(&late), late_timer, NULL, TT_RELATIVE, 0);
+
+  running = 1;
+  event_loop();                 /* one read, then DIE: the other is left */
+  running = 1;
+
+  assert_int_equal(a.calls + b.calls, 1);   /* no second handler */
+  assert_int_equal(late_timer_runs, 0);     /* and no timer after DIE */
+  timer_del(&late);
+  probe_close(&a);              /* walks the engine's batch */
+  probe_close(&b);
+}
+
 int main(void)
 {
+  const struct CMUnitTest startup[] = {
+    cmocka_unit_test(refused_signal_pipe_fails_startup),
+  };
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(failed_interest_change_runs_nothing_inside_the_caller),
     cmocka_unit_test(engine_loop_delivers_deferred_errors),
@@ -548,7 +697,12 @@ int main(void)
     cmocka_unit_test(deleting_a_socket_never_added_does_nothing),
     cmocka_unit_test(reattach_starts_clean),
     cmocka_unit_test(errors_raised_while_delivering_are_delivered_too),
+    cmocka_unit_test(error_raised_while_deleting_is_dropped),
+    cmocka_unit_test(socket_deleted_after_die_mid_batch),
   };
 
-  return cmocka_run_group_tests(tests, group_setup, NULL);
+  int failed = cmocka_run_group_tests_name("startup", startup, NULL, NULL);
+
+  return failed + cmocka_run_group_tests_name("events", tests, group_setup,
+                                              NULL);
 }

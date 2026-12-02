@@ -35,11 +35,48 @@ extern int str_appendf(char* buf, size_t buflen, size_t* pos,
                        const char* fmt, ...);
 extern int         ircd_strcmp(const char *a, const char *b);
 extern int         ircd_strncmp(const char *a, const char *b, size_t n);
+extern int         ircd_strtoint(const char *str, int *value);
 extern int csv_contains_token(const char* csv, const char* token);
+extern int ircd_clienttagdeny_match(const char *deny_list, const char *tag, size_t tag_len);
+extern const char *ircd_clienttagdeny_isupport(const char *in, char *out, size_t outsz);
+extern int ircd_reserved_vendor_tag(const char *tag, size_t tag_len);
+extern const char *ircd_strip_reserved_vendor_tags(const char *in, char *out, size_t outsz);
 extern int ircd_utf8_clamp(char* s, size_t maxbytes);
+extern size_t ircd_utf8_cut_len(const char* text, size_t len, size_t max);
 extern size_t ircd_line_body_clamp(const char* line, size_t len, size_t body_max);
+extern size_t ircd_relay_text_room(size_t source_len, size_t cmd_len,
+                                   size_t target_len, size_t body_max);
+/** Longest BX M batch id (m_batch.c emit_bxm_to_remote_member's
+ * "<yxx><time><index>" in a 16-byte buffer). */
+#define BX_M_ID_MAX 15
+extern size_t ircd_relay_face_len(const char *nick, const char *user,
+                                  const char *host, const char *realhost);
+extern char ircd_statusmsg_prefix(const char *target);
+extern const char *ircd_statusmsg_unlead(char status, const char *text);
+extern size_t ircd_bx_echo_text_room(size_t nick_len, size_t msgid_len,
+                                     size_t ctags_len, int multiline,
+                                     size_t body_max);
+extern size_t ircd_split_len(const char *text, size_t len, size_t room);
+extern size_t ircd_keyvalue_line_len(size_t server_len, size_t viewer_len,
+                                     size_t target_len, size_t key_len,
+                                     size_t vis_len, size_t value_len);
 extern int ircd_text_mentions(const char* text, const char* nick);
+/** The most units (characters, or stray bytes) a Utf8Needle holds: a
+ * SEARCH text, which one 512-byte server line carries, always fits. */
+#define IRCD_UTF8_NEEDLE_MAX 512
+/** A needle for ircd_utf8_needle_find(), folded once
+ * (ircd_utf8_needle_init()). */
+struct Utf8Needle {
+  unsigned int len;                         /**< units */
+  size_t bytes;                             /**< bytes a match spans */
+  unsigned int unit[IRCD_UTF8_NEEDLE_MAX];  /**< the folded units */
+  unsigned short fail[IRCD_UTF8_NEEDLE_MAX];/**< longest border of unit[0..i] */
+};
+extern int ircd_utf8_needle_init(struct Utf8Needle* nd, const char* needle);
+extern const char* ircd_utf8_needle_find(const struct Utf8Needle* nd,
+                                         const char* hay);
 extern char* ircd_json_escape(char* dst, size_t dstlen, const char* src);
+extern char* ircd_tag_value_unescape(char* s);
 extern int         unique_name_vector(char* names, char token,
                                       char** vector, int size);
 extern int         token_vector(char* names, char token,
@@ -151,7 +188,23 @@ static __inline__ NTL_HDR_strCasediff { NTL_SRC_strCasediff }
 #endif /* FORCEINLINE */
 
 
+/** The mint time a msgid carries (ms since epoch), or 0 when the string
+ * is not exactly the form generate_msgid() mints (see ircd_string.c). */
 extern uint64_t msgid_decode_time_ms(const char *msgid);
+/** The msgid of the JOIN that event @a event (its msgid) shows in channel
+ * @a chname for the hidden member with numeric @a server_yxx +
+ * @a user_yxx: the same on every server that has the event's msgid, and
+ * 1 ms before it.  0 when @a event is not a minted msgid (see
+ * ircd_string.c). */
+extern int msgid_derive_join(char *out, size_t outlen, const char *event,
+                             const char *chname, const char *server_yxx,
+                             const char *user_yxx);
+/** msgid_decode_time_ms(), also 0 when that time is more than
+ * @a max_ahead_ms past @a now_ms (0 = no such bound): for ids clients
+ * hand back as CHATHISTORY selectors.  @a now_ms is the later of the
+ * wall clock and the local HLC (hlc_reference_now_ms). */
+extern uint64_t msgid_decode_ref_time_ms(const char *msgid, uint64_t now_ms,
+                                         uint64_t max_ahead_ms);
 /** Decode a msgid's full HLC stamp (physical ms + logical counter).
  * Returns 1 on success; 0 for a legacy/foreign msgid. */
 extern int msgid_decode_hlc(const char *msgid, uint64_t *ms_out, uint16_t *logical_out);

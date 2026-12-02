@@ -21,6 +21,26 @@ P10 is the server-to-server protocol used by Undernet-derived IRC servers (inclu
 - **Token**: 1-2 character command abbreviation (defined in `msg.h`)
 - **Parameters**: Space-separated, last param can be prefixed with `:` for spaces
 
+### S2S compact tag region (fork links only)
+
+Toward an IRCv3-aware link (SERVER flag `v`) with `P10_MESSAGE_TAGS` on, a line may start with one compact tag region (`format_s2s_tags_with_client`, send.c; parsed in `parse_server`, parse.c):
+
+```
+@A<time_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,F<msgid>][,P[<status>]][,C<client-tags>] <line>
+```
+
+| Segment | Meaning |
+|---|---|
+| `A` | version; the event's time (7 base64) and msgid (14) |
+| `,S` / `,H` | bouncer session id of the line's client / its hold mark (beside `,S` only) |
+| `,M` | multiline framing on `ML` lines: flag (`+` `c` `-` `.`) + batch reference |
+| `,F` | multiline fallback mark on a `P`/`O` line: one of the single-line fallback lines (preview lines and the `[N more lines]` NOTICE) an originating server sent for multiline message `<msgid>`, which it stored whole. A server the line passes through does not store it (`store_relayed_pm`, ircd_relay.c) and re-arms `,F` toward its next fork hop; the target's own server stores it as usual. Server-to-server only. |
+| `,P` | status-message PRIVMSG mark on a `WC`/`WH`/`WV` line (#226), no data: the line is a `PRIVMSG @#chan` (`%#chan`, `+#chan`). The line is the one a `NOTICE @#chan` sends, lead `@ `/`% `/`+ ` included, so legacy servers (no tag region) and fork servers that do not know `,P` show today's `NOTICE @#chan :@ <text>`. A server that reads it (`server_relay_channel_statusmsg`, ircd_relay.c) gives its own members `PRIVMSG @#chan :<text>` -- exactly the token's two-byte lead stripped (`ircd_statusmsg_unlead`); a missing lead means the NOTICE form -- relays the line unchanged and re-arms `,P` (`sendcmdto_set_statusmsg_privmsg`, send.c). Never stored. Sent only toward a link without `S`; an `S` link gets the `,P<status>` form. Server-to-server only. |
+| `,P<status>` | status message (#226), one byte `@`/`%`/`+`: the line, a `P` or `O` to `#chan` (no status in the target), is a `PRIVMSG`/`NOTICE` to `<status>#chan`. Sent only to a link that announced `S` in its SERVER flags (`FLAG_STATUSMSG_AWARE`); every other link gets the wall line (`WC`/`WH`/`WV`, lead included, bare `,P` for a PRIVMSG toward a `v` link), so a server that would deliver a `P #chan` to the whole channel never sees one. The receiver (`server_relay_tagged_statusmsg` → `server_relay_statusmsg_core`, ircd_relay.c) delivers `PRIVMSG|NOTICE <status>#chan :<text>` to members with that status or higher and relays it per link the same way; it is never stored. Any other data is ignored. Server-to-server only. |
+| `,C` | client-only tags, **always last** (its value may contain commas, it runs to the end of the region) |
+
+A receiver skips a segment letter it does not know (parse.c `default:`), and does not relay it: a new segment rolls out without breaking older fork servers, which simply do not act on it. Legacy links never get the region.
+
 ## Numeric Format
 
 | Type | Format | Example | Description |
@@ -88,6 +108,30 @@ The numeric is derived from the server's position in the network and uses a base
 | `EB` | END_OF_BURST | End of netburst |
 | `EA` | EOB_ACK | End of burst acknowledgment |
 
+## Bouncer nick requests: `BX W` and SERVER flag `N`
+
+- **SERVER flag `N`** (`FLAG_NICKWRITER`): the server is the one writer of its session users' nicks and handles `BX W`.  Announced unconditionally in our own SERVER line (`+...vF[H]N`) and repeated when relaying another server's SERVER line; a legacy server never repeats it, so every server behind a legacy or older fork hop is seen without it.  `nick_writer_route(home)` = every server from `home` up to our link is IRCv3-aware and has `N`.
+- **`<DS> BX W <device YYXXX> <nick> <ts>`** — a bouncer device on DS asks its primary's server for a rename; sent only on an all-`N` route, toward `cli_from(primary)`, by `sendcmdto_one`.  The primary's server answers an accepted rename with an ordinary `<P> N <nick> <ts>` to EVERY link (the request's included), a refusal with the numeric (432/433/437/438) addressed to the device's numeric.  Never sent to a legacy server.
+- **`<S> BX W <device> <nick> <ts> R`** — a returned request: the device was promoted on the request's side while it was in flight; sourced by the server returning it (a line under DS's own prefix coming back to DS is a fake direction).
+- Receivers accept a request only from the device's own server over the device's direction and never for a client of their own; a forged line is a protocol violation (DESYNCH wallops).  Older fork servers forward an unknown BX subcommand cut to its letter (`BX W` alone), which is why the route needs `N` on every hop.
+
+## Bouncer session echo: `BX E` and `BX M` (#229)
+
+A DM one device of a session sends is copied to the session's devices on other servers (`bounce_echo_pm_to_session`, m_batch.c's multiline DM loop).  Both lines are addressed to the device's numeric, sourced from the sender's server, and only ever routed toward fork servers (an alias is known only through BX C).  `BX M` also delivers a multiline DM to the *recipient's* devices on other servers (m_batch.c); there the `<primary>` field is the sender.
+
+```
+[@A<time><msgid>,C<client-tags> ]<S> BX E <dest YYXXX> <primary YYXXX> <P|O> <target-nick> <msgid|*> :<text>
+[@A<time><msgid>,C<client-tags> ]<S> BX M +<bid> <dest> <primary> <P|O> <target-nick> <msgid|*> [@<client-tags>] :<line>
+<S> BX M <bid> <dest> :<line>        (c<bid>: a draft/multiline-concat line)
+<S> BX M -<bid> <dest> :<paste-url>
+```
+
+- **Tag region** (fork senders since #229): the message's time and the sender's client-only tags ride the compact tag region of `BX E` and of the BX M start line (`sendcmdto_one_region`), only toward a link where `send_s2s_tags_on()` holds (IRCv3-aware, `P10_MESSAGE_TAGS`) and only with a 14-char msgid; otherwise the bare line.  Since #163 the region goes with or without client tags (`@A<time><msgid>` alone when there are none): the receiver must read the copy's time from the region, where a peer clock too far ahead has already been replaced by its own (parse_server), and not from the msgid, which still carries the origin's clock.  Whole up to 4094 bytes, outside the 510-byte body, so the text budget is unchanged.
+- **Receiver** (`bounce_alias_echo`, `bounce_alias_multiline_echo`): the region is used only when it is the current line's stash AND its msgid equals the line's msgid parameter (`bounce_bx_event_pick`, bouncer_wire.c; a deferred line keeps its own copy for its replay, which runs during the BX C).  Otherwise the time is the one the msgid carries (`msgid_decode_time_ms`) and there are no tags.  Delivered through `sendcmdto_one_delivery` with that event armed: the recipient's msgid and time, the client tags only to a device with message-tags (decided on the device's own server), never its label or open batch.  A BX M batch keeps its tags on the heap (region ahead of the body parameter) and its opener carries time, msgid, account and tags like the local echo's.  Only connections with echo-message get either (bouncer-architecture #11).
+- **BX M body `@<client-tags>`**: what older servers read.  A new sender adds it only when whole -- at most `BX_M_BODY_CTAGS_MAX` (511, an older receiver's buffer) and the untagged line, first line's text included, still fits 510 bytes (`bounce_bxm_body_ctags_sendable`, measured with the send's own format `BXM_START_CTAGS_FMT`); otherwise an older receiver delivers the batch untagged.  (An older sender sends it regardless; with long tags its line is cut at 510, the text parameter is lost and its receiver takes the tag string as the first line.)
+- **Middle fork hop**: re-sends BX E and a BX M start line (with or without the body parameter) through `sendcmdto_one_ctags`, keeping the region under the same guard; an older middle hop strips the region (the far receiver then decodes the time, no tags) and drops a start line that has the body parameter.
+- **Skew**: new→new tags + exact time; old sender or old middle → exact time from the msgid, no tags; old receiver → as before.  A copy that arrives without a region (an older sender or middle hop, tags off on a link) takes the msgid's time unchecked: with the origin's clock too far ahead it shows that clock's time while every other line of the message shows ours.  `*` lines (per-line `BX E` fallback lines after the first) have neither msgid nor time.
+
 ## SASL P10 Protocol
 
 ### Message Format
@@ -112,7 +156,8 @@ SASL <target> <source>!<fd>.<cookie> <subcmd> <data> [ext]
 | `C` | Both | Continue (base64 auth data) | `m_sasl.c:240` | `handle_sasl_input()` |
 | `D` | Both | Done (`S`=success, `F`=fail, `A`=abort) | `m_sasl.c:248` | `handle_sasl_input()` |
 | `L` | X3→Nef | Login (account name, timestamp) | `m_sasl.c:243` | Outbound only |
-| `M` | X3→Nef | Mechanisms list (for 908 numeric) | `m_sasl.c:273` | Outbound only |
+| `M` | X3→Nef | Per-session: mechanisms list for one client's exchange (for 908 numeric) | `m_sasl.c:273` | Outbound only |
+| `M` | services→all | Network-wide: `SASL * * M :<list>`, the mechanisms services offer; fork servers store it (`sasl_mechanisms_announced()`, for the `sasl=` cap value; clients get CAP NEW/DEL only when what CAP LS says changes; cleared when a server matching `SASL_SERVER` leaves) and every server relays it unchanged | `ms_sasl`, `*` branch | Outbound only |
 
 **Important**: X3 may send `I` (Impersonation) but Nefarious does NOT handle it - silently ignored.
 
@@ -135,7 +180,7 @@ Client              Nefarious                    X3
   |                     |                         |
   |                     |<--SASL src tgt L acct---|  (login info)
   |                     |<--SASL src tgt D S------|  (done, success)
-  |<--904 LOGGEDIN------|                         |
+  |<--900 LOGGEDIN------|                         |
   |<--903 SASLSUCCESS---|                         |
   |--CAP END----------->|                         |
   |                     |                         |
@@ -143,7 +188,9 @@ Client              Nefarious                    X3
 
 ### SASL Flow - Post-Registration (REAUTHENTICATE)
 
-For token refresh after the user is already registered (introduced via `N`):
+Re-authentication after the user is already registered (introduced via `N`). Only a client that sent `CAP LS 302` (SASL 3.2) gets here; any other registered client's AUTHENTICATE is answered 462 by the ircd and nothing goes to services. What it may prove is `SASL_REAUTH`'s (sasl-keycloak skill): under `refresh`/`same` an `L` naming another account than the client's is refused at once (907, the exchange ends, the `D S` after it reaches nobody); under `any` (the default) the `D S` changes the account and the ircd announces `AC <user> M <account> <ts>` (X3's ts from the `L`) -- except for a bouncer session's connection (907). A client that had no account may log in for the first time (`AC R`). An `M` reply (908) ends the exchange at once with 904.
+
+`AC <user> M` has two senders: X3's RENAME (`irc_rename()`, from X3's server, no ts) and the user's own server after a SASL account change (ts slot always present, "0" when unknown). Relays keep the source, so a receiver tells them apart by it (rename: the strict-presence window carries over; switch: it does not).
 
 ```
 Client              Nefarious                    X3
@@ -158,15 +205,15 @@ Client              Nefarious                    X3
   |--AUTHENTICATE <jwt>-|                         |
   |                     |--SASL tgt src C <jwt>-->|
   |                     |                         |
-  |                     |<--SASL src tgt L newacct|  (may be same or different)
+  |                     |<--SASL src tgt L acct---|  (must be the client's own)
   |                     |<--SASL src tgt D S------|
-  |<--904 LOGGEDIN------|                         |
+  |<--900 LOGGEDIN------|                         |
   |<--903 SASLSUCCESS---|                         |
   |                     |                         |
-  |                     |==AC usrnum newacct ts==>|  (broadcast if registered)
+  |                     |==AC usrnum R acct ts===>|  (first login after registration only)
 ```
 
-**Key**: After successful post-registration SASL, Nefarious MUST send `AC` to propagate the account change network-wide (only if user was already introduced via `N`).
+**Key**: A first login after registration sends `AC R` network-wide (the user was already introduced via `N`). A refresh of the same account sends no `AC`; a login naming another account is refused, so SASL never produces `AC M`.
 
 ## ACCOUNT (AC) Command
 
@@ -425,6 +472,8 @@ B #chan 1234567890 +nt ABAAB,ABAAC:o999,ABAAD:v
 
 **Server flag**: Servers with oplevels support include `o` in their SERVER flags.
 
+**Server flag `S`** (`FLAG_STATUSMSG_AWARE`, #226): the server relays a status message (`PRIVMSG`/`NOTICE` to `@#chan`, `%#chan`, `+#chan`) as the `P`/`O` it is, marked `,P<status>`. Always announced. A status message is never stored in history.
+
 ### FEAT_HALFOPS
 
 **Default**: FALSE
@@ -635,10 +684,18 @@ All IRC messages sent to clients supporting `message-tags` capability MUST inclu
 
 `generate_msgid()` (send.c) produces a contiguous 14-char HLC-seeded token — no separators, no startup timestamp:
 ```
-<server_numeric:2><hlc_logical_b64:3><counter_b64:9>
+<server_numeric:2><hlc_logical_b64:3><hlc_time_ms_b64:7><counter_b64:2>
 ```
 
-Example: `ABAAAAAAAAAAAB` (2-char `cli_yxx(&me)` + 3-char base64 HLC logical + 9-char base64 `++MsgIdCounter`).
+Example: `ABAAAaHr8hyhOd` (2-char `cli_yxx(&me)` + 3-char base64 HLC logical + 7-char base64 HLC physical time in ms + 2-char base64 `++MsgIdCounter & 0xFFF`). `msgid_decode_time_ms()` (ircd_string.c) reads the mint time back out of any such id.
+
+**Derived msgid: a delayed-join reveal's JOIN (N067).** Every server shows a hidden (+D) member itself, on the event that reveals it (a message, a TOPIC, a MODE giving status, `-D`), and that JOIN is not relayed. Its msgid is not minted: `msgid_derive_join()` makes it from the event's msgid, the channel's name (lower case) and the member's numeric, so every server that has the event's msgid has the same JOIN msgid, with nothing extra on the wire:
+```
+<h bits 26-15:2><logical:3><event_time_ms - 1:7><h bits 38-27:2>
+h = 64-bit FNV-1a of event msgid, NUL, server numeric, NUL, client numeric, NUL, channel, NUL; then h ^= h >> 33, h *= 0xff51afd7ed558ccd, h ^= h >> 33
+logical = 0x8000 | (h & 0x7FFF)
+```
+It decodes like a minted id, 1 ms before the event (the JOIN sorts before the event it precedes). Logical bit 15 keeps it apart from minted ids: `hlc_step()` carries into the physical time at `HLC_LOGICAL_MAX` (0x7FFF), so a minted logical never has it. The hash has 39 bits: two reveals of the same millisecond that differ in event, channel or member share an id with probability 2^-39. The event's msgid is the one the line arrived with (`cli_s2s_msgid` of the inbound link), or, when the event starts here or came untagged and mints after the reveal, the id that mint will return (`generate_msgid_ahead()`, send.c). A server that does not derive (an older build) mints its own JOIN msgid; servers on either side of it still agree with each other.
 
 ### Implementation in m_batch.c
 

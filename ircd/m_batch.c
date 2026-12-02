@@ -58,13 +58,19 @@
 #include "s_misc.h"
 #include "s_user.h"
 #include "ircd_relay.h"
+#include "ml_split.h"
 #include "msgq.h"
 #include "class.h"
 #include "bouncer_session.h"
+#include "bouncer_wire.h"
+#include "m_batch.h"
 #include "history.h"
 #include "history_trim_codec.h"
 #include "ml_content.h"
+#include "ml_fallback.h"
+#include "ml_route.h"
 #include "paste_listener.h"
+#include "persistence_profile.h"
 #include "webpush.h"
 #include "webpush_store.h"
 
@@ -128,25 +134,35 @@ static const char *generate_paste_url(const char *msgid,
  *
  * Returns: length written, or 0 if no tags (no @ prefix needed)
  */
-static int format_batch_open_tags(char *buf, size_t buflen,
-                                   struct Client *to, struct Client *from,
-                                   const char *timebuf, const char *msgid,
-                                   const char *label, const char *ctags)
+static int batch_open_tags(char *buf, size_t buflen,
+                           struct Client *to, struct Client *from,
+                           const char *timebuf, const char *msgid,
+                           const char *label, const char *ctags, int nest)
 {
   size_t pos = 0;
   int use_tags = CapOwnHas(to, CAP_MSGTAGS);
-  int has_label = (label && *label && CapOwnHas(to, CAP_LABELEDRESP));
+  int has_label = (label && *label && LabeledResponseInUse(to));
   int has_ctags = (ctags && *ctags && use_tags);
   int has_account = (use_tags && from && IsUser(from) && IsAccount(from)
                      && CapOwnHas(to, CAP_ACCOUNTTAG));
+  /* A batch opened inside another open on @a to's answer (the echo inside
+   * the labeled-response batch of the multiline batch's answer) is nested
+   * in it: its BATCH + line carries @batch=<that batch> (send.c's
+   * nesting model).  Only the sender's own connection has one open here. */
+  const char *parent = (nest && MyConnect(to) && CapOwnHas(to, CAP_BATCH))
+                       ? cli_batch_id(to) : "";
 
-  if (!use_tags && !has_label)
+  if (!use_tags && !has_label && !parent[0])
     return 0;
 
   buf[0] = '\0';
   str_appendf(buf, buflen, &pos, "@");
-  if (has_label)
+  if (parent[0])
+    str_appendf(buf, buflen, &pos, "batch=%s", parent);
+  if (has_label) {
+    if (pos > 1) str_appendf(buf, buflen, &pos, ";");
     str_appendf(buf, buflen, &pos, "label=%s", label);
+  }
   if (use_tags && timebuf && *timebuf) {
     if (pos > 1) str_appendf(buf, buflen, &pos, ";");
     str_appendf(buf, buflen, &pos, "time=%s", timebuf);
@@ -167,6 +183,35 @@ static int format_batch_open_tags(char *buf, size_t buflen,
   return (int)pos;
 }
 
+static int format_batch_open_tags(char *buf, size_t buflen,
+                                  struct Client *to, struct Client *from,
+                                  const char *timebuf, const char *msgid,
+                                  const char *label, const char *ctags)
+{
+  return batch_open_tags(buf, buflen, to, from, timebuf, msgid, label, ctags, 1);
+}
+
+/** The BATCH + opener tags of a multiline batch DELIVERED to \a to, a
+ * line that answers none of its commands (a session echo another server
+ * sent as BX M, #229): time, msgid, account and the sender's client-only
+ * tags on \a to's own caps, as the local echo's opener carries them, and
+ * never nested in a batch \a to has open or labeled.
+ * @param[in] time_ms The batch's time (epoch ms); 0 = now.
+ * @return Bytes written ("@... "), or 0 for no tags. */
+int format_batch_open_tags_delivered(char *buf, size_t buflen,
+                                     struct Client *to, struct Client *from,
+                                     uint64_t time_ms, const char *msgid,
+                                     const char *ctags)
+{
+  char timebuf[32];
+
+  if (time_ms)
+    ms_to_time_tag(timebuf, sizeof(timebuf), time_ms);
+  else
+    format_time_tag(timebuf, sizeof(timebuf));
+  return batch_open_tags(buf, buflen, to, from, timebuf, msgid, NULL, ctags, 0);
+}
+
 /* Forward declarations: deliver_multiline_dm_to_one calls helpers
  * defined later in the file.  send_multiline_fallback is non-static so
  * bouncer_session.c can reuse it from the BX M (multiline echo)
@@ -176,7 +221,8 @@ extern void send_multiline_fallback(struct Client *sptr, struct Client *to,
                                      struct SLink *messages, int total_lines,
                                      int is_channel, struct Channel *chptr,
                                      const char *paste_url_str,
-                                     const char *client_tags, int is_notice);
+                                     const char *client_tags, int is_notice,
+                                     uint64_t time_ms);
 static const char *get_displayed_host(struct Client *sptr);
 static void emit_bxm_to_remote_member(struct Client *member,
                                        const char *member_numeric,
@@ -185,6 +231,7 @@ static void emit_bxm_to_remote_member(struct Client *member,
                                        struct Connection *con,
                                        int is_notice,
                                        const char *batch_base_msgid,
+                                       uint64_t batch_time_ms,
                                        const char *batch_paste_url,
                                        int member_index);
 
@@ -229,13 +276,19 @@ static int deliver_multiline_dm_to_one(struct Client *sptr,
   if (!route_to || !wire_target || !MyConnect(route_to))
     return 0;
 
-  if (CapActive(route_to, CAP_DRAFT_MULTILINE) && CapActive(route_to, CAP_BATCH)) {
+  if (MultilineInUse(route_to)) {
     /* Proper draft/multiline BATCH wrapper preserves concat semantics. */
-    char batchid[16];
-    const char *label = preserve_label ? con_ml_label(con) : NULL;
+    char batchid[BATCH_REF_SIZE];
+    /* The echo to the sender is the answer's: the label it carries is the
+     * answer's own (armed from the batch's), and only when it is the one
+     * line of the answer -- inside the answer's labeled-response batch it
+     * carries that batch instead (format_batch_open_tags). */
+    const char *label = (preserve_label && !cli_labeled_batch(route_to)
+                         && cli_label(route_to)[0] && !cli_label_responded(route_to))
+                        ? cli_label(route_to) : NULL;
 
-    ircd_snprintf(0, batchid, sizeof(batchid), "%s%u",
-                  NumNick(sptr), con_batch_seq(cli_connect(route_to))++);
+    batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
+                  cli_yxx(sptr), con_batch_seq(cli_connect(route_to))++);
 
     {
       char tagbuf[512];
@@ -243,6 +296,8 @@ static int deliver_multiline_dm_to_one(struct Client *sptr,
                      batch_timebuf, batch_base_msgid,
                      (label && label[0]) ? label : NULL,
                      con_ml_client_tags(con));
+      if (label && label[0])
+        cli_label_responded(route_to) = 1;   /* the echo answers the label */
       /* Per IRCv3 multiline spec, the BATCH +id opener uses the user
        * as source, not the server — clients use the wrapper's source
        * to route the batch to the correct conversation window. */
@@ -293,7 +348,7 @@ static int deliver_multiline_dm_to_one(struct Client *sptr,
     send_multiline_fallback(sptr, route_to, wire_target, batch_base_msgid,
                              con_ml_messages(con), con_ml_msg_count(con),
                              0, NULL, batch_paste_url,
-                             con_ml_client_tags(con), is_notice);
+                             con_ml_client_tags(con), is_notice, 0);
     return 1;
   }
 }
@@ -326,7 +381,17 @@ static int deliver_multiline_dm_to_one(struct Client *sptr,
  * member_index is the loop index of the alias within its session;
  * baked into the batch_id to keep concurrent emissions to different
  * aliases from colliding on the receiver's per-link batch table.
+ *
+ * The client-only tags and the batch's time ride the start line's tag
+ * region toward a link that takes S2S tags (#229), whole up to 4094
+ * bytes, outside the 510-byte body.  For receivers that do not read the
+ * region the start line also carries them as its body "@<ctags>"
+ * parameter, only when that is whole (bounce_bxm_body_ctags_sendable):
+ * at most BX_M_BODY_CTAGS_MAX bytes and the line still fits, so the
+ * text parameter is never cut off; otherwise such a receiver delivers
+ * the batch untagged.
  */
+
 static void emit_bxm_to_remote_member(struct Client *member,
                                        const char *member_numeric,
                                        struct Client *sender_primary,
@@ -334,6 +399,7 @@ static void emit_bxm_to_remote_member(struct Client *member,
                                        struct Connection *con,
                                        int is_notice,
                                        const char *batch_base_msgid,
+                                       uint64_t batch_time_ms,
                                        const char *batch_paste_url,
                                        int member_index)
 {
@@ -355,18 +421,30 @@ static void emit_bxm_to_remote_member(struct Client *member,
     if (first) {
       const char *msgid = (batch_base_msgid && *batch_base_msgid)
                           ? batch_base_msgid : "*";
-      if (ctags && *ctags) {
-        sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, member,
-                      "M +%s %s %s%s %s %s %s @%s :%s",
-                      bxm_batch_id, member_numeric,
-                      NumNick(sender_primary), bx_tok,
-                      cli_name(acptr), msgid, ctags, text);
+      size_t clen = ctags ? strlen(ctags) : 0;
+      /* Measured with the format the line is sent with (one literal, so
+       * the two cannot drift): the body parameter goes out only when the
+       * whole line, text included, fits untagged. */
+      int body_ctags = bounce_bxm_body_ctags_sendable(clen,
+             send_s2s_untagged_fits(&me, TOK_BOUNCER_TRANSFER,
+                                    BXM_START_CTAGS_FMT,
+                                    bxm_batch_id, member_numeric,
+                                    NumNick(sender_primary), bx_tok,
+                                    cli_name(acptr), msgid, ctags, text));
+      if (body_ctags) {
+        sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, member,
+                            batch_time_ms, msgid, ctags,
+                            BXM_START_CTAGS_FMT,
+                            bxm_batch_id, member_numeric,
+                            NumNick(sender_primary), bx_tok,
+                            cli_name(acptr), msgid, ctags, text);
       } else {
-        sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, member,
-                      "M +%s %s %s%s %s %s %s :%s",
-                      bxm_batch_id, member_numeric,
-                      NumNick(sender_primary), bx_tok,
-                      cli_name(acptr), msgid, text);
+        sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, member,
+                            batch_time_ms, msgid, ctags,
+                            "M +%s %s %s%s %s %s %s :%s",
+                            bxm_batch_id, member_numeric,
+                            NumNick(sender_primary), bx_tok,
+                            cli_name(acptr), msgid, text);
       }
       first = 0;
     } else if (concat) {
@@ -422,34 +500,38 @@ void send_multiline_fallback(struct Client *sptr, struct Client *to,
                               struct SLink *messages, int total_lines,
                               int is_channel, struct Channel *chptr,
                               const char *paste_url_str,
-                              const char *client_tags, int is_notice)
+                              const char *client_tags, int is_notice,
+                              uint64_t time_ms)
 {
-  struct SLink *lp;
-  int lines_to_send;
-  int send_notice;
-  int max_preview = feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES);
+  const struct SLink *lp;
+  char timebuf[40], saved[40];
+  int shown, remaining, units = 0;
   const char *msg_str = is_notice ? MSG_NOTICE : MSG_PRIVATE;
 
-  /* Configurable preview budget */
-  if (total_lines <= max_preview) {
-    lines_to_send = total_lines;
-    send_notice = 0;
-  } else {
-    lines_to_send = max_preview;
-    send_notice = 1;
+  /* The preview and "[N more lines]" by the one rule (ml_fallback.h):
+   * blank lines neither shown nor counted.  total_lines is not needed:
+   * the count comes from the lines themselves. */
+  (void)total_lines;
+  ml_fallback_plan(messages, feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES),
+                   &shown, &remaining);
+
+  /* Every line, and the truncation notice, carries the batch's one time
+   * (as its BATCH opener would), over whatever override the caller has. */
+  ircd_strncpy(saved, sendcmdto_get_client_time(), sizeof(saved));
+  if (time_ms) {
+    ms_to_time_tag(timebuf, sizeof(timebuf), time_ms);
+    sendcmdto_set_client_time(timebuf);
   }
 
   /* Send preview lines with server tags (time, msgid) for IRCv3 compliance.
    * Per multiline spec, only the FIRST fallback line carries msgid to avoid
    * duplicate history entries in receiving clients.
    * Client-only tags from BATCH open are included on each fallback line. */
-  int sent = 0;
   int msgid_sent = 0;
-  int use_ctags = (client_tags && *client_tags && CapActive(to, CAP_MSGTAGS));
-  for (lp = messages; lp && sent < lines_to_send; lp = lp->next, sent++) {
-    char *text = lp->value.cp + 1;
-    if (*text == '\0')
-      continue;  /* Skip blank lines in fallback per IRCv3 spec */
+  int use_ctags = (client_tags && *client_tags && CapOwnHas(to, CAP_MSGTAGS));
+  for (lp = ml_fallback_next(messages, &units, shown); lp;
+       lp = ml_fallback_next(lp->next, &units, shown)) {
+    const char *text = lp->value.cp + 1;
     const char *line_msgid = (!msgid_sent) ? msgid : NULL;
     msgid_sent = 1;
     if (use_ctags) {
@@ -478,10 +560,8 @@ void send_multiline_fallback(struct Client *sptr, struct Client *to,
     }
   }
 
-  if (!send_notice)
-    return;
-
-  int remaining = total_lines - sent;
+  if (remaining <= 0)
+    goto done;
 
   /* Truncation NOTICE: fresh msgid (system-generated, not part of user
    * content), tag-aware send so it carries msgid/time.  Source is &me
@@ -514,6 +594,9 @@ void send_multiline_fallback(struct Client *sptr, struct Client *to,
                              acptr, remaining);
     }
   }
+
+done:
+  sendcmdto_set_client_time(saved[0] ? saved : NULL);
 }
 
 /*
@@ -734,6 +817,95 @@ clear_multiline_batch(struct Connection *con)
   con_ml_is_notice(con) = -1;
 }
 
+/** Discard @a cptr's open client multiline batch, if any, silently: the
+ * lines collected so far are freed and never delivered, nothing is sent,
+ * nothing is left to resume or to time out with a FAIL BATCH TIMEOUT
+ * later (the dead-batch reference is not kept either).  For a socket that
+ * is gone (a held ghost's, at its revive) and for draft/multiline going
+ * inert (a CAP change). */
+void multiline_discard_batch(struct Client *cptr)
+{
+  struct Connection *con;
+
+  if (!cptr || !MyConnect(cptr))
+    return;
+  con = cli_connect(cptr);
+  if (con_ml_batch_id(con)[0])
+    clear_multiline_batch(con);
+  con_ml_dead_batch_id(con)[0] = '\0';
+}
+
+/** Fail @a cptr's open client multiline batch: one of its lines could not
+ * be read (parse_client(): a line too long, answered with
+ * ERR_INPUTTOOLONG).  The client hears FAIL BATCH MULTILINE_INVALID, with
+ * no context parameter (the multiline spec defines it as
+ * "FAIL BATCH MULTILINE_INVALID :<description>"), and the batch's reference stays dead,
+ * so its later lines are ignored as for any failed batch.  The FAIL is the
+ * batch's answer: it goes out under the batch's label (con_ml_label, from
+ * its BATCH + line), or none -- never under the cut line's own label,
+ * which its ERR_INPUTTOOLONG answered; that label is put back after.
+ * No-op without an open batch. */
+void multiline_fail_batch(struct Client *cptr)
+{
+  struct Connection *con;
+  char saved[sizeof(((struct Connection *)0)->con_label)];
+  unsigned char responded;
+
+  if (!cptr || !MyConnect(cptr))
+    return;
+  con = cli_connect(cptr);
+  if (!con_ml_batch_id(con)[0])
+    return;
+  memcpy(saved, cli_label(cptr), sizeof(saved));
+  responded = cli_label_responded(cptr);
+  ircd_strncpy(cli_label(cptr), con_ml_label(con), sizeof(saved));
+  cli_label_responded(cptr) = 0;
+  send_fail(cptr, "BATCH", "MULTILINE_INVALID", NULL,
+            "A line of the multiline batch was too long");
+  memcpy(cli_label(cptr), saved, sizeof(saved));
+  cli_label_responded(cptr) = responded;
+  clear_multiline_batch(con);
+}
+
+/** The open client multiline batch of @a cptr is about to be discarded
+ * because draft/multiline went inert (cap_dependents_drop(), before the
+ * CAP ACK), while labeled-response stays in use: a labeled batch (its
+ * label parked in con_ml_label from its BATCH + line) still gets its one
+ * answer -- a labeled ACK, nothing having been delivered.  The CAP line's
+ * own label is put back after.  No-op without an open labeled batch. */
+void multiline_discard_answer(struct Client *cptr)
+{
+  struct Connection *con;
+  char saved[sizeof(((struct Connection *)0)->con_label)];
+  unsigned char responded;
+
+  if (!cptr || !MyConnect(cptr))
+    return;
+  con = cli_connect(cptr);
+  if (!con_ml_batch_id(con)[0] || !con_ml_label(con)[0])
+    return;
+  memcpy(saved, cli_label(cptr), sizeof(saved));
+  responded = cli_label_responded(cptr);
+  ircd_strncpy(cli_label(cptr), con_ml_label(con), sizeof(saved));
+  cli_label_responded(cptr) = 0;
+  send_labeled_ack(cptr);
+  memcpy(cli_label(cptr), saved, sizeof(saved));
+  cli_label_responded(cptr) = responded;
+}
+
+/** A Connection is freed (list.c, dealloc_connection()): the lines of a
+ * client multiline batch it still had open go with it.  Nothing is sent
+ * (the client is gone); without this they leaked -- a client that quit, or
+ * was killed, between its BATCH + and BATCH - lines. */
+void multiline_free_connection(struct Connection *con)
+{
+  if (con && con_ml_messages(con))
+    clear_multiline_batch(con);
+}
+
+static int ml_label_arm(struct Client *sptr);
+static void ml_label_disarm(struct Client *sptr, int armed);
+
 /** Check for and handle client batch timeout.
  * Called periodically from check_pings().
  * @param[in] cptr Client to check.
@@ -759,9 +931,15 @@ check_client_batch_timeout(struct Client *cptr)
   if (CurrentTime - con_ml_batch_start(con) < timeout)
     return 0; /* Not timed out yet */
 
-  /* Batch has timed out - send FAIL and clear */
-  send_fail(cptr, "BATCH", "TIMEOUT", con_ml_batch_id(con),
-            "Batch timed out");
+  /* Batch has timed out - send FAIL and clear.  The FAIL is the batch's
+   * answer: it carries the batch's label (armed for it: no line is being
+   * handled now). */
+  {
+    int armed = ml_label_arm(cptr);
+    send_fail(cptr, "BATCH", "TIMEOUT", con_ml_batch_id(con),
+              "Batch timed out");
+    ml_label_disarm(cptr, armed);
+  }
   clear_multiline_batch(con);
   return 1;
 }
@@ -782,6 +960,7 @@ multiline_add_message(struct Client *sptr, const char *target,
   struct SLink *lp;
   int len;
   char *msgcopy;
+  int armed;
 
   /* PRIVMSG/NOTICE pass NULL when the line has no text parameter; it is
    * an empty line, and it was copied with strcpy(.., NULL) below. */
@@ -790,6 +969,11 @@ multiline_add_message(struct Client *sptr, const char *target,
 
   if (!con_ml_batch_id(con)[0])
     return 0;  /* No active batch */
+
+  /* A FAIL below ends the batch: it answers the batch's label (the line it
+   * is sent on has none of its own) -- disarmed again when the line is
+   * taken. */
+  armed = ml_label_arm(sptr);
 
   /* IRCv3 multiline spec: target must match batch target */
   if (target && con_ml_target(con)[0] &&
@@ -806,7 +990,8 @@ multiline_add_message(struct Client *sptr, const char *target,
   if (con_ml_is_notice(con) < 0) {
     con_ml_is_notice(con) = is_notice ? 1 : 0;
   } else if ((con_ml_is_notice(con) != 0) != (is_notice != 0)) {
-    send_fail(sptr, "BATCH", "MULTILINE_INVALID", con_ml_batch_id(con),
+    /* No context: "FAIL BATCH MULTILINE_INVALID :<description>" (spec). */
+    send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
               "Cannot mix PRIVMSG and NOTICE in multiline batch");
     clear_multiline_batch(con);
     return -1;
@@ -816,8 +1001,8 @@ multiline_add_message(struct Client *sptr, const char *target,
 
   /* IRCv3 multiline spec: concat flag on blank line is invalid */
   if (concat && len == 0) {
-    send_fail(sptr, "BATCH", "MULTILINE_INVALID",
-              con_ml_batch_id(con),
+    /* No context: "FAIL BATCH MULTILINE_INVALID :<description>" (spec). */
+    send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
               "Cannot use concat tag on blank line");
     clear_multiline_batch(con);
     return -1;
@@ -870,6 +1055,7 @@ multiline_add_message(struct Client *sptr, const char *target,
   con_ml_total_bytes(con) += len
       + ((con_ml_msg_count(con) > 1 && !concat) ? 1 : 0);
 
+  ml_label_disarm(sptr, armed);
   return 0;
 }
 
@@ -970,13 +1156,431 @@ ml_send_line(struct Client *from, struct Client *server, char flag,
   }
 }
 
+/** Send a multiline DM to a remote user, from its originating server, as
+ * the single-line fallback: the batch's lines with text, at most
+ * MULTILINE_LEGACY_MAX_LINES of them, then -- when lines with text are
+ * left -- one truncation NOTICE saying how many, with the paste URL.
+ *
+ * Used whenever the way to the target's server does not carry ML
+ * (ml_route_carries_multiline): a legacy server next to us, or further
+ * along behind a server that would take the batch and then have nowhere
+ * to pass it.  The lines are ordinary PRIVMSG/NOTICE lines routed toward
+ * the target like any single-line DM, so every server on the way, of any
+ * version, forwards them.  Sent the way relay_private_message sends a
+ * DM: the client tags and, on the first line, the batch's msgid and time
+ * ride in the S2S tag region toward an IRCv3-aware next hop; a legacy
+ * next hop gets the bare line (sendcmdto_one_tags_with_client).  The
+ * other lines and the NOTICE take their own msgids.
+ *
+ * Every line, the NOTICE included, also carries the fallback mark
+ * ,F<msgid> toward an IRCv3-aware hop: this server stores the batch
+ * whole, so a fork server the lines merely pass through does not store
+ * them as single PMs (server_relay_private_message); only the target's
+ * own server does, as what its client saw.
+ *
+ * - NOTICE stays NOTICE: \a is_notice picks the command of every line.
+ * - Blank lines are not sent (the fallback skips them, as the client
+ *   fallback does) and so are not counted either: neither in the preview
+ *   budget nor in "[N more lines]", which counts the lines with text that
+ *   were not sent.  No lines left, no NOTICE.
+ * - An alias sender is sent as its primary (bouncer invariant #10: a
+ *   server that does not know aliases drops a line from one), except
+ *   toward the primary's own direction, where the primary's numeric would
+ *   come back to the server it lives on (relay_private_message's rule).
+ *
+ * The caller disarms the client event time after its S2S sends
+ * (sendcmdto_set_s2s_tags also arms the client @time).
+ *
+ * @param[in] sptr Sender (local).
+ * @param[in] acptr Target (remote user).
+ * @param[in] messages The batch's lines (flag byte + text).
+ * @param[in] client_tags The batch's client-only tags, or NULL.
+ * @param[in] is_notice Non-zero for a NOTICE batch.
+ * @param[in] time_ms The batch's event time (epoch ms).
+ * @param[in] msgid The batch's msgid.
+ * @param[in] paste_url The batch's paste URL, or NULL.
+ */
+static void
+ml_send_dm_fallback(struct Client *sptr, struct Client *acptr,
+                    struct SLink *messages, const char *client_tags,
+                    int is_notice, uint64_t time_ms, const char *msgid,
+                    const char *paste_url)
+{
+  struct Client *from = sptr;
+  const struct SLink *lp;
+  int shown, left, units = 0;
+  int sent = 0;
+
+  if (IsBouncerAlias(sptr) && cli_alias_primary(sptr)) {
+    from = cli_alias_primary(sptr);
+    if (!MyUser(from) && cli_from(from) == cli_from(acptr))
+      from = sptr;
+  }
+
+  ml_fallback_plan(messages, feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES),
+                   &shown, &left);
+  for (lp = ml_fallback_next(messages, &units, shown); lp;
+       lp = ml_fallback_next(lp->next, &units, shown)) {
+    const char *text = lp->value.cp + 1;
+
+    if (sent == 0)
+      sendcmdto_set_s2s_tags(time_ms, msgid);
+    sendcmdto_set_s2s_fallback(msgid);
+    if (is_notice)
+      sendcmdto_one_tags_with_client(from, CMD_NOTICE, acptr,
+                                     sent == 0 ? msgid : NULL, client_tags,
+                                     "%C :%s", acptr, text);
+    else
+      sendcmdto_one_tags_with_client(from, CMD_PRIVATE, acptr,
+                                     sent == 0 ? msgid : NULL, client_tags,
+                                     "%C :%s", acptr, text);
+    sent++;
+  }
+
+  if (left > 0) {
+    /* Truncation NOTICE: an event of its own (fresh msgid, its mint
+     * time), sourced from the sender so it lands in the conversation. */
+    char trunc_msgid[S2S_MSGID_BUFSIZE];
+
+    generate_msgid(trunc_msgid, sizeof(trunc_msgid));
+    sendcmdto_set_s2s_tags(history_event_time_ms(NULL), trunc_msgid);
+    sendcmdto_set_s2s_fallback(msgid);
+    if (paste_url)
+      /* URL outside the bracket so linkifiers don't grab the ']'. */
+      sendcmdto_one_tags_with_client(from, CMD_NOTICE, acptr, trunc_msgid,
+                                     NULL, "%C :[%d more lines] %s",
+                                     acptr, left, paste_url);
+    else
+      sendcmdto_one_tags_with_client(from, CMD_NOTICE, acptr, trunc_msgid,
+                                     NULL,
+                                     "%C :[%d more lines - connect to a multiline-capable server to view]",
+                                     acptr, left);
+  }
+}
+
+/** The number of direct server links (cli_serv(&me)->down): the most
+ * distinct links ml_channel_links() can return. */
+static int
+ml_down_count(void)
+{
+  struct DLink *lp;
+  int n = 0;
+
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next)
+    n++;
+  return n;
+}
+
+/** The server links a channel multiline line is routed toward (W5 Task 13).
+ *
+ * Every distinct direct server link (IsServer) with a member of \a chptr
+ * behind it that is not ours (local members are delivered here), in member
+ * order, \a skip_link excluded.  Multiline's own local delivery skips no
+ * member, so neither does this: every server whose local delivery would
+ * reach a member -- and so every server whose receive window is open -- is
+ * on the list.  Deduplicated in \a links itself: the walks this replaces
+ * marked links with private counters in cli_sentalong(), a field that holds
+ * send.c's own sentalong_marker values, so a link a channel send had last
+ * marked with the same number was skipped (F-4).
+ *
+ * @param[in] chptr Channel (NULL: none).
+ * @param[in] skip_link Link to leave out (the one the batch came on), or NULL.
+ * @param[out] links Filled with the links found.
+ * @param[in] max Size of \a links: the number of direct server links
+ *            (ml_down_count()).
+ * @return The number of links in \a links.
+ */
+static int
+ml_channel_links(struct Channel *chptr, struct Client *skip_link,
+                 struct Client **links, int max)
+{
+  struct Membership *member;
+  int n = 0;
+  int i;
+
+  if (!chptr || !links || max <= 0)
+    return 0;
+  for (member = chptr->members; member; member = member->next_member) {
+    struct Client *server;
+
+    if (MyConnect(member->user))
+      continue;
+    server = cli_from(member->user);
+    if (!IsServer(server) || server == skip_link)
+      continue;
+    for (i = 0; i < n; i++)
+      if (links[i] == server)
+        break;
+    if (i < n)
+      continue;
+    if (n >= max)
+      break;  /* sized to every direct link: not reached */
+    links[n++] = server;
+  }
+  return n;
+}
+
+/** Give the sender's answers to a refused batch the batch's label.
+ *
+ * The label of a labeled batch rides on its BATCH + line; it is kept in
+ * con_ml_label for the echo, the batch's answer.  A refused batch has no
+ * echo: its refusal (the numeric its lines would get as single messages)
+ * is the answer, and goes out while the BATCH - line is parsed, with no
+ * label of its own.  Arm the batch's label as that line's label while the
+ * send checks run, so the first answer carries it -- and a refusal that
+ * answers nothing (a NOTICE, SILENCE) is answered ACK by the parser.
+ * Nothing is armed when the BATCH - line has a label of its own.
+ * @return Non-zero when armed (ml_label_disarm() undoes it). */
+static int
+ml_label_arm(struct Client *sptr)
+{
+  struct Connection *con = cli_connect(sptr);
+
+  if (cli_label(sptr)[0] || !con_ml_label(con)[0])
+    return 0;
+  ircd_strncpy(cli_label(sptr), con_ml_label(con), sizeof(con->con_label));
+  cli_label_responded(sptr) = 0;
+  return 1;
+}
+
+/** Undo ml_label_arm() for an accepted batch: its echo carries the label. */
+static void
+ml_label_disarm(struct Client *sptr, int armed)
+{
+  if (armed) {
+    cli_label(sptr)[0] = '\0';
+    cli_label_responded(sptr) = 0;
+  }
+}
+
+/** What the per-line checks of ml_batch_refused() need (ml_lines_check). */
+struct ml_check_ctx {
+  struct Client *sptr;
+  struct Channel *chptr;
+  int is_notice;
+  int utf8;                 /**< worst relay_utf8_check() result seen */
+  char buf[BUFSIZE];        /**< the sanitised copy of the current line */
+};
+
+/** UTF8ONLY for one line (relay_utf8_check), answering nothing: strict
+ * mode refuses the line, warn mode hands back the sanitised copy. */
+static const char *
+ml_check_utf8(const char *text, void *v)
+{
+  struct ml_check_ctx *ctx = (struct ml_check_ctx *)v;
+  int r = relay_utf8_check(text, ctx->buf, sizeof(ctx->buf));
+
+  if (r > ctx->utf8)
+    ctx->utf8 = r;
+  if (r == RELAY_UTF8_REFUSED)
+    return NULL;
+  return r == RELAY_UTF8_SANITISED ? ctx->buf : text;
+}
+
+/** A channel's text checks for one line (relay_channel_text), answering
+ * the refusal as the line's command would.  One target: the batch's (a
+ * multi-target PRIVMSG is no batch). */
+static const char *
+ml_check_channel_text(const char *text, void *v)
+{
+  struct ml_check_ctx *ctx = (struct ml_check_ctx *)v;
+
+  return relay_channel_text(ctx->sptr, ctx->chptr, text, text, 1,
+                            ctx->is_notice);
+}
+
+/** The send checks of a multiline batch: exactly the checks its lines get
+ * as single-line PRIVMSGs or NOTICEs from the same sender to the same
+ * target, made once, here at the origin, before anything is delivered,
+ * echoed, stored, pushed or relayed -- with the single-line relay's own
+ * functions (ircd_relay.c), so the two cannot drift apart again.
+ *
+ * In the single-line relay's order:
+ *  1. UTF8ONLY, line by line (relay_utf8_check): one invalid line refuses
+ *     the batch in strict mode (FAIL <cmd> INVALID_UTF8, once); in warn
+ *     mode each invalid line is sanitised, and the one WARN goes out when
+ *     the batch is accepted (*\a utf8_warn), under the batch's label.
+ *  2. Sanitised lines can grow the batch: it is held to
+ *     MULTILINE_MAX_BYTES again here, before any check with a side effect.
+ *  3. The target exists: ERR_NOSUCHCHANNEL / ERR_NOSUCHNICK for a PRIVMSG
+ *     batch; a NOTICE batch is dropped silently, as NOTICE is.
+ *  4. A channel: relay_channel_refused() (may speak there -- +n, +m,
+ *     voice, bans, +M, +r, +O, +a, +Z by this connection; the target
+ *     limit; +N), then relay_channel_text() line by line (+C, +c; +S
+ *     strips the line, and a line +S leaves empty refuses the batch).
+ *     A blank line is no message of its own and is not tested.
+ *     A user: relay_private_refused() (target limit, SILENCE, +R, +D,
+ *     +q), about the target user; its devices are served after.
+ * One refused line refuses the whole batch: nothing of it goes anywhere.
+ * The refusal is the numeric (or FAIL) the single-line path sends, once
+ * for the batch, carrying the batch's label (the caller arms it,
+ * ml_label_arm()); a NOTICE
+ * batch is silent where NOTICE is.  No cooldown is charged (a refused
+ * batch delivered nothing; its BATCH + line paid the parser's fakelag,
+ * as a refused single line does).
+ *
+ * @param[in] sptr The local sender (an alias is checked as itself, as the
+ *            single-line relay checks it).
+ * @param[in] is_channel Non-zero for a channel target.
+ * @param[out] chptr_p The target channel.
+ * @param[out] acptr_p The target user.
+ * @param[out] utf8_warn Set when a line was sanitised.
+ * @return 0 when the batch may go on, -1 when it is refused (the caller
+ *         clears it).
+ */
+static int
+ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
+                 struct Client **acptr_p, int *utf8_warn)
+{
+  struct Connection *con = cli_connect(sptr);
+  int is_notice = (con_ml_is_notice(con) == 1);
+  const char *cmd = is_notice ? "NOTICE" : "PRIVMSG";
+  const char *target = con_ml_target(con);
+  struct ml_check_ctx ctx;
+
+  *chptr_p = NULL;
+  *acptr_p = NULL;
+  *utf8_warn = 0;
+  ctx.sptr = sptr;
+  ctx.chptr = NULL;
+  ctx.is_notice = is_notice;
+  ctx.utf8 = RELAY_UTF8_OK;
+
+  /* 1. UTF8ONLY, line by line. */
+  if (ml_lines_check(con_ml_messages(con), ml_check_utf8, &ctx) < 0) {
+    relay_utf8_answer(sptr, cmd, RELAY_UTF8_REFUSED, NULL);
+    return -1;
+  }
+  *utf8_warn = (ctx.utf8 == RELAY_UTF8_SANITISED);
+
+  /* 2. The size, before anything with a side effect (the target limit,
+   * SILENCE's mask sent back): only the sanitiser can grow a batch (each
+   * invalid byte becomes a 3-byte U+FFFD; +S strips, which only shrinks),
+   * and a batch past MULTILINE_MAX_BYTES once sanitised is refused, as at
+   * acceptance.  A single line in that case is cut to fit instead; a batch
+   * cannot be: past the limit, the servers it is relayed to drop its
+   * lines past the network maximum (add_s2s_multiline_message), so it
+   * would arrive partial.  The FAIL says why the sent size was not the
+   * one held to the limit. */
+  if (ctx.utf8 == RELAY_UTF8_SANITISED) {
+    con_ml_total_bytes(con) = ml_lines_bytes(con_ml_messages(con));
+    if (con_ml_total_bytes(con) > feature_int(FEAT_MULTILINE_MAX_BYTES)) {
+      send_fail_ctx(sptr, "BATCH", "MULTILINE_MAX_BYTES",
+                    "Multiline batch max-bytes exceeded once its invalid "
+                    "UTF-8 was replaced", "%d",
+                    feature_int(FEAT_MULTILINE_MAX_BYTES));
+      return -1;
+    }
+  }
+
+  /* 3. The target. */
+  if (is_channel) {
+    if (!(*chptr_p = FindChannel(target))) {
+      if (!is_notice)
+        send_reply(sptr, ERR_NOSUCHCHANNEL, target);
+      return -1;
+    }
+  } else if (!(*acptr_p = FindUser(target))) {
+    if (!is_notice)
+      send_reply(sptr, ERR_NOSUCHNICK, target);
+    return -1;
+  }
+
+  /* 4. The send checks. */
+  if (is_channel) {
+    struct Channel *chptr = *chptr_p;
+
+    if (relay_channel_refused(sptr, chptr, is_notice))
+      return -1;
+    ctx.chptr = chptr;
+    if (ml_lines_check(con_ml_messages(con), ml_check_channel_text, &ctx) < 0)
+      return -1;
+  } else if (relay_private_refused(sptr, *acptr_p, is_notice))
+    return -1;
+
+  /* +S may have shrunk lines: the count the echo and the cooldown use. */
+  con_ml_total_bytes(con) = ml_lines_bytes(con_ml_messages(con));
+  return 0;
+}
+
 /** Process and deliver a completed multiline batch */
+/** Whether the batch's echo goes to the sender: echo-message, and -- the
+ * sendQ protection -- only when it fits the remaining sendQ (the echo is
+ * the size of the client's own input, so it almost always does). */
+static int ml_echo_wanted(struct Client *sptr)
+{
+  struct Connection *con = cli_connect(sptr);
+
+  if (!feature_bool(FEAT_CAP_echo_message) || !CapActive(sptr, CAP_ECHOMSG))
+    return 0;
+  if (MyConnect(sptr)
+      && MsgQLength(&(cli_sendQ(sptr))) + con_ml_total_bytes(con) > get_sendq(sptr))
+    return 0;
+  return 1;
+}
+
+/** The echo of a channel batch to its sender (ml_echo_wanted() said so):
+ * one draft/multiline batch under the user's own prefix.  Inside the
+ * answer's labeled-response batch it is nested in it (its BATCH + and
+ * BATCH - lines tagged with it); alone it carries the label. */
+static void ml_echo_channel(struct Client *sptr, struct Channel *chptr,
+                            const char *cmd_str, int is_notice,
+                            const char *batch_timebuf,
+                            const char *batch_base_msgid,
+                            const char *batch_paste_url)
+{
+  struct Connection *con = cli_connect(sptr);
+  struct SLink *lp;
+
+  if (MultilineInUse(sptr)) {
+    char batchid[BATCH_REF_SIZE];
+    const char *label = cli_labeled_batch(sptr) ? NULL
+        : ((cli_label(sptr)[0] && !cli_label_responded(sptr)) ? cli_label(sptr) : NULL);
+
+    batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
+                  cli_yxx(sptr), con_batch_seq(con)++);
+    {
+      char tagbuf[512];
+      int taglen = format_batch_open_tags(tagbuf, sizeof(tagbuf), sptr, sptr,
+                     batch_timebuf, batch_base_msgid,
+                     label, con_ml_client_tags(con));
+      if (label)
+        cli_label_responded(sptr) = 1;
+      /* User-source BATCH opener per IRCv3 multiline spec. */
+      if (taglen)
+        sendrawto_one(sptr, "%s:%s!%s@%s BATCH +%s draft/multiline %s",
+                      tagbuf, cli_name(sptr), cli_user(sptr)->username,
+                      get_displayed_host(sptr), batchid, chptr->chname);
+      else
+        sendcmdto_one(sptr, CMD_BATCH_CMD, sptr, "+%s draft/multiline %s",
+                      batchid, chptr->chname);
+    }
+    for (lp = con_ml_messages(con); lp; lp = lp->next) {
+      int concat = lp->value.cp[0];
+      char *text = lp->value.cp + 1;
+
+      sendrawto_one(sptr, "@batch=%s%s :%s!%s@%s %s %s :%s",
+                    batchid, concat ? ";draft/multiline-concat" : "",
+                    cli_name(sptr), cli_user(sptr)->username,
+                    get_displayed_host(sptr), cmd_str, chptr->chname, text);
+    }
+    sendcmdto_one(sptr, CMD_BATCH_CMD, sptr, "-%s", batchid);
+  } else {
+    /* Sender doesn't have multiline - preview + truncation fallback */
+    send_multiline_fallback(sptr, sptr, NULL, batch_base_msgid,
+                            con_ml_messages(con), con_ml_msg_count(con),
+                            1, chptr, batch_paste_url, con_ml_client_tags(con), is_notice,
+                            0);
+  }
+}
+
 static int
 process_multiline_batch(struct Client *sptr)
 {
   struct Connection *con = cli_connect(sptr);
   struct Channel *chptr = NULL;
   struct Client *acptr = NULL;
+  struct Client *face;     /* who the message is from to others (an alias's primary) */
   struct SLink *lp;
   struct Membership *member;
   int is_channel;
@@ -985,6 +1589,10 @@ process_multiline_batch(struct Client *sptr)
   int fallback_count = 0;  /* Track recipients who got truncated fallback */
   int is_notice = (con_ml_is_notice(con) == 1);
   const char *cmd_str = is_notice ? "NOTICE" : "PRIVMSG";
+  int label_armed;
+  int utf8_warn = 0;
+  int echo_wanted = 0;      /* the echo goes out with the answer (ml_answer) */
+  int away_reply = 0;       /* RPL_AWAY goes out with the answer */
 
   if (!con_ml_batch_id(con)[0])
     return 0;  /* No active batch */
@@ -994,6 +1602,9 @@ process_multiline_batch(struct Client *sptr)
     return 0;  /* Empty batch */
   }
 
+  /* A refused batch is answered under its label (ml_label_arm). */
+  label_armed = ml_label_arm(sptr);
+
   /* IRCv3 multiline spec: reject batches consisting entirely of blank lines */
   {
     int has_content = 0;
@@ -1002,7 +1613,8 @@ process_multiline_batch(struct Client *sptr)
       if (text[0] != '\0') { has_content = 1; break; }
     }
     if (!has_content) {
-      send_fail(sptr, "BATCH", "MULTILINE_INVALID", con_ml_batch_id(con),
+      /* No context: "FAIL BATCH MULTILINE_INVALID :<description>" (spec). */
+      send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
                 "Batch consists entirely of blank lines");
       clear_multiline_batch(con);
       return 0;
@@ -1011,35 +1623,87 @@ process_multiline_batch(struct Client *sptr)
 
   is_channel = IsChannelName(con_ml_target(con));
 
-  /* Validate target */
-  if (is_channel) {
-    chptr = FindChannel(con_ml_target(con));
-    if (!chptr) {
-      send_reply(sptr, ERR_NOSUCHCHANNEL, con_ml_target(con));
-      clear_multiline_batch(con);
-      return 0;
-    }
-    /* Check if user can send to channel */
-    member = find_member_link(chptr, sptr);
-    if (!member && (chptr->mode.mode & MODE_NOPRIVMSGS)) {
-      send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
-      clear_multiline_batch(con);
-      return 0;
-    }
-  } else {
-    acptr = FindUser(con_ml_target(con));
-    if (!acptr) {
-      send_reply(sptr, ERR_NOSUCHNICK, con_ml_target(con));
-      clear_multiline_batch(con);
-      return 0;
-    }
+  /* The target, and every check its lines would get as single messages
+   * (ml_batch_refused): before anything below delivers, echoes, stores,
+   * pushes or relays any of it. */
+  if (ml_batch_refused(sptr, is_channel, &chptr, &acptr, &utf8_warn) < 0) {
+    clear_multiline_batch(con);
+    return 0;
   }
+  face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+         ? cli_alias_primary(sptr) : sptr;
 
   /* Generate ONE base msgid for the entire multiline batch.
    * Each line will get this base msgid with a sequence suffix: base:00, base:01, etc.
    * This ensures all lines can be retrieved together via CHATHISTORY by msgid prefix.
    */
   generate_msgid(batch_base_msgid, sizeof(batch_base_msgid));
+
+  /* Split, now the batch is accepted, every line whose relayed form
+   *   ":<nick>!<user>@<host> <PRIVMSG|NOTICE> <target> :<text>"
+   * passes 510 bytes into draft/multiline-concat parts (ml_split_lines),
+   * so the joined message is byte-identical to the client's instead of
+   * losing each long line's tail to the output cut.  The room is the
+   * single-line relay's (relay_text_budget); for a DM it is also the
+   * session echo's BX frame (relay_dm_text_budget), which carries the
+   * lines to the sender's devices on other servers.  Done before any
+   * delivery, so every path below -- multiline and fallback delivery,
+   * the echo, ML / BX M to other servers, the stored record, web push --
+   * walks the same lines.  Not for a service: the way to a service is
+   * never multiline, so each part would reach it as a PRIVMSG of its own
+   * and the tail would run as a command; its lines go as before.
+   *
+   * The split adds no byte to the joined message, so the byte limit and
+   * the cooldown's total are unchanged.  The line count is the split
+   * result's: MULTILINE_MAX_LINES is what we advertise to other servers
+   * and the most they accept from us (add_s2s_multiline_message drops
+   * lines past the network maximum), so a batch that passes it only once
+   * split is refused here.  The client cannot predict the split, so a
+   * batch within the advertised max-lines can be refused (owner's call;
+   * the alternative is to count the client's lines and give S2S a larger
+   * allowance). */
+  {
+    size_t room = 0;
+    int max_lines = feature_int(FEAT_MULTILINE_MAX_LINES);
+    int lines;
+
+    if (is_channel)
+      room = relay_text_budget(sptr, cmd_str, strlen(chptr->chname), 0);
+    else if (!IsServiceClient(acptr))
+      room = relay_dm_text_budget(sptr, cmd_str, acptr,
+                                  strlen(batch_base_msgid),
+                                  strlen(con_ml_client_tags(con)), 1);
+    lines = ml_split_lines(con_ml_messages(con), room);
+    con_ml_msg_count(con) = lines;
+    if (lines > max_lines) {
+      send_fail_ctx(sptr, "BATCH", "MULTILINE_MAX_LINES",
+                    "Too many lines in multiline batch once lines too long "
+                    "to relay are split", "%d", max_lines);
+      clear_multiline_batch(con);
+      return 0;
+    }
+  }
+
+  /* Accepted.  The echo carries the label from here (not the armed one).
+   * What the single-line relay does for an accepted message before it is
+   * delivered, once for the batch: the sanitiser's WARN; for a channel,
+   * reveal a delayed-join sender (members see its JOIN before the
+   * message); for a user, RPL_AWAY (PRIVMSG) and the target's free reply
+   * (relay_private_accepted). */
+  /* The batch's label stays armed: the whole answer -- the WARN, RPL_AWAY,
+   * the echo, the fallback WARN, or an ACK -- goes out under it, at the end
+   * (ml_answer), when every line of it is known. */
+  if (is_channel) {
+    /* Named after the batch's msgid, minted above (it mints no id of
+     * its own, so the time read below is still the batch's mint time). */
+    struct Membership *member = find_member_link(chptr, sptr);
+    if (member && IsDelayedJoin(member))
+      RevealDelayedJoin(member, batch_base_msgid);
+  } else {
+    away_reply = !is_notice && cli_user(acptr) && cli_user(acptr)->away;
+    if (MyUser(acptr))
+      add_target(acptr, sptr);
+  }
 
   /* ONE time for the whole batch: the msgid's own mint time, read right
    * after the mint (the truncation notices mint again later).  Row, live
@@ -1077,18 +1741,39 @@ process_multiline_batch(struct Client *sptr)
       if (to == sptr)
         continue;  /* Skip sender (handle echo-message separately) */
 
-      if (!MyConnect(to))
-        continue;  /* Skip remote users - handled by S2S relay */
+      /* The members a single line reaches (the channel relay's filter,
+       * channel_member_skipped): not a zombie, not +d, not behind a
+       * bursting server, not one that SILENCEs the sender's face on
+       * channel messages; and, here, not a device whose profile hides the
+       * channel.  A remote member filtered out reads nothing, so it is
+       * not counted for the WARN either (its server filters it again). */
+      if (channel_member_skipped(face, member, SKIP_DEAF | SKIP_BURST))
+        continue;
+
+      if (!MyConnect(to)) {
+        /* Delivered by the S2S relay below.  Counted for the sender's
+         * WARN when the way to its server does not carry ML: it gets the
+         * fallback, from us or from the last server that takes ML.  Not
+         * a service client (a channel service sits in every registered
+         * channel and would raise the WARN on every batch). */
+        if (!IsServiceClient(to)
+            && !ml_route_carries_multiline(cli_user(to)->server))
+          fallback_count++;
+        continue;
+      }
+
+      if (!persistence_channel_visible(to, chptr->chname))
+        continue;
 
       /* With aliases, each connection is a separate Client with its own caps.
        * CapActive checks the client's own capabilities directly. */
-      if (CapActive(to, CAP_DRAFT_MULTILINE) && CapActive(to, CAP_BATCH)) {
+      if (MultilineInUse(to)) {
         /* Send as batch to supporting client */
-        char batchid[16];
+        char batchid[BATCH_REF_SIZE];
         int use_tags = CapActive(to, CAP_MSGTAGS);
 
-        ircd_snprintf(0, batchid, sizeof(batchid), "%s%u",
-                      NumNick(sptr), con_batch_seq(cli_connect(to))++);
+        batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
+                      cli_yxx(sptr), con_batch_seq(cli_connect(to))++);
 
         /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
          * client-only tags go on the BATCH + opener, not inner messages. */
@@ -1146,87 +1831,19 @@ process_multiline_batch(struct Client *sptr)
           /* Preview + paste URL fallback for legacy clients */
           send_multiline_fallback(sptr, to, NULL, batch_base_msgid,
                                    con_ml_messages(con), total_lines, 1, chptr,
-                                   batch_paste_url, con_ml_client_tags(con), is_notice);
+                                   batch_paste_url, con_ml_client_tags(con), is_notice,
+                                   batch_time_ms);
         }
       }
 
     }
 
-    /* Echo to sender if they have echo-message capability.
-     *
-     * With aliases, each connection is a separate Client with its own channel
-     * membership and capabilities. Aliases receive messages through normal
-     * channel delivery above. PM echo for aliases is handled by
-     * bounce_echo_pm_to_session.
-     *
-     * Echo protection: skip echo only when it literally won't fit in
-     * the remaining sendQ space.  Since echo size equals the user's
-     * own input size, this is predictable and almost always delivers.
-     */
-    {
-      int need_echo = feature_bool(FEAT_CAP_echo_message) && CapActive(sptr, CAP_ECHOMSG);
-      int skip_echo = 0;
-
-      /* SendQ protection: skip echo only if it literally won't fit */
-      if (MyConnect(sptr)) {
-        unsigned int echo_bytes = con_ml_total_bytes(con);
-        unsigned int current_sendq = MsgQLength(&(cli_sendQ(sptr)));
-        unsigned int sendq_limit = get_sendq(sptr);
-        if (current_sendq + echo_bytes > sendq_limit)
-          skip_echo = 1;
-      }
-
-      if (!skip_echo && need_echo) {
-        if (CapActive(sptr, CAP_DRAFT_MULTILINE) && CapActive(sptr, CAP_BATCH)) {
-          /* Sender has multiline - send batch echo */
-          char batchid[16];
-          int use_tags = CapActive(sptr, CAP_MSGTAGS);
-          int use_label = con_ml_label(con)[0] && CapActive(sptr, CAP_LABELEDRESP);
-
-          ircd_snprintf(0, batchid, sizeof(batchid), "%s%u",
-                        NumNick(sptr), con_batch_seq(con)++);
-
-          /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
-           * client-only tags go on the BATCH + opener. Label included for echo. */
-          {
-            char tagbuf[512];
-            int taglen = format_batch_open_tags(tagbuf, sizeof(tagbuf), sptr, sptr,
-                           batch_timebuf, batch_base_msgid,
-                           con_ml_label(con), con_ml_client_tags(con));
-            /* User-source BATCH opener per IRCv3 multiline spec. */
-            if (taglen)
-              sendrawto_one(sptr, "%s:%s!%s@%s BATCH +%s draft/multiline %s",
-                            tagbuf, cli_name(sptr), cli_user(sptr)->username,
-                            get_displayed_host(sptr), batchid, chptr->chname);
-            else
-              sendcmdto_one(sptr, CMD_BATCH_CMD, sptr, "+%s draft/multiline %s",
-                            batchid, chptr->chname);
-          }
-
-          for (lp = con_ml_messages(con); lp; lp = lp->next) {
-            int concat = lp->value.cp[0];
-            char *text = lp->value.cp + 1;
-
-            if (concat) {
-              sendrawto_one(sptr, "@batch=%s;draft/multiline-concat :%s!%s@%s %s %s :%s",
-                            batchid, cli_name(sptr), cli_user(sptr)->username,
-                            get_displayed_host(sptr), cmd_str, chptr->chname, text);
-            } else {
-              sendrawto_one(sptr, "@batch=%s :%s!%s@%s %s %s :%s",
-                            batchid, cli_name(sptr), cli_user(sptr)->username,
-                            get_displayed_host(sptr), cmd_str, chptr->chname, text);
-            }
-          }
-
-          sendcmdto_one(sptr, CMD_BATCH_CMD, sptr, "-%s", batchid);
-        } else {
-          /* Sender doesn't have multiline - preview + truncation fallback */
-          send_multiline_fallback(sptr, sptr, NULL, batch_base_msgid,
-                                   con_ml_messages(con), con_ml_msg_count(con),
-                                   1, chptr, batch_paste_url, con_ml_client_tags(con), is_notice);
-        }
-      }
-    }
+    /* The echo to the sender (echo-message) is part of the batch's
+     * answer, sent with the rest of it at the end (ml_answer): every line
+     * of the answer is known only then.  Aliases receive the message
+     * through channel delivery above; PM echo for aliases is handled by
+     * bounce_echo_pm_to_session. */
+    echo_wanted = ml_echo_wanted(sptr);
   } else {
     /* Private message to user.
      *
@@ -1261,26 +1878,45 @@ process_multiline_batch(struct Client *sptr)
                                 batch_paste_url, is_notice, cmd_str,
                                 0 /* no label preservation for delivery */);
 
-    /* Forward to acptr's session aliases.  Skip sptr itself: when sender
-     * and recipient are aliases of the same session, primary delivery
-     * already covers acptr, and forwarding to sptr would echo the
-     * sender's own message back to itself.
+    /* Forward to acptr's session aliases: the target's other devices.
+     * Skip sptr itself: when sender and recipient are aliases of the same
+     * session, primary delivery already covers acptr, and forwarding to
+     * sptr would echo the sender's own message back to itself.
      *
-     * Local aliases: proper batch (or fallback) via deliver_multiline_dm_to_one.
+     * This server serves every device of the target, once, each in the
+     * best form its route and caps allow; no other server forwards a
+     * multiline DM to aliases (deliver_s2s_multiline_batch never did, and
+     * a server passing the ,F fallback lines on skips
+     * bounce_forward_pm_to_aliases for them).
      *
-     * Remote aliases: the wire target IS the alias (forwards present the
-     * alias as a normal recipient), so we can reuse the existing
-     * CMD_MULTILINE S2S relay machinery for multiline-capable peers —
-     * the alias's server reconstructs the BATCH for the local alias via
-     * deliver_s2s_multiline_batch().  For legacy peers we fall back to
-     * per-line PRIVMSG/NOTICE; the receiving legacy server has no
-     * multiline state, so each line is delivered as a regular PM. */
+     * - Local alias: a batch or the client fallback
+     *   (deliver_multiline_dm_to_one).
+     * - Remote alias, addressed by its NUMERIC (never by nick: an alias
+     *   carries its primary's nick and is not in the nick hash, so a batch
+     *   "to <nick>" was delivered to the primary again -- twice -- and
+     *   never to the alias):
+     *   - with draft/multiline + batch + echo-message (its replicated
+     *     BX U caps): a BX M batch, the numeric-addressed multiline frame
+     *     every fork server already delivers (its receiver serves only an
+     *     echo-message connection, hence the third cap);
+     *   - otherwise, or with its caps not known yet: the single-line
+     *     fallback with the ,F mark, addressed to the alias's numeric
+     *     (ml_send_dm_fallback), which any fork server delivers.  A
+     *     multiline-capable device without echo-message gets the
+     *     fallback: the ML start line names its target by nick, and a
+     *     numeric there would be dropped by every server built before
+     *     this change. */
     if (IsAccount(acptr) && !IsBouncerAlias(acptr)) {
       struct BouncerSession *acptr_sess = bounce_get_session(acptr);
       if (acptr_sess && acptr_sess->hs_alias_count > 0) {
+        struct Client *fwd_source =
+            (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+            ? cli_alias_primary(sptr) : sptr;
         int i;
         for (i = 0; i < acptr_sess->hs_alias_count; i++) {
           struct Client *alias = findNUser(acptr_sess->hs_aliases[i].ba_numeric);
+          unsigned int caps = acptr_sess->hs_aliases[i].ba_caps;
+
           if (!alias || alias == acptr || alias == sptr || !IsBouncerAlias(alias))
             continue;
           if (MyConnect(alias)) {
@@ -1288,65 +1924,22 @@ process_multiline_batch(struct Client *sptr)
                                         batch_base_msgid, batch_timebuf,
                                         batch_paste_url, is_notice, cmd_str,
                                         0);
+          } else if (acptr_sess->hs_aliases[i].ba_caps_known
+                     && (caps & BX_CAP_DRAFT_MULTILINE) && (caps & BX_CAP_BATCH)
+                     && (caps & BX_CAP_ECHO_MESSAGE)) {
+            /* Wire target acptr: the alias's own conversation (it carries
+             * acptr's nick).  Index -(2 + i) keeps the batch ids apart
+             * from the echo loop's (i, and -1 for the primary). */
+            emit_bxm_to_remote_member(alias, acptr_sess->hs_aliases[i].ba_numeric,
+                                      fwd_source, acptr, con, is_notice,
+                                      batch_base_msgid, batch_time_ms,
+                                      batch_paste_url, -(2 + i));
           } else {
-            struct Client *alias_server = cli_from(alias);
-            /* Prefer the alias's own cap state (set via BX U caps=)
-             * over the link-level IsMultiline proxy.  Falls back to
-             * IsMultiline if no caps info has arrived yet.  This
-             * forward path uses CMD_MULTILINE rather than BX M
-             * (the wire target IS the alias for forwards), but the
-             * decision criterion is the same as for echo. */
-            int forward_use_ml;
-            if (acptr_sess->hs_aliases[i].ba_caps_known) {
-              unsigned int caps = acptr_sess->hs_aliases[i].ba_caps;
-              forward_use_ml = (caps & BX_CAP_DRAFT_MULTILINE)
-                               && (caps & BX_CAP_BATCH);
-            } else {
-              forward_use_ml = IsServer(alias_server)
-                               && IsMultiline(alias_server);
-            }
-            if (forward_use_ml) {
-              /* Multiline-capable alias server: relay the full batch
-               * via CMD_MULTILINE so the remote alias sees a proper
-               * draft/multiline BATCH wrapper.  Per-alias batch_id keeps
-               * concurrent forwards from colliding on the receiver. */
-              char fwd_batch_id[16];
-              int first = 1;
-              ircd_snprintf(0, fwd_batch_id, sizeof(fwd_batch_id), "%s%lu%d",
-                            cli_yxx(sptr), (unsigned long)CurrentTime, i);
-              for (lp = con_ml_messages(con); lp; lp = lp->next) {
-                int concat = lp->value.cp[0];
-                char *text = lp->value.cp + 1;
-                ml_send_line(sptr, alias_server,
-                             first ? '+' : (concat ? 'c' : '.'),
-                             fwd_batch_id, cli_name(alias),
-                             con_ml_client_tags(con), text,
-                             batch_time_ms, batch_base_msgid);
-                first = 0;
-              }
-              ml_send_line(sptr, alias_server, '-', fwd_batch_id,
-                           cli_name(alias), NULL,
-                           batch_paste_url ? batch_paste_url : "",
-                           batch_time_ms, batch_base_msgid);
-            } else {
-              /* Legacy alias server: per-line PRIVMSG/NOTICE.  Receiver
-               * has no multiline state — delivers each line as a regular
-               * PM to the local alias. */
-              int alias_first = 1;
-              for (lp = con_ml_messages(con); lp; lp = lp->next) {
-                char *text = lp->value.cp + 1;
-                if (*text == '\0')
-                  continue;
-                const char *line_msgid = alias_first ? batch_base_msgid : NULL;
-                if (is_notice)
-                  sendcmdto_one_tags_ext(sptr, CMD_NOTICE, alias, line_msgid,
-                                         "%C :%s", alias, text);
-                else
-                  sendcmdto_one_tags_ext(sptr, CMD_PRIVATE, alias, line_msgid,
-                                         "%C :%s", alias, text);
-                alias_first = 0;
-              }
-            }
+            fallback_count++;
+            ml_send_dm_fallback(sptr, alias, con_ml_messages(con),
+                                con_ml_client_tags(con), is_notice,
+                                batch_time_ms, batch_base_msgid,
+                                batch_paste_url);
           }
         }
       }
@@ -1399,18 +1992,23 @@ process_multiline_batch(struct Client *sptr)
             emit_bxm_to_remote_member(sender_primary, primary_nn,
                                       sender_primary, acptr, con,
                                       is_notice, batch_base_msgid,
-                                      batch_paste_url,
+                                      batch_time_ms, batch_paste_url,
                                       -1 /* sentinel: not in alias loop */);
           } else {
             char rcpt_nn[6];
             int first_line = 1;
             ircd_snprintf(0, rcpt_nn, sizeof(rcpt_nn), "%s%s",
                           NumNick(sender_primary));
+            /* The first line carries the msgid, and with it the
+             * client tags and time in its tag region (#229); later
+             * lines carry "*" and neither. */
             for (lp = con_ml_messages(con); lp; lp = lp->next) {
               char *text = lp->value.cp + 1;
               if (*text == '\0')
                 continue;
-              sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, sender_primary,
+              sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, sender_primary,
+                  batch_time_ms, first_line ? batch_base_msgid : "*",
+                  first_line ? con_ml_client_tags(con) : NULL,
                   "E %s %s%s %s %s %s :%s",
                   rcpt_nn, NumNick(sender_primary), bx_tok,
                   cli_name(acptr),
@@ -1455,14 +2053,17 @@ process_multiline_batch(struct Client *sptr)
                                         sender_sess->hs_aliases[i].ba_numeric,
                                         sender_primary, acptr, con,
                                         is_notice, batch_base_msgid,
-                                        batch_paste_url, i);
+                                        batch_time_ms, batch_paste_url, i);
             } else {
               int first_line = 1;
+              /* First line: msgid, client tags and time (#229). */
               for (lp = con_ml_messages(con); lp; lp = lp->next) {
                 char *text = lp->value.cp + 1;
                 if (*text == '\0')
                   continue;
-                sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, member,
+                sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, member,
+                    batch_time_ms, first_line ? batch_base_msgid : "*",
+                    first_line ? con_ml_client_tags(con) : NULL,
                     "E %s %s%s %s %s %s :%s",
                     sender_sess->hs_aliases[i].ba_numeric,
                     NumNick(sender_primary), bx_tok,
@@ -1476,38 +2077,25 @@ process_multiline_batch(struct Client *sptr)
       }
     }
 
-    /* Echo to sender if they have echo-message capability.  Label is
-     * preserved here (and only here) so labeled-response correlates
-     * with the sender's own request.  SendQ protection: drop echo only
-     * if the message literally won't fit. */
-    {
-      int need_echo = feature_bool(FEAT_CAP_echo_message) && CapActive(sptr, CAP_ECHOMSG);
-      int skip_dm_echo = 0;
+    /* The echo to the sender (echo-message) is part of the batch's
+     * answer, sent with the rest of it at the end (ml_answer). */
+    echo_wanted = ml_echo_wanted(sptr);
 
-      if (MyConnect(sptr)) {
-        unsigned int echo_bytes = con_ml_total_bytes(con);
-        unsigned int current_sendq = MsgQLength(&(cli_sendQ(sptr)));
-        unsigned int sendq_limit = get_sendq(sptr);
-        if (current_sendq + echo_bytes > sendq_limit)
-          skip_dm_echo = 1;
-      }
-
-      if (!skip_dm_echo && need_echo) {
-        deliver_multiline_dm_to_one(sptr, sptr, acptr,
-                                    batch_base_msgid, batch_timebuf,
-                                    batch_paste_url, is_notice, cmd_str,
-                                    1 /* preserve @label on echo */);
-      }
-    }
-
-    /* Capability-aware S2S relay for private messages to remote users */
+    /* A remote target: the batch goes as ML lines only when the whole
+     * way to the target's server carries ML (ml_route_carries_multiline).
+     * Every server forwards ML only to a link that announced it, so a
+     * batch handed to a multiline next hop with a legacy hop -- or a fork
+     * server with its cap off -- further on stopped there, and the target
+     * got nothing.  Otherwise this server sends the fallback itself, as
+     * single-line DMs every server forwards (ml_send_dm_fallback): the
+     * same code for a legacy server next to us and for one further on. */
     if (!MyConnect(acptr)) {
-      struct Client *target_server = cli_from(acptr);
-      char s2s_batch_id[16];
-      ircd_snprintf(0, s2s_batch_id, sizeof(s2s_batch_id), "%s%lu",
-                    cli_yxx(sptr), (unsigned long)CurrentTime);
+      if (ml_route_carries_multiline(cli_user(acptr)->server)) {
+        struct Client *target_server = cli_from(acptr);
+        char s2s_batch_id[16];
 
-      if (IsServer(target_server) && IsMultiline(target_server)) {
+        ircd_snprintf(0, s2s_batch_id, sizeof(s2s_batch_id), "%s%lu",
+                      cli_yxx(sptr), (unsigned long)CurrentTime);
         /* Send ML tokens to capable server.  Every line carries the
          * batch's msgid (unified delivery) and, toward a tag-carrying
          * link, its framing in the tag region (ml_send_line). */
@@ -1527,47 +2115,14 @@ process_multiline_batch(struct Client *sptr)
                      cli_name(acptr), NULL, "",
                      batch_time_ms, batch_base_msgid);
       } else {
-        /* Send fallback PRIVMSGs to legacy server.  Wire is BOUNDED
-         * by max_preview + 1 NOTICE, so this does not suppress the
-         * discount halving — anti-flood semantics stay intact even
-         * though the legacy peer's local users see truncated content. */
-        int sent = 0;
-        int max_preview = feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES);
-        int total_lines = con_ml_msg_count(con);
-        int lines_to_send = (total_lines <= max_preview) ? total_lines : max_preview;
-
-        for (lp = con_ml_messages(con); lp && sent < lines_to_send; lp = lp->next) {
-          char *text = lp->value.cp + 1;
-          if (*text == '\0')
-            continue;
-          if (sent == 0)
-            sendcmdto_set_s2s_tags(batch_time_ms, batch_base_msgid);
-          if (is_notice)
-            sendcmdto_one(sptr, CMD_NOTICE, target_server, "%C :%s", acptr, text);
-          else
-            sendcmdto_one(sptr, CMD_PRIVATE, target_server, "%C :%s", acptr, text);
-          sent++;
-        }
-
-        /* DM truncation NOTICE: source = sptr so the notice routes to
-         * the conversation window in the recipient's client, not status.
-         * Fresh msgid via the tag-aware send so the notice carries
-         * msgid/time tags like the preview lines do. */
-        if (total_lines > max_preview) {
-          int remaining = total_lines - sent;
-          char trunc_msgid[S2S_MSGID_BUFSIZE];
-          generate_msgid(trunc_msgid, sizeof(trunc_msgid));
-          if (batch_paste_url) {
-            /* URL outside the bracket so linkifiers don't grab the ']'. */
-            sendcmdto_one_tags_ext(sptr, CMD_NOTICE, target_server, trunc_msgid,
-                "%C :[%d more lines] %s",
-                acptr, remaining, batch_paste_url);
-          } else {
-            sendcmdto_one_tags_ext(sptr, CMD_NOTICE, target_server, trunc_msgid,
-                "%C :[%d more lines - connect to a multiline-capable server to view]",
-                acptr, remaining);
-          }
-        }
+        /* The target reads the fallback: counted for the WARN, unless it
+         * is a service (as in a channel). */
+        if (!IsServiceClient(acptr))
+          fallback_count++;
+        ml_send_dm_fallback(sptr, acptr, con_ml_messages(con),
+                            con_ml_client_tags(con), is_notice,
+                            batch_time_ms, batch_base_msgid,
+                            batch_paste_url);
       }
     }
   }
@@ -1589,29 +2144,25 @@ process_multiline_batch(struct Client *sptr)
    * now we send once per server with appropriate format.
    */
   if (is_channel && chptr) {
-    static unsigned long s2s_relay_marker = 0;
     char s2s_batch_id[16];
-    int max_preview = feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES);
-    int total_lines = con_ml_msg_count(con);
+    int fb_shown, fb_left;   /* the fallback's preview (ml_fallback.h) */
+    int max_links = ml_down_count();
+    struct Client **links = max_links
+        ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
+    int nlinks = ml_channel_links(chptr, NULL, links, max_links);
+    int li;
+
+    ml_fallback_plan(con_ml_messages(con),
+                     feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES),
+                     &fb_shown, &fb_left);
 
     ircd_snprintf(0, s2s_batch_id, sizeof(s2s_batch_id), "%s%lu",
                   cli_yxx(sptr), (unsigned long)CurrentTime);
 
-    /* Increment marker for this send cycle */
-    s2s_relay_marker++;
-
-    /* Iterate channel members to find servers that need the message */
-    for (member = chptr->members; member; member = member->next_member) {
-      struct Client *server;
-
-      if (MyConnect(member->user))
-        continue;  /* Local users already handled above */
-
-      server = cli_from(member->user);
-      if (!IsServer(server) || cli_sentalong(server) == s2s_relay_marker)
-        continue;  /* Already sent to this server */
-
-      cli_sentalong(server) = s2s_relay_marker;
+    /* Each server link with a member of the channel behind it, once
+     * (ml_channel_links: local members were handled above). */
+    for (li = 0; li < nlinks; li++) {
+      struct Client *server = links[li];
 
       /* Split delivery: alias numeric toward primary's server direction
        * to avoid fake direction (primary's server would drop messages
@@ -1647,13 +2198,12 @@ process_multiline_batch(struct Client *sptr)
          * so this does not suppress the discount halving — anti-flood
          * semantics stay intact even though the legacy peer's local
          * users see truncated content. */
-        int sent = 0;
-        int lines_to_send = (total_lines <= max_preview) ? total_lines : max_preview;
+        const struct SLink *fl;
+        int sent = 0, units = 0;
 
-        for (lp = con_ml_messages(con); lp && sent < lines_to_send; lp = lp->next) {
-          char *text = lp->value.cp + 1;
-          if (*text == '\0')
-            continue;
+        for (fl = ml_fallback_next(con_ml_messages(con), &units, fb_shown); fl;
+             fl = ml_fallback_next(fl->next, &units, fb_shown)) {
+          const char *text = fl->value.cp + 1;
           if (sent == 0)
             sendcmdto_set_s2s_tags(batch_time_ms, batch_base_msgid);
           if (is_notice)
@@ -1665,8 +2215,8 @@ process_multiline_batch(struct Client *sptr)
 
         /* Channel truncation NOTICE: server source (channel system signal).
          * Fresh msgid + tag-aware send so the notice carries msgid/time. */
-        if (total_lines > max_preview) {
-          int remaining = total_lines - sent;
+        if (fb_left > 0) {
+          int remaining = fb_left;
           char trunc_msgid[S2S_MSGID_BUFSIZE];
           generate_msgid(trunc_msgid, sizeof(trunc_msgid));
           if (batch_paste_url) {
@@ -1683,18 +2233,59 @@ process_multiline_batch(struct Client *sptr)
       }
       } /* end split delivery block */
     }
+    if (links)
+      MyFree(links);
   }
 
-  /* Notify sender about fallback if they support standard-replies */
-  if (fallback_count > 0 && feature_bool(FEAT_MULTILINE_FALLBACK_NOTIFY)
-      && CapActive(sptr, CAP_STANDARDREPLIES)) {
-    char desc[128];
-    ircd_snprintf(0, desc, sizeof(desc), "Message truncated for %d legacy recipient%s",
-                  fallback_count, fallback_count == 1 ? "" : "s");
-    /* Use saved label from BATCH +id for labeled-response correlation */
-    send_warn_with_label(sptr, "BATCH", "MULTILINE_FALLBACK",
-                         is_channel ? chptr->chname : cli_name(acptr), desc,
-                         con_ml_label(con)[0] ? con_ml_label(con) : NULL);
+  /* The S2S sends above stamp their lines with the batch's msgid and
+   * time through sendcmdto_set_s2s_tags, which also arms the client-facing
+   * event time; no send here consumes it.  Left armed, it would be the
+   * @time of the next client line anything sends with only a client msgid
+   * armed -- an AWAY change, minutes later.  Disarm it with the sends. */
+  sendcmdto_set_client_event(NULL, 0);
+
+  /* The sender's answer to the accepted batch, every line of it now known:
+   * the sanitiser's WARN, RPL_AWAY (a PRIVMSG batch to an away user), the
+   * echo (echo-message; itself one draft/multiline batch), the fallback
+   * WARN (legacy recipients got a preview).  labeled-response: one line
+   * or one batch -- two or more lines are one labeled-response batch, the
+   * echo batch nested in it; one takes the label (the echo batch's BATCH +
+   * line carries it); none is a labeled ACK.  The label is the batch's,
+   * armed since the send checks (ml_label_arm). */
+  {
+    int fallback_warn = fallback_count > 0
+        && feature_bool(FEAT_MULTILINE_FALLBACK_NOTIFY)
+        && CapActive(sptr, CAP_STANDARDREPLIES);
+    int lines = utf8_warn + away_reply + echo_wanted + fallback_warn;
+
+    if (lines > 1)
+      labeled_batch_start(sptr);
+    if (utf8_warn)
+      relay_utf8_answer(sptr, cmd_str, RELAY_UTF8_SANITISED, NULL);
+    if (away_reply)
+      send_reply(sptr, RPL_AWAY, cli_name(acptr),
+                 away_text_for(sptr, cli_user(acptr)->away));
+    if (echo_wanted) {
+      if (is_channel)
+        ml_echo_channel(sptr, chptr, cmd_str, is_notice, batch_timebuf,
+                        batch_base_msgid, batch_paste_url);
+      else
+        deliver_multiline_dm_to_one(sptr, sptr, acptr,
+                                    batch_base_msgid, batch_timebuf,
+                                    batch_paste_url, is_notice, cmd_str,
+                                    1 /* the answer's label */);
+    }
+    if (fallback_warn) {
+      char desc[128];
+      ircd_snprintf(0, desc, sizeof(desc), "Message truncated for %d legacy recipient%s",
+                    fallback_count, fallback_count == 1 ? "" : "s");
+      send_warn_with_label(sptr, "BATCH", "MULTILINE_FALLBACK",
+                           is_channel ? chptr->chname : cli_name(acptr), desc, NULL);
+    }
+    if (lines == 0)
+      send_labeled_ack(sptr);   /* #225: the batch was answered by nothing */
+    labeled_batch_end(sptr);
+    ml_label_disarm(sptr, label_armed);
   }
 
   /* Store multiline batch to history with the base msgid.
@@ -1760,7 +2351,10 @@ process_multiline_batch(struct Client *sptr)
       history_owner_of(owner, sizeof(owner), sptr);
 
       if (is_channel) {
-        if (!(chptr->mode.exmode & EXMODE_NOSTORAGE) && !IsNoStorage(sptr))
+        /* The storage gate every channel row passes (W5 Task 13): our
+         * own user's batch is ours; the CHATHISTORY_REQUIRE_AUTH rule. */
+        if (!(chptr->mode.exmode & EXMODE_NOSTORAGE) && !IsNoStorage(sptr)
+            && channel_store_wanted(chptr, 1))
           store_target = chptr->chname;
       } else if (IsServer(sptr) || IsServer(acptr)
                  || IsServiceClient(sptr) || IsServiceClient(acptr)) {
@@ -1900,12 +2494,13 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (!IsUser(sptr))
     return 0;
 
-  /* Require draft/multiline capability: it is the only client batch
-   * type accepted.  A client that opens some other type without the
-   * cap (a draft/authtoken batch, say) still deserves the answer the
+  /* Require draft/multiline in use (MultilineInUse: the capability and
+   * batch, which it MUST be negotiated with): it is the only client batch
+   * type accepted.  A client that opens some other type without it (a
+   * draft/authtoken batch, say) still deserves the answer the
    * client-batch spec asks for, FAIL BATCH UNKNOWN_TYPE, rather than
    * silence; batch ends and malformed starts stay quiet. */
-  if (!CapActive(sptr, CAP_DRAFT_MULTILINE)) {
+  if (!MultilineInUse(sptr)) {
     if (parc >= 3 && parv[1][0] == '+' && !EmptyString(parv[2])
         && ircd_strcmp(parv[2], "draft/multiline") != 0)
       send_fail(sptr, "BATCH", "UNKNOWN_TYPE", parv[2], "Unknown batch type");
@@ -2018,6 +2613,12 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     con_ml_msg_count(con) = 0;
     con_ml_total_bytes(con) = 0;
     con_ml_batch_start(con) = CurrentTime;
+    /* The batch's command is not known until its first line.  Only
+     * clear_multiline_batch() set this to "not set" (-1); a new
+     * Connection is zeroed, which reads as PRIVMSG, so a connection's
+     * first batch could not be a NOTICE batch ("Cannot mix PRIVMSG and
+     * NOTICE").  Every batch starts unset. */
+    con_ml_is_notice(con) = -1;
 
     /* Save the label from BATCH +id for labeled-response echo.
      * Suppress generic ACK — the label will be attached to the echo batch
@@ -2079,6 +2680,19 @@ struct S2SMultilineBatch {
   char client_tags[512];        /**< Client-only tags from batch opener */
   char msgid[64];               /**< Base msgid from originating server */
   uint64_t time_ms;             /**< Timestamp (ms) from originating server */
+  /** A channel batch's relay route (W5 Task 13): the multiline links its
+   * start line was relayed to, fixed there so every later line of the
+   * batch goes to exactly those links.  MyMalloc'd (NULL when empty),
+   * freed with the batch.  Only ever compared with the live downlinks,
+   * never dereferenced: a link gone mid-batch is simply not in the live
+   * list, and nothing needs clearing on link exit. */
+  struct Client **route;
+  int route_count;              /**< Entries in route */
+  int routed;                   /**< 1 for a channel batch (route is set) */
+  /** 1 when this server refuses the channel batch, as it refuses a
+   * single line (server_relay_channel_allowed at the start line): nothing
+   * of it is relayed on, delivered, stored or pushed here. */
+  int refused;
 };
 
 /** Compute the network-wide maximum multiline byte limit.
@@ -2233,6 +2847,10 @@ create_s2s_multiline_batch(const char *batch_id, const char *target,
   else
     batch->msgid[0] = '\0';
   batch->time_ms = time_ms;
+  batch->route = NULL;
+  batch->route_count = 0;
+  batch->routed = 0;
+  batch->refused = 0;
 
   s2s_ml_batches[i] = batch;
   return batch;
@@ -2298,6 +2916,8 @@ free_s2s_multiline_batch(struct S2SMultilineBatch *batch)
     }
   }
 
+  if (batch->route)
+    MyFree(batch->route);
   MyFree(batch);
 }
 
@@ -2372,12 +2992,15 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
   int is_channel;
   int first;
   struct Client *sptr = batch->sender;
+  struct Client *face;     /* the sender as others see it: an alias's primary */
   char batch_base_msgid[64];  /* Base msgid for entire batch */
   int is_notice = batch->is_notice;
   const char *cmd_str = is_notice ? "NOTICE" : "PRIVMSG";
 
-  if (!batch || !batch->messages || !sptr)
+  if (!batch || !batch->messages || !sptr || batch->refused)
     return;
+  face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+         ? cli_alias_primary(sptr) : sptr;
 
   /* Reuse the originating server's msgid if available (unified delivery).
    * Only generate a new one if the origin didn't provide one (legacy server). */
@@ -2413,6 +3036,20 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
     acptr = FindUser(batch->target);
     if (!acptr || !MyConnect(acptr))
       return;  /* User doesn't exist or isn't local */
+    /* The target's SILENCE list, which this server -- the target's --
+     * holds whole: the check server_relay_private_message makes for a
+     * single line.  The origin checks what it knows of the list, which
+     * is only what has been forwarded to it (positive masks only with
+     * SILENCE_CHANMSGS, and a server learns them lazily, as below).
+     * Silenced, the batch is dropped silently, as the single line is,
+     * and is_silenced() sends the mask back toward the sender's server so
+     * that the next message is refused at the origin. */
+    if (is_silenced(face, acptr, 0))
+      return;
+    /* The target may answer without spending a target, as for a single
+     * line (server_relay_private_message). */
+    if (MyUser(acptr))
+      add_target(acptr, face);
   }
 
   /* Deliver to local recipients */
@@ -2426,14 +3063,22 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
       if (to == sptr)
         continue;  /* Skip sender (they already got echo) */
 
-      if (CapActive(to, CAP_DRAFT_MULTILINE) && CapActive(to, CAP_BATCH)) {
+      /* The members a single line from another server reaches here (the
+       * channel relay's filter): not +d, not one that SILENCEs the
+       * sender's face on channel messages, not a device whose profile
+       * hides the channel. */
+      if (channel_member_skipped(face, member, SKIP_DEAF | SKIP_BURST)
+          || !persistence_channel_visible(to, chptr->chname))
+        continue;
+
+      if (MultilineInUse(to)) {
         /* Send as batch to supporting clients */
-        char batchid[16];
+        char batchid[BATCH_REF_SIZE];
         char timebuf[32];
         int use_tags = CapActive(to, CAP_MSGTAGS);
 
-        ircd_snprintf(0, batchid, sizeof(batchid), "%s%u",
-                      NumNick(sptr), con_batch_seq(cli_connect(to))++);
+        batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
+                      cli_yxx(sptr), con_batch_seq(cli_connect(to))++);
 
         /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
          * client-only tags go on the BATCH + opener. */
@@ -2476,18 +3121,19 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
         send_multiline_fallback(sptr, to, NULL, batch_base_msgid,
                                  batch->messages, batch->msg_count, 1, chptr,
                                  s2s_paste_url,
-                                 batch->client_tags[0] ? batch->client_tags : NULL, is_notice);
+                                 batch->client_tags[0] ? batch->client_tags : NULL, is_notice,
+                                 batch->time_ms);
       }
     }
   } else if (acptr && MyConnect(acptr)) {
     /* Private message to local user */
-    if (CapActive(acptr, CAP_DRAFT_MULTILINE) && CapActive(acptr, CAP_BATCH)) {
-      char batchid[16];
+    if (MultilineInUse(acptr)) {
+      char batchid[BATCH_REF_SIZE];
       char timebuf[32];
       int use_tags = CapActive(acptr, CAP_MSGTAGS);
 
-      ircd_snprintf(0, batchid, sizeof(batchid), "%s%u",
-                    NumNick(sptr), con_batch_seq(cli_connect(acptr))++);
+      batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
+                    cli_yxx(sptr), con_batch_seq(cli_connect(acptr))++);
 
       /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
        * client-only tags go on the BATCH + opener. */
@@ -2530,7 +3176,8 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
       send_multiline_fallback(sptr, acptr, acptr, batch_base_msgid,
                                batch->messages, batch->msg_count, 0, NULL,
                                s2s_paste_url,
-                               batch->client_tags[0] ? batch->client_tags : NULL, is_notice);
+                               batch->client_tags[0] ? batch->client_tags : NULL, is_notice,
+                               batch->time_ms);
     }
   }
 
@@ -2538,38 +3185,33 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
    * users in the channel but don't support multiline (ms_multiline only
    * propagates ML tokens to IsMultiline servers). */
   if (is_channel && chptr) {
-    static unsigned long s2s_fallback_marker = 0;
-    int max_preview = feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES);
-    int total_lines = batch->msg_count;
+    int fb_shown, fb_left;   /* the fallback's preview (ml_fallback.h) */
+    int max_links = ml_down_count();
+    struct Client **links = max_links
+        ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
+    int nlinks = ml_channel_links(chptr, cli_from(cptr), links, max_links);
+    int li;
 
-    s2s_fallback_marker++;
+    ml_fallback_plan(batch->messages, feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES),
+                     &fb_shown, &fb_left);
 
-    for (member = chptr->members; member; member = member->next_member) {
-      struct Client *server;
+    /* Each link with a member behind it, once, never back toward the
+     * source (ml_channel_links). */
+    for (li = 0; li < nlinks; li++) {
+      struct Client *server = links[li];
 
-      if (MyConnect(member->user))
-        continue;  /* Local users already handled above */
-
-      server = cli_from(member->user);
-      if (!IsServer(server) || cli_sentalong(server) == s2s_fallback_marker)
-        continue;  /* Already sent to this server */
-      if (server == cli_from(cptr))
-        continue;  /* Don't send back toward source */
       if (IsMultiline(server))
         continue;  /* Multiline-capable servers already got ML tokens */
-
-      cli_sentalong(server) = s2s_fallback_marker;
 
       /* Send fallback PRIVMSGs to legacy server.
        * Set S2S tags on first line for unified msgid. */
       {
-        int sent = 0;
-        int lines_to_send = (total_lines <= max_preview) ? total_lines : max_preview;
+        const struct SLink *fl;
+        int sent = 0, units = 0;
 
-        for (lp = batch->messages; lp && sent < lines_to_send; lp = lp->next) {
-          char *ftext = lp->value.cp + 1;
-          if (*ftext == '\0')
-            continue;
+        for (fl = ml_fallback_next(batch->messages, &units, fb_shown); fl;
+             fl = ml_fallback_next(fl->next, &units, fb_shown)) {
+          const char *ftext = fl->value.cp + 1;
           if (sent == 0)
             sendcmdto_set_s2s_tags(batch->time_ms, batch_base_msgid);
           if (is_notice)
@@ -2579,8 +3221,8 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
           sent++;
         }
 
-        if (total_lines > max_preview) {
-          int remaining = total_lines - sent;
+        if (fb_left > 0) {
+          int remaining = fb_left;
           char trunc_msgid[S2S_MSGID_BUFSIZE];
           generate_msgid(trunc_msgid, sizeof(trunc_msgid));
           if (s2s_paste_url) {
@@ -2598,6 +3240,12 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
         }
       }
     }
+    if (links)
+      MyFree(links);
+    /* The fallback lines above armed the batch's time through
+     * sendcmdto_set_s2s_tags, which arms the client-facing event time
+     * too; disarm it, as the originating server does. */
+    sendcmdto_set_client_event(NULL, 0);
   }
 
   /* Store S2S multiline batch to history.
@@ -2660,7 +3308,11 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
       history_owner_of(owner, sizeof(owner), sptr);
 
       if (is_channel) {
-        if (!(chptr->mode.exmode & EXMODE_NOSTORAGE) && !IsNoStorage(sptr))
+        /* The storage gate every channel row passes (W5 Task 13): a
+         * relayed batch is stored only while a member of ours is in the
+         * channel; and the CHATHISTORY_REQUIRE_AUTH rule. */
+        if (!(chptr->mode.exmode & EXMODE_NOSTORAGE) && !IsNoStorage(sptr)
+            && channel_store_wanted(chptr, 0))
           store_target = chptr->chname;
       } else if (IsServer(sptr) || IsServer(acptr)
                  || IsServiceClient(sptr) || IsServiceClient(acptr)) {
@@ -2861,10 +3513,85 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
   if (is_start && cli_s2s_client_tags(cptr)[0])
     client_tags = cli_s2s_client_tags(cptr);
 
+  /* A start line opens the batch here first (a reused reference frees
+   * the old one), so a channel batch's relay route is fixed before the
+   * start line goes anywhere; every later line looks the batch up. */
+  if (is_start) {
+    batch = find_s2s_multiline_batch(batch_ref);
+    if (batch) {
+      /* Batch ID collision - clear old one */
+      free_s2s_multiline_batch(batch);
+    }
+
+    batch = create_s2s_multiline_batch(batch_ref, target, sptr, cptr,
+                                       client_tags,
+                                       cli_s2s_msgid(cptr), cli_s2s_time_ms(cptr));
+    /* A channel batch's route (W5 Task 13): the multiline links with a
+     * member behind them now, never the source.  A channel unknown here
+     * has no member here: the route is empty and nothing is relayed. */
+    if (batch && IsChannelName(target)) {
+      int max_links = ml_down_count();
+      struct Client **links = max_links
+          ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
+      int nlinks = ml_channel_links(FindChannel(target), cli_from(cptr),
+                                    links, max_links);
+      int i, n = 0;
+
+      for (i = 0; i < nlinks; i++)
+        if (IsMultiline(links[i]))
+          links[n++] = links[i];
+      if (n) {
+        batch->route = links;
+      } else if (links) {
+        MyFree(links);
+      }
+      batch->route_count = n;
+      batch->routed = 1;
+
+      /* The far side's check (server_relay_channel_allowed), as for a
+       * single line from another server: the sender -- an alias as its
+       * primary -- may speak by this server's view of the channel.  A
+       * remote member may (a delayed-join one is revealed here now); a
+       * non-member, a zombie (KICKed here, its PART not back yet)
+       * included, is held to +n, +m, the bans and the off-channel modes.
+       * Refused, the batch goes nowhere from here -- not relayed on (the
+       * route is emptied before the start line goes out), not delivered,
+       * stored or pushed -- and the sender is answered as a single line's
+       * is -- the device that sent it, not its primary.  The S2S batch
+       * carries no NOTICE bit, so it is answered as a PRIVMSG.  An older origin's batch and a desync are what this
+       * catches: an origin that checks refuses first. */
+      {
+        struct Channel *chptr = FindChannel(target);
+        struct Client *face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+                              ? cli_alias_primary(sptr) : sptr;
+
+        if (chptr && !server_relay_channel_allowed(face, chptr, 0)) {
+          batch->refused = 1;
+          batch->route_count = 0;
+          /* The client that sent the batch -- a device, back along the
+           * link it came from, not its primary, which never sent it (as
+           * server_relay_channel_message answers). */
+          send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+        }
+      }
+    }
+  } else
+    batch = find_s2s_multiline_batch(batch_ref);
+
   /* Propagate ML tokens only to multiline-capable servers.
    * Legacy servers don't understand the ML token and silently drop it.
    * Fallback PRIVMSGs for legacy servers are sent from
    * deliver_s2s_multiline_batch() when the batch completes.
+   *
+   * A channel batch goes only toward links with a member behind them
+   * (W5 Task 13), the WHOLE batch to the links its start line went to:
+   * recomputed per line, a link that lost its last member mid-batch would
+   * get a start and no end (a batch slot held there until it times out),
+   * and one that gained a member would get an end with no start.  A
+   * channel line of a batch this server holds no record of (the create
+   * failed: the per-link cap, a full table) goes to the links with a
+   * member now, as best effort.  A DM batch still goes to every
+   * multiline link but the source.
    *
    * Each line carries the originating server's batch msgid and time
    * forward: the ones on this line (a start line, or a tag-framed line
@@ -2881,23 +3608,61 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
     if (cli_s2s_msgid(cptr)[0]) {
       fwd_msgid = cli_s2s_msgid(cptr);
       fwd_time_ms = cli_s2s_time_ms(cptr);
-    } else if (!is_start) {
-      struct S2SMultilineBatch *known = find_s2s_multiline_batch(batch_ref);
-      if (known && known->msgid[0]) {
-        fwd_msgid = known->msgid;
-        fwd_time_ms = known->time_ms;
-      }
+    } else if (!is_start && batch && batch->msgid[0]) {
+      fwd_msgid = batch->msgid;
+      fwd_time_ms = batch->time_ms;
     }
 
-    for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-      struct Client *srv = lp->value.cptr;
-      if (srv == cli_from(cptr))
-        continue;  /* Don't send back to source */
-      if (!IsMultiline(srv))
-        continue;  /* Legacy server — handled by fallback at batch end */
-      ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
-                   fwd_time_ms, fwd_msgid);
+    if (batch && batch->routed) {
+      /* The route fixed at the start line, compared with the live
+       * downlinks only. */
+      for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+        struct Client *srv = lp->value.cptr;
+        int i;
+
+        for (i = 0; i < batch->route_count; i++)
+          if (batch->route[i] == srv)
+            break;
+        if (i == batch->route_count)
+          continue;
+        if (srv == cli_from(cptr) || !IsMultiline(srv))
+          continue;  /* never in a route; a new link at a freed address */
+        ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
+                     fwd_time_ms, fwd_msgid);
+      }
+    } else if (IsChannelName(target)) {
+      /* No record of this batch here: the links with a member now. */
+      int max_links = ml_down_count();
+      struct Client **links = max_links
+          ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
+      int nlinks = ml_channel_links(FindChannel(target), cli_from(cptr),
+                                    links, max_links);
+      int i;
+
+      for (i = 0; i < nlinks; i++) {
+        if (!IsMultiline(links[i]))
+          continue;  /* Legacy server — handled by fallback at batch end */
+        ml_send_line(sptr, links[i], flag, batch_ref, target, client_tags,
+                     text, fwd_time_ms, fwd_msgid);
+      }
+      if (links)
+        MyFree(links);
+    } else {
+      for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+        struct Client *srv = lp->value.cptr;
+        if (srv == cli_from(cptr))
+          continue;  /* Don't send back to source */
+        if (!IsMultiline(srv))
+          continue;  /* Legacy server — handled by fallback at batch end */
+        ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
+                     fwd_time_ms, fwd_msgid);
+      }
     }
+    /* ml_send_line arms the batch's time for its S2S tags, and with it
+     * the client-facing event time, which no relay send consumes: left
+     * armed, it stamped the next client line anything here sent with
+     * only a client msgid armed (an AWAY change, much later). */
+    sendcmdto_set_client_event(NULL, 0);
   }
 
   /* A tag-framed continuation or end line restates the batch's msgid
@@ -2913,26 +3678,12 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
   }
 
   if (is_start) {
-    /* Start new batch */
-    batch = find_s2s_multiline_batch(batch_ref);
-    if (batch) {
-      /* Batch ID collision - clear old one */
-      free_s2s_multiline_batch(batch);
-    }
-
-    batch = create_s2s_multiline_batch(batch_ref, target, sptr, cptr,
-                                       client_tags,
-                                       cli_s2s_msgid(cptr), cli_s2s_time_ms(cptr));
-    if (!batch)
-      return 0;  /* No room for new batch */
-
     /* Add first line if present */
-    if (!EmptyString(text))
+    if (batch && !EmptyString(text))
       add_s2s_multiline_message(batch, text, 0);
   }
   else if (is_end) {
     /* End batch and deliver */
-    batch = find_s2s_multiline_batch(batch_ref);
     if (batch) {
       /* Capture forwarded paste URL from end token text param */
       if (!EmptyString(text))
@@ -2943,7 +3694,6 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
   }
   else {
     /* Continuation line */
-    batch = find_s2s_multiline_batch(batch_ref);
     if (batch)
       add_s2s_multiline_message(batch, text, is_concat);
   }

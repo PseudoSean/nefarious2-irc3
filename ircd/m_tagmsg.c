@@ -81,6 +81,7 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "chathistory.h"
 #include "client.h"
 #include "hash.h"
 #include "history.h"
@@ -131,10 +132,13 @@ static int has_only_ephemeral_tags(const char *tags)
 /**
  * Store a TAGMSG in channel history for event-playback.
  * TAGMSG content is stored as the client-only tags.
+ * @param[in] ours 1 for a local client's TAGMSG (m_tagmsg), 0 for a
+ *            relayed one (ms_tagmsg): the storage gate's "made here".
  */
 static void store_tagmsg_history(struct Client *sptr, struct Channel *chptr,
                                   const char *client_tags,
-                                  const char *broadcast_msgid, uint64_t event_ms)
+                                  const char *broadcast_msgid, uint64_t event_ms,
+                                  int ours)
 {
   char timestamp[32];
   char fallback_msgid[64];
@@ -161,6 +165,14 @@ static void store_tagmsg_history(struct Client *sptr, struct Channel *chptr,
 
   /* Check if sender has +Y (no storage) user mode */
   if (IsNoStorage(sptr))
+    return;
+
+  /* A store keeps the row only past the one gate every channel row
+   * passes (channel_store_wanted, W5 Task 13): a local client's TAGMSG,
+   * or a member of ours in the channel now; and the
+   * CHATHISTORY_REQUIRE_AUTH rule.  The write-forward below is not
+   * gated: the store it reaches keeps a storeless server's channels. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE) && !channel_store_wanted(chptr, ours))
     return;
 
   /* Use broadcast msgid so clients can deduplicate */
@@ -233,6 +245,12 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     return send_reply(sptr, ERR_NEEDMOREPARAMS, "TAGMSG");
   }
 
+  /* TAGMSG is message-tags' command: a client without it has no
+   * client-only tags to send (parse_client() drops them) and could not
+   * receive the echo. */
+  if (!CapOwnHas(sptr, CAP_MSGTAGS))
+    return 0;
+
   /* Get the client-only tags extracted from the message */
   client_tags = cli_client_tags(sptr);
 
@@ -284,8 +302,10 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
       sendcmdto_set_client_msgid(NULL);
 
-      /* Store for chathistory event-playback — same msgid as broadcast */
-      store_tagmsg_history(sptr, chptr, client_tags, tagmsg_msgid, tagmsg_ms);
+      /* Store for chathistory event-playback — same msgid as broadcast.
+       * Ahead of the S2S propagation below, as every write-forward is
+       * (forward_channel_history, ircd_relay.c). */
+      store_tagmsg_history(sptr, chptr, client_tags, tagmsg_msgid, tagmsg_ms, 1);
 
       /* Propagate to other servers (S2S). Use the same msgid and time
        * we generated for local delivery; client tags ride the ,C
@@ -293,26 +313,31 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
        * large client tag used to push the body past a peer's 512-byte
        * cap and drop the whole link.
        *
-       * sendcmdto_serv_butone_v3() reaches only IRCv3-aware peers, and
-       * toward those it builds the tag region exactly when
-       * P10_MESSAGE_TAGS is on (send_s2s_tags_on()).  With the feature
-       * off there is no ,C to carry the tags, so keep the body form
-       * "@<tags> #chan" that every receiver still reads (ms_tagmsg's
-       * parv[1][0] == '@' branch) -- a bare "TM #chan" would be
-       * dropped -- but only when the whole line fits: the line is cut
-       * at 510 bytes, and a cut ending inside the channel name lands
-       * the tags in another channel (send_s2s_untagged_fits). */
+       * Member-routed, like a channel PRIVMSG (W5 Task 13):
+       * sendcmdto_channel_serv_butone_v3() sends once per IRCv3-aware
+       * link with a member of the channel behind it, skipping deaf
+       * members as this line's local delivery does, so a server with no
+       * member (and every legacy peer) gets nothing.  Toward those links
+       * it builds the tag region exactly when P10_MESSAGE_TAGS is on
+       * (send_s2s_tags_on()).  With the feature off there is no ,C to
+       * carry the tags, so keep the body form "@<tags> #chan" that every
+       * receiver still reads (ms_tagmsg's parv[1][0] == '@' branch) -- a
+       * bare "TM #chan" would be dropped -- but only when the whole line
+       * fits: the line is cut at 510 bytes, and a cut ending inside the
+       * channel name lands the tags in another channel
+       * (send_s2s_untagged_fits). */
       if (!IsLocalChannel(chptr->chname)) {
         if (feature_bool(FEAT_P10_MESSAGE_TAGS)) {
           sendcmdto_set_s2s_tags(tagmsg_ms, tagmsg_msgid);
           sendcmdto_want_s2s_tags(1);
           sendcmdto_set_s2s_client_tags(client_tags);
-          sendcmdto_serv_butone_v3(sptr, CMD_TAGMSG, cptr, "%s",
-                                chptr->chname);
+          sendcmdto_channel_serv_butone_v3(sptr, CMD_TAGMSG, chptr, cptr,
+                                           SKIP_DEAF, "%s", chptr->chname);
         } else if (send_s2s_untagged_fits(sptr, TOK_TAGMSG, "@%s %s",
                                           client_tags, chptr->chname))
-          sendcmdto_serv_butone_v3(sptr, CMD_TAGMSG, cptr, "@%s %s",
-                                client_tags, chptr->chname);
+          sendcmdto_channel_serv_butone_v3(sptr, CMD_TAGMSG, chptr, cptr,
+                                           SKIP_DEAF, "@%s %s",
+                                           client_tags, chptr->chname);
       }
     }
   }
@@ -335,8 +360,16 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       if (MyConnect(acptr)) {
         /* Local user - deliver with client-only tags if they support message-tags */
         if (CapActive(acptr, CAP_MSGTAGS)) {
-          sendcmdto_one_client_tags(sptr, MSG_TAGMSG, acptr, client_tags,
-                                    "%C", acptr);
+          /* To yourself without echo-message: the delivered TAGMSG, not
+           * the answer -- no label, and ACK answers (labeled-response;
+           * see relay_private_message). */
+          if (acptr == sptr && !(feature_bool(FEAT_CAP_echo_message)
+                                 && CapOwnHas(sptr, CAP_ECHOMSG)))
+            sendcmdto_one_delivery(sptr, CMD_TAGMSG, acptr, client_tags,
+                                   "%C", acptr);
+          else
+            sendcmdto_one_client_tags(sptr, MSG_TAGMSG, acptr, client_tags,
+                                      "%C", acptr);
         }
         /* Note: If client doesn't support message-tags, TAGMSG is silently dropped
          * per the IRCv3 spec - there's no message body to send as fallback */
@@ -487,27 +520,34 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
     sendcmdto_set_client_msgid(NULL);
 
+    /* Store in history (or write-forward to STORE server) AHEAD of the
+     * relay to other servers, as forward_channel_history (ircd_relay.c)
+     * does: a best effort at a store holding the row before a REDACT of
+     * it arrives (a late one is caught by the store's tombstone).
+     * Use S2S msgid if available so clients can deduplicate. */
+    store_tagmsg_history(sptr, chptr, client_tags,
+                         cli_s2s_msgid(cptr)[0] ? cli_s2s_msgid(cptr) : NULL,
+                         history_event_time_ms(cptr), 0);
+
     /* Propagate to other servers: client tags ride ,C instead of the
      * body (audit 0.1), and the origin's msgid/time are restated via
      * cptr rather than left for a fresh mint -- this relay used to go
-     * out untagged, losing the msgid.  With P10_MESSAGE_TAGS off no
-     * peer gets a tag region, so the body form, as in m_tagmsg(), when
-     * the whole line fits. */
+     * out untagged, losing the msgid.  Member-routed as at the origin
+     * (W5 Task 13): only toward IRCv3-aware links with a member behind
+     * them, never back toward cptr.  With P10_MESSAGE_TAGS off no peer
+     * gets a tag region, so the body form, as in m_tagmsg(), when the
+     * whole line fits. */
     if (feature_bool(FEAT_P10_MESSAGE_TAGS)) {
       sendcmdto_set_s2s_cptr(cptr);
       sendcmdto_want_s2s_tags(1);
       sendcmdto_set_s2s_client_tags(client_tags);
-      sendcmdto_serv_butone_v3(sptr, CMD_TAGMSG, cptr, "%s", target);
+      sendcmdto_channel_serv_butone_v3(sptr, CMD_TAGMSG, chptr, cptr,
+                                       SKIP_DEAF, "%s", target);
     } else if (send_s2s_untagged_fits(sptr, TOK_TAGMSG, "@%s %s",
                                       client_tags, target))
-      sendcmdto_serv_butone_v3(sptr, CMD_TAGMSG, cptr, "@%s %s",
-                               client_tags, target);
-
-    /* Store in history (or write-forward to STORE server).
-     * Use S2S msgid if available so clients can deduplicate. */
-    store_tagmsg_history(sptr, chptr, client_tags,
-                         cli_s2s_msgid(cptr)[0] ? cli_s2s_msgid(cptr) : NULL,
-                         history_event_time_ms(cptr));
+      sendcmdto_channel_serv_butone_v3(sptr, CMD_TAGMSG, chptr, cptr,
+                                       SKIP_DEAF, "@%s %s",
+                                       client_tags, target);
   }
   else {
     /* Target is a user */

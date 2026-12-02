@@ -33,18 +33,20 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "chathistory.h"
 #include "chathistory_ephemeral.h"
+#include "chathistory_merge.h"
 #include "chathistory_presence.h"
+#include "chathistory_ref.h"
 #include "client.h"
+#include "handlers.h"
 #include "hash.h"
 #include "history.h"
 #include "history_trim_codec.h"
 #include "redact_index.h"   /* redaction catch-up query (design B) */
-/* m_redact.c (handlers.h cannot be included here -- forward_history_write prototype nit) */
-extern void redact_apply_row(struct Client *src, const char *target, const char *msgid,
-                             const char *redact_msgid, uint64_t time_ms, const char *reason,
-                             const char *sender_str, const char *account_str);
 static void redact_catchup_kick(unsigned int store_num);   /* design B trigger (defined with the catch-up) */
+static void rdx_retry_reset(int idx);    /* the catch-up retry (W5 Push F, I-3), with it */
+static void rdx_retry_cancel(int idx);
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_compress.h"
@@ -66,15 +68,16 @@ static void redact_catchup_kick(unsigned int store_num);   /* design B trigger (
 #include "s_conf.h"
 #include "s_debug.h"
 #include "send.h"
+#include "stale.h"
+#include "store_job.h"
 #include "bouncer_session.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 
 /* Forward declarations for functions used before definition */
 static int is_ulined_server(struct Client *server);
-int has_chathistory_advertisement(struct Client *server);
-void broadcast_channel_advertisement(const char *channel);
 #include <string.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <openssl/evp.h>
@@ -131,6 +134,16 @@ static int ch_base64_encode(const char *input, size_t inlen, char *output)
  *   CH B <reqid> <msgid> <ts> <type> <sender> <account> + :<b64>    - start/more
  *   CH B <reqid> <msgid> + :<b64>                                    - continue
  *   CH B <reqid> <msgid> :<b64>                                      - final
+ * The R line and the first B line carry the row's client-only tags in the
+ * compact tag region, @A<row time><row msgid>,C<tags> (W5 Task 2), toward
+ * a peer that takes S2S tags (sendcmdto_one_ctags); the receiver keeps
+ * them with the row.  The tags go verbatim, the server's own PM markers
+ * (+evilnet.github.io/ssid= / rsid= / sid=) included: the requester's PM
+ * naming reads them (replay.c), and strip_internal_tags removes them
+ * before any client sees the row.  A continuation B line has no tags,
+ * and Z needs none: its payload is the stored record, tags inside.
+ * The tag region does not count against the line's body (msgq_vmake), so
+ * the measured budgets below stand.
  * @param[in] sptr Target server.
  * @param[in] reqid Request ID.
  * @param[in] msg History message.
@@ -141,6 +154,7 @@ static void send_ch_response(struct Client *sptr, const char *reqid,
   const char *account = msg->account[0] ? msg->account : "*";
   const char *content = msg->dyn_content ? msg->dyn_content : msg->content;
   int wire_type = msg->dyn_content ? HISTORY_MULTILINE : msg->type;
+  uint64_t row_ms = history_parse_ms(msg->timestamp);
   char tbuf[8];
   size_t full, cont;
 
@@ -179,9 +193,10 @@ static void send_ch_response(struct Client *sptr, const char *reqid,
 
   /* Plain R only when the raw content has no newline AND fits one line. */
   if (!ch_needs_encoding(content) && strlen(content) <= full) {
-    sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "R %s %s %s %d %s %s :%s",
-                  reqid, msg->msgid, msg->timestamp, wire_type,
-                  msg->sender, account, content);
+    sendcmdto_one_ctags(&me, CMD_CHATHISTORY, sptr, row_ms, msg->msgid, msg->client_tags,
+                        "R %s %s %s %d %s %s :%s",
+                        reqid, msg->msgid, msg->timestamp, wire_type,
+                        msg->sender, account, content);
     return;
   }
 
@@ -193,18 +208,20 @@ static void send_ch_response(struct Client *sptr, const char *reqid,
     size_t b64_total, offset = 0;
     int first = 1;
     if (!b64) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "R %s %s %s %d %s %s :%s",
-                    reqid, msg->msgid, msg->timestamp, wire_type,
-                    msg->sender, account, "[content too large]");
+      sendcmdto_one_ctags(&me, CMD_CHATHISTORY, sptr, row_ms, msg->msgid, msg->client_tags,
+                          "R %s %s %s %d %s %s :%s",
+                          reqid, msg->msgid, msg->timestamp, wire_type,
+                          msg->sender, account, "[content too large]");
       return;
     }
     ch_base64_encode(content, content_len, b64);
     b64_total = strlen(b64);
 
     if (b64_total <= full) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "B %s %s %s %d %s %s :%s",
-                    reqid, msg->msgid, msg->timestamp, wire_type,
-                    msg->sender, account, b64);
+      sendcmdto_one_ctags(&me, CMD_CHATHISTORY, sptr, row_ms, msg->msgid, msg->client_tags,
+                          "B %s %s %s %d %s %s :%s",
+                          reqid, msg->msgid, msg->timestamp, wire_type,
+                          msg->sender, account, b64);
       MyFree(b64);
       return;
     }
@@ -220,10 +237,10 @@ static void send_ch_response(struct Client *sptr, const char *reqid,
       memcpy(chunk, b64 + offset, chunk_size);
       chunk[chunk_size] = '\0';
       if (first) {
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr,
-                      more ? "B %s %s %s %d %s %s + :%s" : "B %s %s %s %d %s %s :%s",
-                      reqid, msg->msgid, msg->timestamp, wire_type,
-                      msg->sender, account, chunk);
+        sendcmdto_one_ctags(&me, CMD_CHATHISTORY, sptr, row_ms, msg->msgid, msg->client_tags,
+                            more ? "B %s %s %s %d %s %s + :%s" : "B %s %s %s %d %s %s :%s",
+                            reqid, msg->msgid, msg->timestamp, wire_type,
+                            msg->sender, account, chunk);
         first = 0;
       } else {
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr,
@@ -236,6 +253,67 @@ static void send_ch_response(struct Client *sptr, const char *reqid,
   }
 }
 
+/** Send a responder's rows to the requester @a to under @a reqid, in list
+ * order.  A context child (history_attach_context: a reaction or a REDACT
+ * of the row before it) is preceded by a CH C declaration naming its parent
+ * -- the last non-context row sent -- so the requester splices it after
+ * that parent, uncounted; older requesters ignore CH C and see the child as
+ * an ordinary row.  The child's client-only tags (reactions live entirely
+ * in them) ride the declaration: the R row's trailing param is the content,
+ * which is empty for a TAGMSG.
+ * @param[in] to Requester (the server the reply goes to).
+ * @param[in] reqid Request ID.
+ * @param[in] rows Rows, context children spliced in after their parents.
+ * @param[in] parents 1: send every row.  0 (the children request, CH Q K;
+ *   W5 Task 14): a non-context row is a stub that only names the parent of
+ *   the children after it -- declare and send the children, never the stub.
+ */
+static void send_ch_rows(struct Client *to, const char *reqid, struct HistoryMessage *rows,
+                         int parents)
+{
+  const char *last_parent = NULL;
+  struct HistoryMessage *msg;
+
+  for (msg = rows; msg; msg = msg->next) {
+    if (msg->is_context && last_parent) {
+      if (msg->client_tags[0]) {
+        /* Measure the line like the R/B rows: client_tags is 512
+         * wide and the header ~170, so msgq would cut a long tag
+         * set mid-tag and the receiver stored the fragment
+         * verbatim (re-review R13).  Drop whole tags from the
+         * end at ';' boundaries until it fits. */
+        char ctags[512];
+        size_t over = 3 + 4 /* CH C */ + 4 /* spaces */ + 2 /* " :" */
+                    + strlen(reqid) + strlen(last_parent) + strlen(msg->msgid);
+        size_t room = (over + 4 < 510) ? (size_t)(510 - over - 4) : 0;
+        ircd_strncpy(ctags, msg->client_tags, sizeof(ctags) - 1);
+        ctags[sizeof(ctags) - 1] = '\0';
+        while (strlen(ctags) > room) {
+          char *semi = strrchr(ctags, ';');
+          if (!semi) { ctags[0] = '\0'; break; }
+          *semi = '\0';
+        }
+        if (ctags[0])
+          sendcmdto_one(&me, CMD_CHATHISTORY, to, "C %s %s %s :%s",
+                        reqid, last_parent, msg->msgid, ctags);
+        else
+          sendcmdto_one(&me, CMD_CHATHISTORY, to, "C %s %s %s",
+                        reqid, last_parent, msg->msgid);
+      } else
+        sendcmdto_one(&me, CMD_CHATHISTORY, to, "C %s %s %s",
+                      reqid, last_parent, msg->msgid);
+    }
+    else if (!msg->is_context) {
+      last_parent = msg->msgid;
+      if (!parents)
+        continue;   /* a stub: it names the parent, it is not a row */
+    }
+    else if (!parents)
+      continue;     /* a child with no parent before it: nothing to name */
+    send_ch_response(to, reqid, msg);
+  }
+}
+
 /** Message type names for formatting.
  * Non-static: shared with replay.c for async history delivery.
  */
@@ -245,98 +323,6 @@ const char *msg_type_cmd[] = {
   "NICK", "REDACT",
   "PRIVMSG" /* MULTILINE rendered as PRIVMSG */
 };
-
-/** Validate a timestamp value.
- * Valid formats:
- *   - Unix timestamp: digits with optional decimal (e.g., "1234567890.123")
- *   - ISO 8601: "YYYY-MM-DDTHH:MM:SS.sssZ" or similar
- * @param[in] ts Timestamp string to validate.
- * @return 1 if valid, 0 if invalid.
- */
-static int validate_timestamp(const char *ts)
-{
-  const char *p;
-
-  if (!ts || !*ts)
-    return 0;
-
-  /* Check for Unix timestamp format: digits with optional decimal point */
-  if (IsDigit(*ts)) {
-    int has_decimal = 0;
-    for (p = ts; *p; p++) {
-      if (*p == '.') {
-        if (has_decimal)
-          return 0;  /* Multiple decimals */
-        has_decimal = 1;
-      } else if (*p == 'T' || *p == '-' || *p == ':' || *p == 'Z') {
-        /* This looks like ISO 8601 format - validate below */
-        break;
-      } else if (!IsDigit(*p)) {
-        return 0;  /* Invalid character */
-      }
-    }
-    if (!*p)
-      return 1;  /* Valid Unix timestamp */
-  }
-
-  /* Check for ISO 8601 format: YYYY-MM-DDTHH:MM:SS[.sss]Z
-   * Relaxed validation - just check basic structure */
-  if (strlen(ts) >= 19) {  /* Minimum: YYYY-MM-DDTHH:MM:SS */
-    /* Check YYYY-MM-DD pattern at start */
-    if (IsDigit(ts[0]) && IsDigit(ts[1]) && IsDigit(ts[2]) && IsDigit(ts[3]) &&
-        ts[4] == '-' &&
-        IsDigit(ts[5]) && IsDigit(ts[6]) &&
-        ts[7] == '-' &&
-        IsDigit(ts[8]) && IsDigit(ts[9]) &&
-        ts[10] == 'T') {
-      return 1;  /* Valid ISO 8601 */
-    }
-  }
-
-  return 0;  /* Invalid format */
-}
-
-/** Validate a timestamp value in strict ISO 8601 format only.
- * Per IRCv3 chathistory spec, clients should send ISO 8601 timestamps.
- * Valid format: "YYYY-MM-DDTHH:MM:SS[.sss]Z"
- * @param[in] ts Timestamp string to validate.
- * @return 1 if valid ISO 8601, 0 if invalid.
- */
-static int validate_iso_timestamp(const char *ts)
-{
-  if (!ts || !*ts)
-    return 0;
-
-  /* Check for ISO 8601 format: YYYY-MM-DDTHH:MM:SS[.sss]Z
-   * Relaxed validation - just check basic structure */
-  if (strlen(ts) >= 19) {  /* Minimum: YYYY-MM-DDTHH:MM:SS */
-    /* Check YYYY-MM-DD pattern at start */
-    if (IsDigit(ts[0]) && IsDigit(ts[1]) && IsDigit(ts[2]) && IsDigit(ts[3]) &&
-        ts[4] == '-' &&
-        IsDigit(ts[5]) && IsDigit(ts[6]) &&
-        ts[7] == '-' &&
-        IsDigit(ts[8]) && IsDigit(ts[9]) &&
-        ts[10] == 'T') {
-      return 1;  /* Valid ISO 8601 */
-    }
-  }
-
-  return 0;  /* Not ISO 8601 format */
-}
-
-/** Validate a client-facing timestamp value.
- * Respects FEAT_CHATHISTORY_STRICT_TIMESTAMPS:
- *   - If TRUE: only accepts ISO 8601 format (per IRCv3 spec)
- *   - If FALSE: accepts both ISO 8601 and Unix timestamps (permissive)
- * @param[in] ts Timestamp string to validate.
- * @return 1 if valid, 0 if invalid.
- */
-static int validate_client_timestamp(const char *ts)
-{
-  if (feature_bool(FEAT_CHATHISTORY_STRICT_TIMESTAMPS))
-    return validate_iso_timestamp(ts);
-  return validate_timestamp(ts);
-}
 
 /** Parse a message reference (timestamp= or msgid=).
  * @param[in] ref Reference string.
@@ -357,16 +343,21 @@ static int parse_reference(const char *ref, enum HistoryRefType *ref_type, const
 
   if (strncmp(ref, "timestamp=", 10) == 0) {
     const char *ts = ref + 10;
-    /* Validate the timestamp value per IRCv3 spec.
-     * Uses validate_client_timestamp which respects STRICT_TIMESTAMPS config. */
-    if (!validate_client_timestamp(ts))
+    char unix_buf[HISTORY_TIMESTAMP_LEN];
+
+    /* Only the spec's form, YYYY-MM-DDThh:mm:ss.sssZ (history_iso_to_unix(),
+     * strict): no unix time, offset or other spelling. */
+    if (history_iso_to_unix(ts, unix_buf, sizeof(unix_buf)) != 0)
       return -1;
     *ref_type = HISTORY_REF_TIMESTAMP;
     *value = ts;
     return 0;
   }
 
-  if (strncmp(ref, "msgid=", 6) == 0) {
+  /* An empty msgid names no message: refused here, as an invalid
+   * reference, rather than looked up and answered "Unknown message id"
+   * with an empty parameter. */
+  if (strncmp(ref, "msgid=", 6) == 0 && ref[6]) {
     *ref_type = HISTORY_REF_MSGID;
     *value = ref + 6;
     return 0;
@@ -406,86 +397,6 @@ static const char *s2s_to_subcmd(char c)
   }
 }
 
-/** Convert client reference to efficient S2S format.
- * Input:  "timestamp=1234.567" or "msgid=abc" or "*"
- * Output: "1234.567" or "AB-1234-5" or "*"
- * No prefix needed - timestamps start with digit, msgids don't.
- * @param[in] ref Client reference string.
- * @param[out] buf Buffer for S2S format.
- * @param[in] buflen Buffer size.
- * @return Pointer to buf, or NULL on error.
- */
-static char *ref_to_s2s(const char *ref, char *buf, size_t buflen)
-{
-  if (!ref || !buf || buflen < 2)
-    return NULL;
-
-  if (*ref == '*') {
-    buf[0] = '*';
-    buf[1] = '\0';
-    return buf;
-  }
-
-  if (strncmp(ref, "timestamp=", 10) == 0) {
-    ircd_strncpy(buf, ref + 10, buflen - 1);
-    buf[buflen - 1] = '\0';
-    return buf;
-  }
-
-  if (strncmp(ref, "msgid=", 6) == 0) {
-    ircd_strncpy(buf, ref + 6, buflen - 1);
-    buf[buflen - 1] = '\0';
-    return buf;
-  }
-
-  return NULL;
-}
-
-/** Parse S2S reference format.
- * Input:  "1234.567" (timestamp) or "AB-1234-5" (msgid) or "*" (none)
- * Timestamps always start with a digit, msgids never do (they start with server numeric).
- * @param[in] ref S2S reference string.
- * @param[out] ref_type Type of reference.
- * @param[out] value Pointer to value.
- * @return 0 on success, -1 on error.
- */
-static int parse_s2s_reference(const char *ref, enum HistoryRefType *ref_type, const char **value)
-{
-  if (!ref || !*ref)
-    return -1;
-
-  if (*ref == '*') {
-    *ref_type = HISTORY_REF_NONE;
-    *value = ref;
-    return 0;
-  }
-
-  /* Handle IRC client format prefixes (X3 sends these) */
-  if (strncmp(ref, "timestamp=", 10) == 0) {
-    *ref_type = HISTORY_REF_TIMESTAMP;
-    *value = ref + 10;
-    return 0;
-  }
-
-  if (strncmp(ref, "msgid=", 6) == 0) {
-    *ref_type = HISTORY_REF_MSGID;
-    *value = ref + 6;
-    return 0;
-  }
-
-  /* Timestamps start with a digit, msgids start with server numeric (letter) */
-  if (IsDigit(*ref)) {
-    *ref_type = HISTORY_REF_TIMESTAMP;
-    *value = ref;
-    return 0;
-  }
-
-  /* Anything else is a msgid */
-  *ref_type = HISTORY_REF_MSGID;
-  *value = ref;
-  return 0;
-}
-
 /** Generate a unique batch ID for chathistory response.
  * @param[out] buf Buffer for batch ID.
  * @param[in] buflen Size of buffer.
@@ -513,22 +424,27 @@ static const char *ch_fail_ctx(const char *subcmd, const char *target)
   return buf;
 }
 
-/** #73: an anchor msgid the store cannot place (not indexed, not
- * time-decodable -- a legacy id or garbage) used to produce an EMPTY
- * page stamped chathistory-end, which reads as "no more history".
- * BEFORE/AFTER/AROUND/BETWEEN answer FAIL MESSAGE_ERROR naming the
- * msgid so the client falls back to a timestamp; LATEST stays tolerant
- * (the anchor only bounds, see the handler).  Returns 1 when it sent
- * the FAIL. */
+/** A msgid selector the store cannot place on @a lookup_target (#73,
+ * #214): not a row of that target and not an id of the form this server
+ * family mints, so it carries no time either (a legacy id held elsewhere
+ * or nowhere, garbage).  One answer for every subcommand -- LATEST too
+ * (it used to answer as if the reference were "*") and either BETWEEN
+ * bound: FAIL CHATHISTORY MESSAGE_ERROR <sub> <target> <msgid> :Unknown
+ * message id, so the client falls back to a timestamp.  A well-formed id
+ * the target does not hold is a time (history_msgid_ref_timestamp).
+ * Called after the access check, on the target's store key: whether an
+ * id resolves must not be learnt about a target the requester cannot
+ * read.  Returns 1 when it sent the FAIL. */
 static int fail_unknown_msgid(struct Client *sptr, const char *subcmd,
-                              const char *target, enum HistoryRefType ref_type,
+                              const char *target, const char *lookup_target,
+                              enum HistoryRefType ref_type,
                               const char *ref_value)
 {
   char ts[HISTORY_TIMESTAMP_LEN];
   static char ctx[CHANNELLEN + HISTORY_MSGID_LEN + 40];
   if (ref_type != HISTORY_REF_MSGID || !ref_value)
     return 0;
-  if (history_msgid_to_timestamp(ref_value, ts) == 0)
+  if (history_msgid_ref_timestamp(lookup_target, ref_value, ts) >= 0)
     return 0;
   ircd_snprintf(0, ctx, sizeof(ctx), "%s %s %s", subcmd,
                 (target && *target) ? target : "*", ref_value);
@@ -537,13 +453,18 @@ static int fail_unknown_msgid(struct Client *sptr, const char *subcmd,
 }
 
 /** Check if message type should be sent to client.
- * Without draft/event-playback, only PRIVMSG and NOTICE are sent.
+ * Without draft/event-playback in use (EventPlaybackInUse: the capability
+ * and batch), only the message-like rows are sent.
  * @param[in] sptr Client to check.
  * @param[in] type Message type.
  * @return 1 if should send, 0 if should skip.
  */
-int should_send_message_type(struct Client *sptr, enum HistoryMessageType type)
+static int should_send_message_type(struct Client *sptr, enum HistoryMessageType type)
 {
+  /* A type this server does not know is never sent (it would fall to the
+   * event-playback branch below and go out to such a client). */
+  if (!history_type_valid(type))
+    return 0;
   /* PRIVMSG, NOTICE, GAP markers, and TAGMSG are always sent.
    * TAGMSG is included without event-playback per chathistory ratification
    * discussion — reactions are message-like content, not events.
@@ -564,12 +485,19 @@ int should_send_message_type(struct Client *sptr, enum HistoryMessageType type)
   if (type == HISTORY_REDACT)
     return CapRecipientHas(sptr, CAP_DRAFT_REDACT);
 
-  /* Other events (JOIN, PART, QUIT, KICK, MODE, NICK) require event-playback.
-   * The CONNECTION's own caps decide (CapRecipientHas), like every tag
-   * emission does -- CapActive is the bouncer session's UNION, which let a
-   * sibling's event-playback deliver JOIN/PART rows to a connection that
-   * never negotiated it (audit 2026-09-06). */
-  return CapRecipientHas(sptr, CAP_DRAFT_EVENTPLAYBACK);
+  /* Other events (JOIN, PART, QUIT, KICK, MODE, NICK, TOPIC) require
+   * event-playback IN USE: the capability puts them "in its history
+   * batches", and it depends on batch, which "MUST be negotiated to use"
+   * it.  Without batch it is a no-op -- the rows would arrive unbatched,
+   * indistinguishable from live state changes -- so such a client gets
+   * what a client without event-playback gets.  The CONNECTION's own caps
+   * decide, like every tag emission does -- CapActive is the bouncer
+   * session's UNION, which let a sibling's event-playback deliver
+   * JOIN/PART rows to a connection that never negotiated it (audit
+   * 2026-09-06).  This one test also builds the walk's type mask
+   * (requester_type_mask: local pages, SEARCH, federation's CH Q, the
+   * bouncer replay), so paging and the end tag agree with the rows sent. */
+  return EventPlaybackInUse(sptr);
 }
 
 /** A stored TAGMSG whose client tags are ALL +typing (legacy rows from
@@ -618,6 +546,11 @@ static unsigned int requester_type_mask(struct Client *sptr)
   return mask == all ? 0 : mask;
 }
 
+unsigned int chathistory_type_mask(struct Client *sptr)
+{
+  return requester_type_mask(sptr);
+}
+
 /** The row filter for a local requester's walk: the presence hook when
  * strict presence opened one (@a pf), else the caller's @a bare filter,
  * either way carrying the requester's type mask.  Never NULL. */
@@ -637,47 +570,76 @@ static struct HistoryRowFilter *query_row_filter(struct Client *sptr,
   return hook;
 }
 
-/** Copy @a in to @a out without the server's own PM-history markers
- * (`+evilnet.github.io/sid=` and the legacy `+afternet.org/sid=`, and the
- * sender's and recipient's `ssid=` / `rsid=`).  They exist for the
- * ephemeral participant check in check_history_access and for naming a
- * conversation after the right session (replay.c), and carry session ids
- * that are nobody else's business.
+/** Copy @a in to @a out without the server's own reserved vendor tags
+ * (`+evilnet.github.io/sid=`, `ssid=`, `rsid=`, `chathistory-gap`, and
+ * the legacy `+afternet.org/sid=`).  Thin wrapper over the pure
+ * ircd_strip_reserved_vendor_tags() (ircd_string.c) -- the same
+ * filter ircd_relay.c's store_private_history() uses as defence in
+ * depth on the way IN, built on ircd_reserved_vendor_tag(), the
+ * single source of truth for this list, shared with parse.c's
+ * capture-time reservation gate, so a future server-written tag only
+ * needs adding there.  The PM markers exist for the ephemeral
+ * participant check in check_history_access and for naming a
+ * conversation after the right session (replay.c), and carry session
+ * ids that are nobody else's business; `chathistory-gap` never
+ * actually reaches stored client_tags (it's sent live, never stored),
+ * so stripping it here is a no-op kept for the same reason reusing
+ * the whole `+afternet.org/` namespace is: one list, not two to keep
+ * in sync.
  * @return @a out (empty when nothing else was there). */
 static const char *strip_internal_tags(const char *in, char *out, size_t outsz)
 {
-  size_t pos = 0;
-
-  out[0] = '\0';
-  if (!in)
-    return out;
-  while (*in) {
-    const char *end = strchr(in, ';');
-    size_t len = end ? (size_t)(end - in) : strlen(in);
-    int internal = (len >= 22 && memcmp(in, "+evilnet.github.io/sid", 22) == 0)
-                   || (len >= 23 && memcmp(in, "+evilnet.github.io/ssid", 23) == 0)
-                   || (len >= 23 && memcmp(in, "+evilnet.github.io/rsid", 23) == 0)
-                   || (len >= 17 && memcmp(in, "+afternet.org/sid", 17) == 0);
-    if (!internal && len > 0 && pos + len + 2 <= outsz) {
-      if (pos)
-        out[pos++] = ';';
-      memcpy(out + pos, in, len);
-      pos += len;
-      out[pos] = '\0';
-    }
-    in = end ? end + 1 : in + len;
-  }
-  return out;
+  return ircd_strip_reserved_vendor_tags(in, out, outsz);
 }
 
-/** Client line budget for the message body: 512 bytes for everything
- * after the tags (":<sender> <cmd> <target> :" + body + CRLF), the
- * tag section being separately bounded by message-tags. */
+/** Client line budget for the message body: 510 bytes for everything
+ * after the tags (":<sender> <cmd> <target> :" + body; CRLF is the other
+ * two of 512), the tag section being separately bounded by message-tags.
+ * The same room the live relay cut the text to (ircd_relay_text_room),
+ * so a row stored after that cut replays as the one line it was
+ * delivered as.  (It used to take two more bytes off for a CRLF the 510
+ * already excludes, and a 510-byte live line came back as two.) */
 static size_t history_line_budget(const char *sender, const char *cmd,
                                   const char *target)
 {
-  size_t head = 1 + strlen(sender) + 1 + strlen(cmd) + 1 + strlen(target) + 2;
-  return head + 2 < 510 ? 510 - head - 2 : 1;
+  size_t room = ircd_relay_text_room(strlen(sender), strlen(cmd),
+                                     strlen(target), BUFSIZE - 2);
+  return room ? room : 1;
+}
+
+/** Copy a replay tag list ("batch=X;time=T;msgid=M;...") to @a rest
+ * without its msgid, for the lines after a message's first: the live
+ * fallback (send_multiline_fallback) puts the msgid on the first line
+ * only, and repeating it made msgid-deduping clients keep one line of
+ * every multiline in history and broke the one-msgid-per-event rule
+ * (audit 2026-09-06 #14). */
+static void history_tags_without_msgid(const char *tags, char *rest,
+                                       size_t restsize)
+{
+  const char *m = strstr(tags, "msgid=");
+
+  rest[0] = '\0';
+  if (!m) {
+    ircd_strncpy(rest, tags, restsize);
+    return;
+  }
+  {
+    const char *e = strchr(m, ';');
+    size_t pre = (size_t)(m - tags);
+
+    if (pre >= restsize)
+      pre = restsize - 1;
+    /* drop "msgid=...;" or a trailing ";msgid=..." */
+    if (e) {
+      memcpy(rest, tags, pre);
+      ircd_strncpy(rest + pre, e + 1, restsize - pre);
+    } else {
+      if (pre > 0 && tags[pre - 1] == ';')
+        pre--;
+      memcpy(rest, tags, pre);
+      rest[pre] = '\0';
+    }
+  }
 }
 
 /** Longest prefix of @a line (@a len bytes) that fits @a budget,
@@ -707,7 +669,7 @@ static void send_split_line(struct Client *sptr, const char *pfx_first,
   while (1) {
     const char *body = (pfx[0] == '@') ? strchr(pfx, ' ') : pfx;
     size_t head = body ? strlen(body + (pfx[0] == '@' ? 1 : 0)) : strlen(pfx);
-    size_t budget = head + 2 < 510 ? 510 - head - 2 : 1;
+    size_t budget = head < BUFSIZE - 2 ? BUFSIZE - 2 - head : 1;
     size_t n = history_split_point(line, len, budget);
     sendrawto_one(sptr, "%s%.*s", pfx, (int)n, line);
     if (n >= len)
@@ -735,7 +697,18 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
 {
   char *separator;
   char *content = msg->dyn_content ? msg->dyn_content : msg->content;
-  const char *ctx_tag = msg->is_context ? ";draft/chathistory-context" : "";
+
+  /* A context row (a reaction or REDACT hung on its parent) "MUST be
+   * tagged with the draft/chathistory-context tag" (chathistory spec), and
+   * context is sent at the server's discretion: a client that cannot be
+   * sent the tag (no message-tags on this connection) is sent no context
+   * row at all, never one untagged it would take for regular history.
+   * Context rows are loaded whatever the client's capabilities -- the
+   * redaction filters use a REDACT child to hide its parent before this
+   * -- and never counted toward a page's limit, so pages and their end
+   * tag are the same either way. */
+  if (msg->is_context && !CapRecipientHas(sptr, CAP_MSGTAGS))
+    return;
 
   /* Build tag prefix once, gating each tag behind its capability.
    * Format: "batch=X;time=T;msgid=M;account=A;ctx" or subset thereof.
@@ -745,6 +718,12 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
   int has_time = (time_str && *time_str && CapRecipientHas(sptr, CAP_SERVERTIME));
   int has_msgid = (msg->msgid[0] && CapRecipientHas(sptr, CAP_MSGTAGS));
   int has_account = (msg->account[0] && CapRecipientHas(sptr, CAP_ACCOUNTTAG));
+  /* draft/chathistory-context marks a row sent as context of another (a
+   * REDACT or reaction hung on its parent); the chathistory spec defines
+   * it, valueless and with no capability of its own, so it is sent under
+   * message-tags, as msgid is -- and a context row reaches only such a
+   * client (above). */
+  int has_ctx = msg->is_context;
 
   if (outer_batchid) {
     tpos += ircd_snprintf(0, tags + tpos, sizeof(tags) - tpos, "batch=%s", outer_batchid);
@@ -761,9 +740,9 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
     if (tpos) tags[tpos++] = ';';
     tpos += ircd_snprintf(0, tags + tpos, sizeof(tags) - tpos, "account=%s", msg->account);
   }
-  if (ctx_tag[0]) {
-    /* ctx_tag starts with ';' already */
-    tpos += ircd_snprintf(0, tags + tpos, sizeof(tags) - tpos, "%s", ctx_tag);
+  if (has_ctx) {
+    if (tpos) tags[tpos++] = ';';
+    tpos += ircd_snprintf(0, tags + tpos, sizeof(tags) - tpos, "draft/chathistory-context");
   }
   tags[tpos] = '\0';
 
@@ -851,7 +830,7 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
   /* Build client tags suffix for PRIVMSG/NOTICE replay.
    * Format: ";+reply=abc123" (leading semicolon for tag list concatenation).
    * Only emit for PRIVMSG/NOTICE when recipient has message-tags cap.
-   * Note: ctx_tag and account are already in `tags` prefix above. */
+   * Note: draft/chathistory-context and account are already in `tags` above. */
   {
     char ctags_str[516] = "";
 
@@ -880,8 +859,7 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
    * consecutive messages for the fallback tiers. */
   {
     char pfx_first[1100], pfx_cont[1100];
-    int ml_client = CapRecipientHas(sptr, CAP_DRAFT_MULTILINE)
-                    && CapRecipientHas(sptr, CAP_BATCH);
+    int ml_client = MultilineInUse(sptr);
     size_t body_budget = history_line_budget(msg->sender, cmd, target);
     int first_over = strlen(content) > body_budget
                      && (!separator || (size_t)(separator - content) > body_budget);
@@ -942,30 +920,9 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
     int first = 1;
     char rest[sizeof(tags)];
 
-    /* Subsequent lines: the batch/time tags but NOT the msgid.  The
-     * live fallback (send_multiline_fallback) puts the msgid on the
-     * first line only; repeating it here made msgid-deduping clients
-     * keep one line of every multiline in history and broke the
-     * one-msgid-per-event rule (audit 2026-09-06 #14). */
-    rest[0] = '\0';
-    if (tpos) {
-      const char *m = strstr(tags, "msgid=");
-      if (m) {
-        const char *e = strchr(m, ';');
-        size_t pre = (size_t)(m - tags);
-        /* drop "msgid=...;" or a trailing ";msgid=..." */
-        if (e) {
-          memcpy(rest, tags, pre);
-          ircd_strncpy(rest + pre, e + 1, sizeof(rest) - pre - 1);
-        } else {
-          if (pre > 0 && tags[pre - 1] == ';')
-            pre--;
-          memcpy(rest, tags, pre);
-          rest[pre] = '\0';
-        }
-      } else
-        ircd_strncpy(rest, tags, sizeof(rest) - 1);
-    }
+    /* Subsequent lines: the batch/time tags but NOT the msgid (see
+     * history_tags_without_msgid). */
+    history_tags_without_msgid(tpos ? tags : "", rest, sizeof(rest));
     if (rest[0])
       ircd_snprintf(0, pfx_cont, sizeof(pfx_cont), "@%s :%s %s %s :",
                     rest, msg->sender, cmd, target);
@@ -995,6 +952,7 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
     /* Tier 3: No chathistory batch or no separators - the first logical
      * line only, re-split if it is over the wire. */
     size_t len = separator ? (size_t)(separator - content) : strlen(content);
+    char rest[sizeof(tags)];
 
     if (tpos)
       ircd_snprintf(0, pfx_first, sizeof(pfx_first), "@%s%s :%s %s %s :",
@@ -1002,8 +960,17 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
     else
       ircd_snprintf(0, pfx_first, sizeof(pfx_first), ":%s %s %s :",
                     msg->sender, cmd, target);
-    ircd_snprintf(0, pfx_cont, sizeof(pfx_cont), ":%s %s %s :",
-                  msg->sender, cmd, target);
+    /* A continuation part is still a line of the chathistory batch, at
+     * the message's time: it keeps @batch and @time (a line inside a
+     * batch with no batch tag is outside it), and only the msgid stays
+     * on the first part -- one msgid per message. */
+    history_tags_without_msgid(tpos ? tags : "", rest, sizeof(rest));
+    if (rest[0])
+      ircd_snprintf(0, pfx_cont, sizeof(pfx_cont), "@%s :%s %s %s :",
+                    rest, msg->sender, cmd, target);
+    else
+      ircd_snprintf(0, pfx_cont, sizeof(pfx_cont), ":%s %s %s :",
+                    msg->sender, cmd, target);
     send_split_line(sptr, pfx_first, pfx_cont, content, len);
   }
   } /* end prefix scope */
@@ -1107,7 +1074,7 @@ void send_gap_marker(struct Client *sptr, const char *target,
 static void send_history_batch(struct Client *sptr, const char *target,
                                 struct HistoryMessage *messages, int count,
                                 int ops_override, const char *label,
-                                int complete)
+                                int complete, unsigned int type_mask)
 {
   struct HistoryMessage *msg;
   char batchid[BATCH_ID_LEN];
@@ -1128,7 +1095,7 @@ static void send_history_batch(struct Client *sptr, const char *target,
     const char *end_tag = complete ? "draft/chathistory-end;" : "";
 
     if (label && label[0] && feature_bool(FEAT_CAP_labeled_response) &&
-        CapRecipientHas(sptr, CAP_LABELEDRESP)) {
+        LabeledResponseInUse(sptr)) {
       sendrawto_one(sptr, "@%slabel=%s :%s " MSG_BATCH_CMD " +%s chathistory %s",
                     end_tag, label, cli_name(&me), batchid, target);
       cli_label_responded(sptr) = 1;
@@ -1143,8 +1110,10 @@ static void send_history_batch(struct Client *sptr, const char *target,
 
   /* Send each message */
   for (msg = messages; msg; msg = msg->next) {
-    /* Filter events based on event-playback capability */
-    if (!should_send_message_type(sptr, msg->type))
+    /* The row types the page was requested with (@a type_mask, 0 = all):
+     * the storage servers filtered with the same mask, so what is sent is
+     * what was counted -- not a filter with today's capabilities. */
+    if (!history_type_wanted(type_mask, msg->type))
       continue;
 
     /* Skip typing-only TAGMSGs (legacy data stored before typing filter fix).
@@ -1195,7 +1164,7 @@ static void send_history_batch(struct Client *sptr, const char *target,
       continue;
     }
 
-    cmd = (msg->type <= HISTORY_MULTILINE) ? msg_type_cmd[msg->type] : "PRIVMSG";
+    cmd = history_type_valid(msg->type) ? msg_type_cmd[msg->type] : "PRIVMSG";
 
     /* Send message, handling multiline content if present */
     send_history_message(sptr, msg, target,
@@ -1220,13 +1189,24 @@ static int presence_filter_and_replay(struct Client *sptr,
                                        struct HistoryMessage **head,
                                        int count, int ops_override,
                                        const char *label, int complete,
-                                       const char *requested);
+                                       const char *requested,
+                                       const struct hm_idset *extra);
+static int presence_filter_and_replay_mask(struct Client *sptr,
+                                       const char *target,
+                                       struct HistoryMessage **head,
+                                       int count, int ops_override,
+                                       const char *label, int complete,
+                                       const char *requested,
+                                       const struct hm_idset *extra,
+                                       unsigned int type_mask);
 static int open_query_presence(struct Client *sptr, const char *lookup_target,
                                int ops_override,
                                struct PresenceQueryFilter **pf_out);
 static int query_page_complete(struct HistoryRowFilter *hook, int count,
                                int limit);
-static int redact_filter_messages(struct HistoryMessage **head, int count);
+static int redact_filter_messages(const char *target,
+                                  struct HistoryMessage **head, int count,
+                                  const struct hm_idset *extra);
 
 /** Build one page of history since @a since_timestamp for @a sptr on
  * @a target the way the on-demand handlers do.  See history.h.  This is
@@ -1262,7 +1242,7 @@ int chathistory_page_since(struct Client *sptr, const char *target, int limit,
   if (count > 0 && messages) {
     /* Same reply-side sequence as presence_filter_and_replay. */
     history_attach_context(target, messages);
-    count = redact_filter_messages(&messages, count);
+    count = redact_filter_messages(target, &messages, count, NULL);
     count = presence_filter_messages(sptr, target, &messages, count, 0);
   }
   if (count <= 0 || !messages) {
@@ -1287,7 +1267,8 @@ int chathistory_page_since(struct Client *sptr, const char *target, int limit,
  * @return 0 on success, -1 on error (invalid nick, user not found, etc.)
  */
 static int normalize_pm_target(struct Client *sptr, const char *target,
-                                char *normalized, size_t buflen)
+                                char *normalized, size_t buflen,
+                                const struct PmNickMap *names)
 {
   const char *nick1, *nick2;
   const char *colon = strchr(target, ':');
@@ -1344,7 +1325,8 @@ static int normalize_pm_target(struct Client *sptr, const char *target,
        * (audit 2026-09-06 #19). */
       if (history_has_channel(normalized) == 0) {
         char pair[PM_PAIRKEY_BUFSIZE];
-        if (replay_pm_pair_for_nick(sptr, target, pair, sizeof(pair)))
+        if (names ? replay_pm_nick_map_find(names, target, pair, sizeof(pair))
+                  : replay_pm_pair_for_nick(sptr, target, pair, sizeof(pair)))
           ircd_strncpy(normalized, pair, buflen);
       }
     }
@@ -1364,8 +1346,23 @@ static int normalize_pm_target(struct Client *sptr, const char *target,
  *            (this also covers the smaller NICKLEN*2+2 PM case).
  * @return 0 if allowed, -1 if not.
  */
+static int check_history_access_ex(struct Client *sptr, const char *target,
+                                    char *normalized_target, size_t normalized_len,
+                                    const struct PmNickMap *names);
+
 static int check_history_access(struct Client *sptr, const char *target,
                                  char *normalized_target, size_t normalized_len)
+{
+  return check_history_access_ex(sptr, target, normalized_target, normalized_len, NULL);
+}
+
+/** check_history_access(), with @a names (replay_pm_nick_map, or NULL)
+ * standing in for replay_pm_pair_for_nick() when a nick is resolved to a
+ * stored pair: the same answer, without a walk of the stored pairs per
+ * call (TARGETS asks it once per ring pair; review A4, issue 215). */
+static int check_history_access_ex(struct Client *sptr, const char *target,
+                                    char *normalized_target, size_t normalized_len,
+                                    const struct PmNickMap *names)
 {
   struct Channel *chptr;
 
@@ -1428,13 +1425,13 @@ static int check_history_access(struct Client *sptr, const char *target,
      *     current session.  Disconnect = lose access.  By design — if
      *     persistent identity is needed, register an account. */
     if (IsAccount(sptr)) {
-      if (normalize_pm_target(sptr, target, normalized_target, normalized_len) != 0)
+      if (normalize_pm_target(sptr, target, normalized_target, normalized_len, names) != 0)
         return -1;
       return 0;
     }
     if (cli_session_id(sptr)[0]) {
       char canonical[PM_PAIRKEY_BUFSIZE];
-      if (normalize_pm_target(sptr, target, canonical, sizeof(canonical)) != 0)
+      if (normalize_pm_target(sptr, target, canonical, sizeof(canonical), names) != 0)
         return -1;
       /* Two sources for ephemerals:
        *   - LMDB records bearing our sessid tag (Phase 5a — applies
@@ -1459,6 +1456,16 @@ static int check_history_access(struct Client *sptr, const char *target,
 /** Set by start_fed_query when federation was wanted but no request slot
  * was free: the local page must then NOT claim completeness (audit #22). */
 static int fed_start_capacity_miss = 0;
+/** Set by start_fed_query (and start_fed_targets_query) when federation was
+ * wanted but CHATHISTORY_FEDERATION is off here while a storage peer that
+ * could be asked is linked (W5 Push F, I-1): the peer may hold what this
+ * page lacks and is not asked, so, as for a missing slot, the page is not
+ * complete.  Not a slot miss (STATS does not count it). */
+static int fed_start_unasked = 0;
+/** start_fed_query found a storage peer to ask and did not ask it: no free
+ * request slot, or federation off here (callers: the page is partial unless
+ * only its rows' context was wanted). */
+#define fed_start_missed() (fed_start_capacity_miss || fed_start_unasked)
 static struct FedRequest *start_fed_query(struct Client *sptr, const char *target,
                                            const char *requested,
                                            const char *subcmd, const char *ref,
@@ -1466,7 +1473,15 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
                                            struct HistoryMessage *local_msgs,
                                            int local_count, int ops_override,
                                            const char *ref2, int local_complete);
-static void fed_request_set_partial(struct FedRequest *req, int partial);
+static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *target,
+                                              const char *requested,
+                                              const char *subcmd, const char *ref,
+                                              int limit,
+                                              struct HistoryMessage *local_msgs,
+                                              int local_count, int ops_override,
+                                              const char *ref2, int local_complete,
+                                              int own_label);
+static void fed_request_set_why(struct FedRequest *req, int why, int partial);
 static int count_storage_servers(const char *target, time_t query_time);
 static int is_ulined_server(struct Client *server);
 static void fed_timeout_callback(struct Event *ev);
@@ -1491,7 +1506,32 @@ struct ChathistoryAd {
   int has_channel_ads;             /**< Received CH A F? */
   int channel_count;               /**< Number of channels in set */
   char **channels;                 /**< Array of channel names (lowercase) */
+  /** Its CH A S came before the end of the burst that carries its state to
+   * us (its own EB, or the EB of any server on the path to it): its absence
+   * stays open, and its REDACT catch-up waits, until that EB
+   * (chathistory_server_eob).  Goes with the entry (clear_server_ad). */
+  unsigned char eob_pending;
+  /** The feature letters of its last CH A S, as it sent them (ch_ad_letters:
+   * [A-Za-z], at most CH_AD_LETTERS_MAX, known to this build or not), and
+   * the CH_AD_* bits this build reads from them (K = it answers CH Q K, the
+   * children request; W5 Task 14).  Both replaced on every CH A S, never
+   * OR'd: a relinked server that dropped one starts without it.  The
+   * letters go on verbatim with every relay and re-flood of the ad, so a
+   * hop never strips a feature it does not know or has turned off itself
+   * (fix round 1). */
+  char letters[CH_AD_LETTERS_MAX + 1];
+  unsigned int features;
 };
+
+/** " <letters>" for a CH A S relay or re-flood of @a ad, or "" when it
+ * carried none (CH A S <days> [<features>]). */
+static const char *ad_feature_suffix(const struct ChathistoryAd *ad, char *buf, size_t bufsz)
+{
+  if (!ad->letters[0])
+    return "";
+  ircd_snprintf(0, buf, bufsz, " %s", ad->letters);
+  return buf;
+}
 
 /** Global array of server advertisements, indexed by server numeric */
 static struct ChathistoryAd *server_ads[MAX_AD_SERVERS];
@@ -1500,10 +1540,37 @@ static struct ChathistoryAd *server_ads[MAX_AD_SERVERS];
  * Stores only diverge across a netsplit: while a storage server is away it
  * is not consulted and, before this table, forgotten.  Each server that
  * ever advertised storage keeps its last few absence intervals
- * [SQUIT, relink) (end 0 = still away), pruned past retention.  A query
- * whose span overlaps an interval fans out even when the local page is
- * full (the other side's rows are otherwise hidden), and one that
- * overlaps an OPEN interval is answered partial. */
+ * [SQUIT, relink) (end 0 = still away).  A query whose span overlaps an
+ * interval fans out even when the local page is full (the other side's
+ * rows are otherwise hidden), and one that overlaps an OPEN interval is
+ * answered partial.
+ *
+ * An absence is the ONLY record of what the other side said during the
+ * split: the receive windows stay open across it (W5 Task 9), so a
+ * forgotten absence lets a page over that split be answered locally and
+ * complete.  So none is forgotten while a row of its time can still be
+ * asked about: a full table folds its oldest interval into the next-oldest
+ * (one interval from the older split's start to the newer one's end:
+ * it can only make more pages fan out), and an interval ages out only once
+ * its whole end second is at or below this store's floor as it is now
+ * (history_live_floor_ms(); never with unlimited retention and no eviction
+ * floor).  Push D review I-1.  Not the received floor's high-water mark
+ * (history_local_floor_ms(), R40): the mark can sit above what was really
+ * deleted (retention lowered and raised before age-out caught up, a clock
+ * step), and an absence aged out early lets a full PM page over that split
+ * -- PM pages never consult the windows -- be answered locally and
+ * complete; one kept longer only adds fan-out (R41).
+ *
+ * The one exception: a server still away after the stale-data limit
+ * (STALE_AFTER, stale_limit()) is forgotten -- its OPEN interval is
+ * dropped (stale_absence_forgotten()), so it no longer makes a page
+ * partial, no page fans out for it, and it no longer counts as away
+ * (store_away_now).  What it stored is stale by then.  Every reader of the
+ * table drops it the same way, whenever it is next met (absence_forget),
+ * so a store back after the limit finds nothing to close: no interval
+ * covers the time it was away.  A closed interval keeps the floor rule
+ * above, however old.  Nothing else changes for an interval younger than
+ * the limit. */
 #define MAX_ABSENCES 4
 struct StorageAbsence {
   time_t start;
@@ -1511,18 +1578,42 @@ struct StorageAbsence {
 };
 static struct StorageAbsence *absences[MAX_AD_SERVERS];
 
+/** Is @a a (one interval) a store still away after the stale-data limit
+ * @a limit?  Then it is dropped (the table's comment): returns 1. */
+static int absence_forget(struct StorageAbsence *a, time_t limit)
+{
+  if (!stale_absence_forgotten(a->start, a->end, CurrentTime, limit))
+    return 0;
+  a->start = a->end = 0;
+  return 1;
+}
+
 static void absence_open(int idx)
 {
   struct StorageAbsence *a;
-  int i;
+  time_t limit = stale_limit();
+  int i, j;
   if (idx < 0 || idx >= MAX_AD_SERVERS)
     return;
   if (!absences[idx])
     absences[idx] = (struct StorageAbsence *)MyCalloc(MAX_ABSENCES, sizeof(struct StorageAbsence));
   a = absences[idx];
   for (i = 0; i < MAX_ABSENCES; i++)
+    (void)absence_forget(&a[i], limit);   /* a forgotten one opens anew */
+  for (i = 0; i < MAX_ABSENCES; i++)
     if (a[i].start && a[i].end == 0)
       return;   /* already open */
+  /* Every slot is closed here.  Close the holes an aged-out slot left
+   * (newest first), then, when the table is full, fold the oldest interval
+   * into the next-oldest instead of dropping it. */
+  for (i = j = 0; i < MAX_ABSENCES; i++)
+    if (a[i].start)
+      a[j++] = a[i];
+  for (; j < MAX_ABSENCES; j++)
+    a[j].start = a[j].end = 0;
+  if (a[MAX_ABSENCES - 1].start && a[MAX_ABSENCES - 2].start
+      && a[MAX_ABSENCES - 1].start < a[MAX_ABSENCES - 2].start)
+    a[MAX_ABSENCES - 2].start = a[MAX_ABSENCES - 1].start;
   /* Shift the oldest out, newest at [0]. */
   memmove(&a[1], &a[0], sizeof(a[0]) * (MAX_ABSENCES - 1));
   a[0].start = CurrentTime;
@@ -1532,29 +1623,31 @@ static void absence_open(int idx)
 static void absence_close(int idx)
 {
   struct StorageAbsence *a;
+  time_t limit = stale_limit();
   int i;
   if (idx < 0 || idx >= MAX_AD_SERVERS || !absences[idx])
     return;
   a = absences[idx];
   for (i = 0; i < MAX_ABSENCES; i++)
-    if (a[i].start && a[i].end == 0)
+    if (!absence_forget(&a[i], limit) && a[i].start && a[i].end == 0)
       a[i].end = CurrentTime;
 }
 
 /** Does [lo, hi] (unix seconds; 0 = unbounded on that side) overlap any
  * known storage-server absence?  Sets *open_hit when an overlapping
- * absence is still open (that server is away right now).  Intervals
- * older than retention are dropped as they are met. */
+ * absence is still open (that server is away right now).  An interval
+ * whose whole end second is at or below this store's floor as it is now
+ * (history_live_floor_ms(), never the high-water mark: see the table's
+ * comment) is dropped as it is met: no row of its time is left to ask
+ * about here.  So is an open one older than the stale-data limit
+ * (absence_forget): that server is forgotten. */
 static int absence_overlap(time_t lo, time_t hi, int *open_hit)
 {
   int idx, i, any = 0;
-  time_t horizon;
-  {
-    int days = feature_int(FEAT_CHATHISTORY_RETENTION);
-    if (days <= 0 || days > 30)
-      days = 30;
-    horizon = CurrentTime - (time_t)days * 86400;
-  }
+  uint64_t floor_ms = history_live_floor_ms();
+  time_t horizon = (time_t)(floor_ms / 1000ULL);
+  time_t limit = stale_limit();
+
   if (lo == 0)
     lo = horizon;
   if (hi == 0)
@@ -1565,9 +1658,13 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
     if (!a)
       continue;
     for (i = 0; i < MAX_ABSENCES; i++) {
-      if (!a[i].start)
+      if (!a[i].start || absence_forget(&a[i], limit))
         continue;
-      if (a[i].end && a[i].end < horizon) {
+      /* Its end is a whole second, inclusive (as the overlap test below
+       * reads it): it ages out only once that second's last ms is at or
+       * below the floor. */
+      if (a[i].end && floor_ms
+          && (uint64_t)a[i].end * 1000ULL + 999ULL <= floor_ms) {
         a[i].start = a[i].end = 0;   /* aged out */
         continue;
       }
@@ -1581,14 +1678,33 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
   return any;
 }
 
-/** Unix seconds of a client reference (0 = unresolvable). */
-static time_t ref_unix_secs(enum HistoryRefType t, const char *v)
+/** Is a storage peer away right now (W5 Push F, I-1)?  An absence in the
+ * table that is still open, or -- after this server restarted, before the
+ * first storage peer's burst has ended -- the on-disk mark that it has had
+ * one (history_recv_peer_missing): the table lives in memory, so a restart
+ * forgets every absence, and the receive windows have not opened.  Neither
+ * counts once it is older than the stale-data limit (STALE_AFTER): an
+ * absent store is forgotten then (absence_forget), and the mark agrees. */
+static int storage_peers_linked(void);   /* below, with the ads */
+
+static int store_away_now(void)
+{
+  int open_hit = 0;
+
+  if (absence_overlap(0, 0, &open_hit) && open_hit)
+    return 1;
+  return history_recv_peer_missing();
+}
+
+/** Unix seconds of a client reference on @a target's store key (0 =
+ * unresolvable). */
+static time_t ref_unix_secs(const char *target, enum HistoryRefType t, const char *v)
 {
   char buf[HISTORY_TIMESTAMP_LEN];
   if (!v || !*v)
     return 0;
   if (t == HISTORY_REF_MSGID) {
-    if (history_msgid_to_timestamp(v, buf) != 0)
+    if (history_msgid_ref_timestamp(target, v, buf) < 0)
       return 0;
     return (time_t)strtoul(buf, NULL, 10);
   }
@@ -1600,84 +1716,266 @@ static time_t ref_unix_secs(enum HistoryRefType t, const char *v)
   return 0;
 }
 
-/** The span a page answers for: the rows when the page was full (that is
- * what it covers), else the requested window with open ends (0). */
-static void query_span(struct HistoryMessage *rows, int count, int limit,
-                       time_t ref1, time_t ref2, time_t *lo, time_t *hi)
+/** Which subcommand a page answers (claim_span: where it fills from). */
+enum fed_page {
+  FP_LATEST,     /**< newest first, back from now (r1: an optional "after" anchor) */
+  FP_BEFORE,     /**< newest first, back from r1 */
+  FP_AFTER,      /**< oldest first, on from r1 */
+  FP_AROUND,     /**< half back from r1, the rest on from it */
+  FP_BETWEEN     /**< from r1 toward r2 */
+};
+
+/** The span a page claims to answer completely, in unix seconds (0 = open:
+ * no lower bound / up to now).  A page fills from its starting bound toward
+ * the other one, so it claims everything from that start to where it
+ * stopped: its last row when it filled up (count >= limit), the far bound
+ * when the walk ran out:
+ *   LATEST [r1]  back from now:    [full ? oldest : r1, now]
+ *   BEFORE r1    back from r1:     [full ? oldest : open, r1]
+ *   AFTER r1     on from r1:       [r1, full ? newest : now]
+ *   BETWEEN      ascending:        [r1, full ? newest : r2]
+ *                descending:       [full ? oldest : r2, r1]
+ *   AROUND r1    back half full (at least limit/2 rows before r1) ? oldest
+ *                : open, and the forward half full (count >= limit) ?
+ *                newest : now.
+ * A bound this server cannot resolve (0) is open, which claims more.
+ * (The span used to be a full page's own first..last rows: a full LATEST
+ * page whose newest row predates a stretch this server never received
+ * claimed nothing newer was said -- W5 Task 9.  Rows before a reference in
+ * the reference's own second are not counted for AROUND, which can only
+ * open its lower end.) */
+static void claim_span(enum fed_page page, struct HistoryMessage *rows,
+                       int count, int limit, time_t r1, time_t r2, int desc,
+                       time_t *lo, time_t *hi)
 {
-  if (count >= limit && rows) {
-    struct HistoryMessage *m;
-    time_t first = (time_t)strtoul(rows->timestamp, NULL, 10), last = first;
-    for (m = rows; m; m = m->next)
-      last = (time_t)strtoul(m->timestamp, NULL, 10);
-    *lo = first < last ? first : last;
-    *hi = first < last ? last : first;
-    return;
+  struct HistoryMessage *m;
+  time_t oldest = 0, newest = 0;
+  int full = count >= limit && rows, before = 0;
+
+  for (m = rows; m; m = m->next) {
+    time_t t = (time_t)strtoul(m->timestamp, NULL, 10);
+    if (!oldest || t < oldest)
+      oldest = t;
+    if (t > newest)
+      newest = t;
+    if (r1 && t < r1)
+      before++;
   }
-  if (ref1 && ref2) {
-    *lo = ref1 < ref2 ? ref1 : ref2;
-    *hi = ref1 < ref2 ? ref2 : ref1;
-  } else {
-    *lo = ref1 ? ref1 : ref2;   /* one bound known: the other is open */
+  switch (page) {
+  case FP_LATEST:
+    *lo = full ? oldest : r1;
     *hi = 0;
-    if (*lo && rows) {
-      /* BEFORE: bound is the upper end; AFTER/LATEST-anchor: the lower.
-       * Use the rows to tell: rows older than the bound => it was hi. */
-      time_t first = (time_t)strtoul(rows->timestamp, NULL, 10);
-      if (first < *lo) { *hi = *lo; *lo = 0; }
+    break;
+  case FP_BEFORE:
+    *lo = full ? oldest : 0;
+    *hi = r1;
+    break;
+  case FP_AFTER:
+    *lo = r1;
+    *hi = full ? newest : 0;
+    break;
+  case FP_BETWEEN:
+    if (desc) {
+      *lo = full ? oldest : r2;
+      *hi = r1;
+    } else {
+      *lo = r1;
+      *hi = full ? newest : r2;
     }
+    break;
+  case FP_AROUND:
+  default:
+    *lo = (rows && before >= limit / 2) ? oldest : 0;
+    *hi = full ? newest : 0;
+    break;
   }
 }
 
-/** Origin-side split check for one page.  Returns non-zero when the
- * fan-out must happen regardless of the local page (span overlaps an
- * absence); sets *partial when an overlapping absence is still open. */
-static int split_check(struct HistoryMessage *rows, int count, int limit,
-                       enum HistoryRefType t1, const char *v1,
-                       enum HistoryRefType t2, const char *v2, int *partial)
+/** Why a page federates (federation_wanted; the STATS counters). */
+enum fed_reason {
+  FED_WHY_NONE = 0,
+  FED_WHY_UNRECEIVED,   /**< a channel span this server did not receive */
+  FED_WHY_SHORT,        /**< a PM page that ran out (count < limit) */
+  FED_WHY_ABSENCE,      /**< the span overlaps a storage peer's absence */
+  FED_WHY_CONTEXT,      /**< the page's own span passed, but its rows' context
+                             range [oldest row, now] did not */
+  FED_WHY_COUNT
+};
+
+/** Federation started per reason, and wanted with no request slot free,
+ * since this server started (STATS chathistory "Federation:"). */
+static unsigned long fed_started_why[FED_WHY_COUNT];
+static unsigned long fed_slot_misses;
+/** Pages federated for their context only whose peers held a row inside
+ * the page's own (received) span that this store lacks: a sign that a
+ * receive window claimed what this server did not receive
+ * (context_only_peer_rows; not counted when the peers' walks were wider). */
+static unsigned long fed_window_misses;
+/** The children request (CH Q K, W5 Task 14), since this server started:
+ * stores asked and the lines sent them; children kept, and dropped (past
+ * the request's cap, no parent, not a TAGMSG/REDACT); stores whose
+ * last-line E never came before the request's timeout. */
+static unsigned long fed_children_asked, fed_children_lines;
+static unsigned long fed_children_rows, fed_children_dropped, fed_children_unanswered;
+
+/** Count a start_fed_query outcome for a page that wanted it for @a why. */
+static void fed_count(const struct FedRequest *req, int why)
 {
-  time_t lo, hi;
-  int open_hit = 0;
-  query_span(rows, count, limit, ref_unix_secs(t1, v1), ref_unix_secs(t2, v2), &lo, &hi);
-  if (!absence_overlap(lo, hi, &open_hit))
-    return 0;
-  if (open_hit)
-    *partial = 1;
-  return 1;
+  if (req)
+    fed_started_why[why]++;
+  else if (fed_start_capacity_miss)
+    fed_slot_misses++;
 }
 
-/** Check if we should trigger federation query.
- * Returns 1 if we should federate, 0 otherwise.
- */
-static int should_federate(const char *target, int local_count, int limit)
+void chathistory_fed_report(struct Client *to)
 {
-  /* PM (identity pair-key) targets federate too.  Historically refused
-   * "until history was more reliable" and then forgotten: the ORIGIN
-   * server has already participant-checked the requester
-   * (check_history_access normalizes the target and verifies the
-   * caller is one of the pair), and responders operate under the P10
-   * server-trust model exactly as for channels. */
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "H :  Federation: started %lu (unreceived %lu, short %lu, "
+             "absence %lu, context %lu), slot misses %lu, window misses %lu",
+             fed_started_why[FED_WHY_UNRECEIVED] + fed_started_why[FED_WHY_SHORT]
+             + fed_started_why[FED_WHY_ABSENCE] + fed_started_why[FED_WHY_CONTEXT],
+             fed_started_why[FED_WHY_UNRECEIVED], fed_started_why[FED_WHY_SHORT],
+             fed_started_why[FED_WHY_ABSENCE], fed_started_why[FED_WHY_CONTEXT],
+             fed_slot_misses, fed_window_misses);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "H :  Federation children: asked %lu (lines %lu), rows %lu, "
+             "dropped %lu, unanswered %lu",
+             fed_children_asked, fed_children_lines, fed_children_rows,
+             fed_children_dropped, fed_children_unanswered);
+}
 
-  /* Check if federation is enabled */
-  if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
-    return 0;
+/** The part of a channel page's claimed span [@a lo, @a hi] (unix seconds,
+ * 0 = open; claim_span) that anyone can be asked about, in epoch ms,
+ * widened to whole seconds:
+ *   lo' = max(lo, the channel's creation, now - the widest retention a
+ *             reachable store keeps, when that is limited),
+ *   hi' = hi, else now -- never past now.
+ * Both the receive windows and the absence table are asked about this span
+ * (fix round 1, R31): before the channel existed, or past every store's
+ * retention, nothing was said that a peer could hold. */
+static void channel_span_clamp(const char *chname, time_t lo, time_t hi,
+                               uint64_t *lo_ms, uint64_t *hi_ms)
+{
+  struct Channel *chptr = FindChannel(chname);
+  uint64_t now = history_recv_now_ms();
+  int widest = chathistory_retention_advertised();
 
-  /* Federate if we got fewer messages than requested.
-   * Note: count_servers() already skips U-lined services (X3 etc.) since
-   * they don't store chat history. If only services are connected,
-   * start_fed_query() returns NULL and we return local results immediately.
-   *
-   * TODO: This still has a "kick the can" problem for multi-server:
-   * - If local_count == 0 and remote servers exist, we federate
-   * - But if remote servers also have no history, we wait for timeout
-   * - The spec says return empty batch immediately, but we can't know
-   *   if remote servers have history without asking them
-   * - Possible future optimization: async channel presence tracking
-   */
-  if (local_count < limit)
-    return 1;
+  *lo_ms = (uint64_t)lo * 1000ULL;
+  *hi_ms = hi ? (uint64_t)hi * 1000ULL + 999ULL : now;
+  if (*hi_ms > now)
+    *hi_ms = now;
+  if (chptr && chptr->creationtime > 0
+      && (uint64_t)chptr->creationtime * 1000ULL > *lo_ms)
+    *lo_ms = (uint64_t)chptr->creationtime * 1000ULL;
+  if (widest > 0) {
+    /* The same clock as history_local_floor_ms()'s retention horizon, so a
+     * store that keeps exactly the widest retention is not below its own
+     * floor here. */
+    uint64_t span = (uint64_t)widest * 1000ULL;
+    uint64_t base = (uint64_t)CurrentTime * 1000ULL;
+    uint64_t horizon = base > span ? base - span : 0;
+    if (horizon > *lo_ms)
+      *lo_ms = horizon;
+  }
+}
 
-  return 0;
+/** One channel range's check: is [@a lo, @a hi] (claimed, unix seconds,
+ * 0 = open), clamped (channel_span_clamp), received here and clear of
+ * every storage peer's absence?  An overlapping absence that is still open
+ * sets *@a partial; so does a range this server never received while a
+ * storage peer is away right now, wherever its absence started
+ * (store_away_now: that peer may hold the range and cannot be asked; W5
+ * Push F, I-1 -- before, such a page found nobody to ask and was answered
+ * complete).  Callers checking a page's context range ignore *@a partial
+ * (a context gap is never partial: user decision 2026-11-08 15:08).
+ * @return FED_WHY_UNRECEIVED, FED_WHY_ABSENCE or FED_WHY_NONE. */
+static int channel_range_check(const char *chname, time_t lo, time_t hi,
+                               int *partial)
+{
+  uint64_t lo_ms, hi_ms;
+  int open_hit = 0, absent;
+
+  channel_span_clamp(chname, lo, hi, &lo_ms, &hi_ms);
+  /* An inverted span (the page lies wholly before the channel's creation:
+   * a registered channel's earlier incarnation) is never received; its
+   * absence check keeps the span as claimed. */
+  if (lo_ms <= hi_ms)
+    absent = absence_overlap((time_t)(lo_ms / 1000ULL), (time_t)(hi_ms / 1000ULL),
+                             &open_hit);
+  else
+    absent = absence_overlap(lo, hi, &open_hit);
+  if (absent && open_hit)
+    *partial = 1;
+  if (!history_recv_covers(chname, lo_ms, hi_ms)) {
+    if (store_away_now())
+      *partial = 1;
+    return FED_WHY_UNRECEIVED;
+  }
+  return absent ? FED_WHY_ABSENCE : FED_WHY_NONE;
+}
+
+/** Should this page fan out to the storage peers (W5 Task 9)?
+ *   - a channel: when the span the page claims (claim_span), clamped
+ *     (channel_span_clamp), is not one this server received
+ *     (history_recv_covers), or overlaps a storage peer's absence -- a full
+ *     page included, a short one over a received span not (it is
+ *     complete).  A page that holds rows carries their context too
+ *     (history_attach_context: reactions, REDACTs -- whatever their own
+ *     time; REDACT context hides its parent from every requester), and a
+ *     child can be born any time after its parent: such a page also needs
+ *     [its claimed start, now] received and clear of absences, or it fans
+ *     out (FED_WHY_CONTEXT; user decision 2026-11-08, option B) -- for its
+ *     rows' context only (send_fed_response keeps the local rows).  An
+ *     empty page has no parents: its own span decides;
+ *   - a PM target: when the page is short, or the claimed span overlaps an
+ *     absence.
+ * An absence that is still open (that store is away now) and overlaps the
+ * page's OWN span sets *@a partial; one that meets only the context range
+ * does not (user decision 2026-11-08 15:08).  So does a storage peer away
+ * now (store_away_now) when the page's own rows are the ones a peer may
+ * complete -- a channel page whose own span was not received here, a PM
+ * page that ran short -- wherever that peer's absence started (W5 Push F,
+ * I-1).  Never for the context range: a page federated for its context
+ * only is never partial (R38).
+ * @return the reason (enum fed_reason), FED_WHY_NONE for no. */
+static int federation_wanted(const char *target, enum fed_page page,
+                             int count, int limit, struct HistoryMessage *rows,
+                             enum HistoryRefType t1, const char *v1,
+                             enum HistoryRefType t2, const char *v2,
+                             int *partial)
+{
+  time_t r1 = ref_unix_secs(target, t1, v1), r2 = ref_unix_secs(target, t2, v2), lo, hi;
+  int desc = 0, open_hit = 0, absent, why;
+
+  if (page == FP_BETWEEN) {
+    desc = history_between_descending(target, t1, v1, t2, v2);
+    if (desc < 0)
+      desc = r1 > r2;
+  }
+  claim_span(page, rows, count, limit, r1, r2, desc, &lo, &hi);
+  if (!IsChannelName(target)) {
+    absent = absence_overlap(lo, hi, &open_hit);
+    if (absent && open_hit)
+      *partial = 1;
+    if (count < limit) {
+      if (store_away_now())
+        *partial = 1;   /* the peer that may complete it is away (I-1) */
+      return FED_WHY_SHORT;
+    }
+    return absent ? FED_WHY_ABSENCE : FED_WHY_NONE;
+  }
+  why = channel_range_check(target, lo, hi, partial);
+  /* The context range: from where the page's claim starts (at or before
+   * its oldest row) up to now.  Only needed when the claim stops short of
+   * now.  A gap there federates but never makes the page partial: its rows
+   * are complete, only a reaction or REDACT may be missing (user decision
+   * 2026-11-08 15:08), so an open absence there is not reported. */
+  if (why == FED_WHY_NONE && count > 0 && rows && hi != 0) {
+    int context_partial = 0;
+    if (channel_range_check(target, lo, 0, &context_partial) != FED_WHY_NONE)
+      why = FED_WHY_CONTEXT;
+  }
+  return why;
 }
 
 /** Single convergence point for chathistory result delivery.
@@ -1699,86 +1997,108 @@ static int should_federate(const char *target, int local_count, int limit)
  *              list transfers to the replay engine on return.
  * @return     The post-filter message count.
  */
-/** Drop PRIVMSG/NOTICE/TAGMSG entries from @a *head whose msgid has a
- * corresponding HISTORY_REDACT sibling in the same list.  The REDACT
- * record itself stays (it's the audit/visibility artifact the client
- * relies on to know the message was redacted).
- *
- * Two passes:
- *   1. Walk the list, collect msgids referenced by every REDACT
- *      record (content format: "<target_msgid> [:reason]").
- *   2. Walk again, free + unlink any PRIVMSG/NOTICE/TAGMSG whose
- *      msgid appears in the collected set.
- *
- * O(n*m) with m = number of redacts, fine because a single chathistory
- * batch caps at FEAT_CHATHISTORY_MAX (typically 100).  Returns the
- * post-filter count. */
-static int redact_filter_messages(struct HistoryMessage **head, int count)
+/** The most LEGACY children (indexed by an older build, untyped) a context
+ * reaction's redaction lookup fetches (F-2; W5 Task 15 fix round 1).  A
+ * child indexed by this build carries its link type and is never fetched
+ * or counted (history_redact_lookup), so only old entries can reach this,
+ * and no one can add those: past this many, with no REDACT among them, the
+ * lookup answers unknown and the reaction is hidden (fail closed). */
+#define CTX_REDACT_CHILDREN_MAX 32
+
+/** F-2's lookups for one page, through hm_redact_filter: the store key,
+ * one snapshot opened at the first lookup, and the lookups that came back
+ * unknown. */
+struct CtxRedactCheck {
+  const char *target;
+  struct HistoryRedactLookup *h;
+  int opened;
+  int unread;
+};
+
+/** Is the context row @a m redacted in this server's store (W5 Task 15,
+ * F-2)?  REDACTs reach every store, a tombstone where the message is not
+ * held (Push B), so the answer here is authoritative.  One walk of @a m's
+ * own children per context row, in the page's one snapshot: each typed
+ * child read off the index, at most CTX_REDACT_CHILDREN_MAX legacy ones
+ * fetched.  -1 -- unreadable, too many legacy children, or no store
+ * at all (a storeless server cannot know: every context reaction it was
+ * sent is hidden, the binding fail-closed ruling) -- hides the row. */
+static int ctx_redacted_here(const struct HistoryMessage *m, void *arg)
 {
-  struct HistoryMessage *m, **pp;
-  /* Small stack buffer for the redacted-msgid set; chathistory batches
-   * are tiny (default cap 100).  HISTORY_MSGID_LEN includes a NUL. */
-  char redacted[100][HISTORY_MSGID_LEN];
-  int n_redacted = 0;
-  int kept = 0;
+  struct CtxRedactCheck *c = (struct CtxRedactCheck *)arg;
+  int r;
 
-  if (!head || !*head || count <= 0)
-    return count;
-
-  for (m = *head; m && n_redacted < (int)(sizeof(redacted) / sizeof(redacted[0]));
-       m = m->next) {
-    const char *c, *space;
-    size_t len;
-    if (m->type != HISTORY_REDACT)
-      continue;
-    c = m->dyn_content ? m->dyn_content : m->content;
-    if (!c || !*c)
-      continue;
-    space = strchr(c, ' ');
-    len = space ? (size_t)(space - c) : strlen(c);
-    if (len == 0 || len >= sizeof(redacted[0]))
-      continue;
-    memcpy(redacted[n_redacted], c, len);
-    redacted[n_redacted][len] = '\0';
-    n_redacted++;
+  if (!c->opened) {
+    c->opened = 1;
+    c->h = history_redact_lookup_open();
   }
-  if (n_redacted == 0)
-    return count;
-
-  pp = head;
-  while (*pp) {
-    struct HistoryMessage *cur = *pp;
-    int drop = 0;
-    if (cur->type == HISTORY_PRIVMSG
-        || cur->type == HISTORY_NOTICE
-        || cur->type == HISTORY_TAGMSG
-        || cur->type == HISTORY_MULTILINE) {
-      int i;
-      for (i = 0; i < n_redacted; i++) {
-        if (0 == strcmp(cur->msgid, redacted[i])) {
-          drop = 1;
-          break;
-        }
-      }
-    }
-    if (drop) {
-      *pp = cur->next;
-      cur->next = NULL;
-      history_free_messages(cur);
-    } else {
-      pp = &cur->next;
-      kept++;
-    }
-  }
-  return kept;
+  r = history_redact_lookup(c->h, c->target, m->msgid, CTX_REDACT_CHILDREN_MAX);
+  if (r < 0)
+    c->unread++;
+  return r;
 }
 
+/** The reply-side redaction filter of every history page
+ * (hm_redact_filter; W5 Task 15): drop the PRIVMSG/NOTICE/TAGMSG/MULTILINE
+ * entries a REDACT entry of @a *head names, however many (F-6), or that
+ * @a extra names (the targets of REDACTs a federated request dropped for
+ * budget; NULL for none), a row one of whose children could not be read,
+ * the reactions of a message dropped that way (F-7), and every context
+ * entry this server's store knows redacted, or cannot read, or cannot ask
+ * (no store) (F-2).  REDACT entries stay (the audit/visibility artifact the
+ * client relies on, and the tombstone policy).  @a target is the store key
+ * the page was read under.
+ * @return the post-filter count (@a count when nothing was dropped). */
+static int redact_filter_messages(const char *target,
+                                  struct HistoryMessage **head, int count,
+                                  const struct hm_idset *extra)
+{
+  struct CtxRedactCheck c;
+
+  memset(&c, 0, sizeof(c));
+  c.target = target;
+  count = hm_redact_filter(head, count, extra, ctx_redacted_here, &c);
+  if (c.h)
+    history_redact_lookup_close(c.h);
+  if (c.unread) {
+    if (!history_is_available())
+      Debug((DEBUG_DEBUG, "chathistory %s: no store to look up %d context "
+             "row(s) in: not shown", target, c.unread));
+    else
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "chathistory %s: %d context row(s) not shown, their redaction "
+                "could not be read", target, c.unread);
+  }
+  return count;
+}
+
+/** A page read just now: its rows were filtered with the requester's
+ * type mask as it is now. */
 static int presence_filter_and_replay(struct Client *sptr,
                                        const char *target,
                                        struct HistoryMessage **head,
                                        int count, int ops_override,
                                        const char *label, int complete,
-                                       const char *requested)
+                                       const char *requested,
+                                       const struct hm_idset *extra)
+{
+  return presence_filter_and_replay_mask(sptr, target, head, count,
+                                         ops_override, label, complete,
+                                         requested, extra,
+                                         requester_type_mask(sptr));
+}
+
+/** A page whose rows were read with @a type_mask (a federated page: the
+ * mask of its request, sent to the storage servers too).  The page keeps
+ * it (replay_start_batch), so what is sent is what was counted. */
+static int presence_filter_and_replay_mask(struct Client *sptr,
+                                       const char *target,
+                                       struct HistoryMessage **head,
+                                       int count, int ops_override,
+                                       const char *label, int complete,
+                                       const char *requested,
+                                       const struct hm_idset *extra,
+                                       unsigned int type_mask)
 {
   /* `complete` is REPLAY_COMPLETE | REPLAY_PARTIAL flags (plain 0/1
    * from older callers still means complete/not). */
@@ -1791,10 +2111,10 @@ static int presence_filter_and_replay(struct Client *sptr,
   /* Drop redacted originals before presence + replay so redacted
    * content never reaches the wire for normal queries.  Audit access
    * (a later capability) would skip this filter. */
-  count = redact_filter_messages(head, count);
+  count = redact_filter_messages(target, head, count, extra);
   count = presence_filter_messages(sptr, target, head, count, real_override);
   replay_start_batch(sptr, target, *head, count, real_override, label,
-                     complete, requested);
+                     complete, requested, type_mask);
   return count;
 }
 
@@ -1831,6 +2151,92 @@ static int query_page_complete(struct HistoryRowFilter *hook, int count,
   return count < limit;
 }
 
+/** Is @a lookup_target a conversation held only in @a sptr's ephemeral
+ * ring -- a DM between two parties without an account, never stored
+ * (ircd_relay.c store_private_history), keyed by two session ids that no
+ * stored pair ever is?  check_history_access admitted the requester by
+ * its ring. */
+static int ring_only_pair(struct Client *sptr, const char *lookup_target)
+{
+  return !IsChannelName(lookup_target) && !IsAccount(sptr)
+      && cli_session_id(sptr)[0]
+      && chathistory_ephemeral_has_target(sptr, lookup_target);
+}
+
+/** A selector's place among @a rows (the pair's ring entries): the row
+ * with that msgid, else the time a decodable id carries, else unknown
+ * (-1) -- the rule the store resolves selectors by; a timestamp is its
+ * whole millisecond; "*" is no selector (1). */
+static int ring_pos(const struct HistoryMessage *rows, enum HistoryRefType t,
+                    const char *v, struct hm_pos *p)
+{
+  const struct HistoryMessage *m;
+
+  p->msgid = NULL;
+  p->ms = 0;
+  if (t == HISTORY_REF_NONE || !v)
+    return 1;
+  if (t == HISTORY_REF_TIMESTAMP)
+    return hm_targets_ref_ms(v, &p->ms) == 0 ? 0 : -1;
+  for (m = rows; m; m = m->next)
+    if (strcmp(m->msgid, v) == 0) {
+      p->ms = history_parse_ms(m->timestamp);
+      p->msgid = v;
+      return 0;
+    }
+  p->ms = msgid_decode_time_ms(v);
+  p->msgid = v;
+  return p->ms ? 0 : -1;
+}
+
+/** Answer a subcommand for a conversation held only in @a sptr's ring
+ * (ring_only_pair; issue 215 review B1).  The ring used to be read only
+ * by LATEST, oldest entries first up to the limit, its selector ignored
+ * and the end tag set whenever fewer than the limit came back; every
+ * other subcommand walked the store, found nothing, and claimed the end.
+ * Now every subcommand pages the ring by the store's rules
+ * (hm_page_select): the requester's type mask and typing veto first
+ * (uncounted, as inside a walk), selectors placed as the store places
+ * them, the end tag only when nothing is left beyond the page.  The ring
+ * is this server's alone: no federation. */
+static int ring_answer(struct Client *sptr, const char *subcmd,
+                       enum hm_page_op op, const char *target,
+                       const char *lookup_target,
+                       enum HistoryRefType t1, const char *v1,
+                       enum HistoryRefType t2, const char *v2, int limit)
+{
+  struct HistoryMessage *rows = NULL, *page, **pp, *m;
+  struct hm_pos p1, p2;
+  unsigned int mask = requester_type_mask(sptr);
+  int r1, r2, count = 0, complete = 1;
+
+  chathistory_ephemeral_rows(sptr, lookup_target, &rows);
+  r1 = ring_pos(rows, t1, v1, &p1);
+  r2 = ring_pos(rows, t2, v2, &p2);
+  if (r1 < 0 || r2 < 0) {
+    static char ctx[CHANNELLEN + HISTORY_MSGID_LEN + 40];
+    ircd_snprintf(0, ctx, sizeof(ctx), "%s %s %s", subcmd, target,
+                  r1 < 0 ? v1 : v2);
+    send_fail(sptr, "CHATHISTORY", "MESSAGE_ERROR", ctx, "Unknown message id");
+    history_free_messages(rows);
+    return 0;
+  }
+  for (pp = &rows; (m = *pp); ) {
+    if (!history_type_wanted(mask, m->type) || history_row_is_typing_only(m)) {
+      *pp = m->next;
+      m->next = NULL;
+      history_free_messages(m);
+    } else
+      pp = &m->next;
+  }
+  page = hm_page_select(rows, op, r1 == 0 ? &p1 : NULL, r2 == 0 ? &p2 : NULL,
+                        limit, &count, &complete);
+  presence_filter_and_replay(sptr, lookup_target, &page, count, 0,
+                             cli_label(sptr), complete ? REPLAY_COMPLETE : 0,
+                             target, NULL);
+  return 0;
+}
+
 /** Handle CHATHISTORY LATEST subcommand.
  * @param[in] sptr Client sending the command.
  * @param[in] target Target channel or nick.
@@ -1847,7 +2253,7 @@ static int chathistory_latest(struct Client *sptr, const char *target,
   enum HistoryRefType ref_type;
   const char *ref_value;
   int limit, count, max_limit;
-  int force_fed = 0, partial = 0;
+  int fed_why = FED_WHY_NONE, partial = 0;
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
@@ -1860,18 +2266,6 @@ static int chathistory_latest(struct Client *sptr, const char *target,
               "Invalid message reference");
     return 0;
   }
-  /* #73: LATEST's anchor only bounds the page ("messages after it");
-   * an anchor the store cannot place bounds nothing, so answer the
-   * plain latest page rather than an empty one stamped complete. */
-  if (ref_type == HISTORY_REF_MSGID && ref_value) {
-    char ts[HISTORY_TIMESTAMP_LEN];
-    if (history_msgid_to_timestamp(ref_value, ts) != 0) {
-      ref_type = HISTORY_REF_NONE;
-      ref_value = NULL;
-      ref_str = "*";   /* the federation query must not carry it either */
-    }
-  }
-
   /* Parse and validate limit */
   limit = atoi(limit_str);
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
@@ -1886,13 +2280,18 @@ static int chathistory_latest(struct Client *sptr, const char *target,
               "No access to target");
     return 0;
   }
+  if (fail_unknown_msgid(sptr, "LATEST", target, lookup_target, ref_type, ref_value))
+    return 0;
+  if (ring_only_pair(sptr, lookup_target))
+    return ring_answer(sptr, "LATEST", HM_PAGE_LATEST, target, lookup_target,
+                       ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
 
   /* Query local history using normalized target.  Presence-aware
    * paging: the walk skips rows outside the caller's presence without
    * counting them, so `count < limit` means the walk was exhausted. */
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
-                               ops_override, cli_label(sptr), 1, target);
+                               ops_override, cli_label(sptr), 1, target, NULL);
     return 0;
   }
   hook = query_row_filter(sptr, pf, &bare);
@@ -1906,36 +2305,28 @@ static int chathistory_latest(struct Client *sptr, const char *target,
     return 0;
   }
 
-  /* Phase C: for ephemeral↔ephemeral PMs, the conversation lives only
-   * in the per-Client ring (LMDB has nothing under this target).  The
-   * ring and LMDB hold disjoint target sets, so a zero-count result
-   * here is the cue to consult the ring. */
-  if (count == 0 && !IsAccount(sptr) && cli_session_id(sptr)[0]
-      && !IsChannelName(target)) {
-    count = chathistory_ephemeral_query(sptr, lookup_target, limit, &messages);
-    if (count > 0) {
-      complete = (count < limit);
-      /* Skip federation when we satisfied the query from a local
-       * ephemeral ring — no peer has these records. */
-      goto skip_federation;
-    }
-  }
-
   /* Check if we should try federation */
-  /* Split windows: a page whose span overlaps a known store's absence
-   * fans out even when the local page is full, and is partial while that
-   * store is still away (chathistory-partial, 2026-09-08). */
-  force_fed = split_check(messages, count, limit, ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
-  if (should_federate(lookup_target, count, limit) || force_fed) {
+  /* A channel page fans out when the span it claims was not received
+   * here (the receive windows, W5 Task 9), a PM page when it is short;
+   * either when the span overlaps a known store's absence, and then it is
+   * partial while that store is still away (chathistory-partial,
+   * 2026-09-08). */
+  fed_why = federation_wanted(lookup_target, FP_LATEST, count, limit, messages,
+                              ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
+  if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "LATEST",
                                               ref_str, limit, messages, count,
                                               ops_override, NULL, complete);
-    if (!req && fed_start_capacity_miss) {
-      complete = 0;   /* federation wanted, no slot: withhold the end tag */
+    fed_count(req, fed_why);
+    /* Federation wanted and a peer not asked (no slot, or federation off
+     * here: fed_start_missed): withhold the end tag -- unless only the
+     * rows' context was wanted (their own span is complete here). */
+    if (!req && fed_start_missed() && fed_why != FED_WHY_CONTEXT) {
+      complete = 0;
       partial = 1;
     }
     if (req)
-      fed_request_set_partial(req, partial);
+      fed_request_set_why(req, fed_why, partial);
     if (req) {
       /* Federation started - response will be sent when complete */
       /* Note: messages ownership transferred to req */
@@ -1944,7 +2335,6 @@ static int chathistory_latest(struct Client *sptr, const char *target,
     /* Federation failed to start, fall through to local-only response */
   }
 
-skip_federation:
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
@@ -1956,7 +2346,7 @@ skip_federation:
   count = presence_filter_and_replay(sptr, lookup_target, &messages, count,
                                      ops_override, cli_label(sptr),
                                      (complete ? REPLAY_COMPLETE : 0)
-                                     | (partial ? REPLAY_PARTIAL : 0), target);
+                                     | (partial ? REPLAY_PARTIAL : 0), target, NULL);
 
   return 0;
 }
@@ -1977,7 +2367,7 @@ static int chathistory_before(struct Client *sptr, const char *target,
   enum HistoryRefType ref_type;
   const char *ref_value;
   int limit, count, max_limit;
-  int force_fed = 0, partial = 0;
+  int fed_why = FED_WHY_NONE, partial = 0;
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
@@ -1990,8 +2380,6 @@ static int chathistory_before(struct Client *sptr, const char *target,
               "Invalid message reference");
     return 0;
   }
-  if (fail_unknown_msgid(sptr, "BEFORE", target, ref_type, ref_value))
-    return 0;
 
   limit = atoi(limit_str);
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
@@ -2005,10 +2393,15 @@ static int chathistory_before(struct Client *sptr, const char *target,
               "No access to target");
     return 0;
   }
+  if (fail_unknown_msgid(sptr, "BEFORE", target, lookup_target, ref_type, ref_value))
+    return 0;
+  if (ring_only_pair(sptr, lookup_target))
+    return ring_answer(sptr, "BEFORE", HM_PAGE_BEFORE, target, lookup_target,
+                       ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
-                               ops_override, cli_label(sptr), 1, target);
+                               ops_override, cli_label(sptr), 1, target, NULL);
     return 0;
   }
   hook = query_row_filter(sptr, pf, &bare);
@@ -2023,20 +2416,27 @@ static int chathistory_before(struct Client *sptr, const char *target,
   }
 
   /* Check if we should try federation */
-  /* Split windows: a page whose span overlaps a known store's absence
-   * fans out even when the local page is full, and is partial while that
-   * store is still away (chathistory-partial, 2026-09-08). */
-  force_fed = split_check(messages, count, limit, ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
-  if (should_federate(lookup_target, count, limit) || force_fed) {
+  /* A channel page fans out when the span it claims was not received
+   * here (the receive windows, W5 Task 9), a PM page when it is short;
+   * either when the span overlaps a known store's absence, and then it is
+   * partial while that store is still away (chathistory-partial,
+   * 2026-09-08). */
+  fed_why = federation_wanted(lookup_target, FP_BEFORE, count, limit, messages,
+                              ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
+  if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "BEFORE",
                                               ref_str, limit, messages, count,
                                               ops_override, NULL, complete);
-    if (!req && fed_start_capacity_miss) {
-      complete = 0;   /* federation wanted, no slot: withhold the end tag */
+    fed_count(req, fed_why);
+    /* Federation wanted and a peer not asked (no slot, or federation off
+     * here: fed_start_missed): withhold the end tag -- unless only the
+     * rows' context was wanted (their own span is complete here). */
+    if (!req && fed_start_missed() && fed_why != FED_WHY_CONTEXT) {
+      complete = 0;
       partial = 1;
     }
     if (req)
-      fed_request_set_partial(req, partial);
+      fed_request_set_why(req, fed_why, partial);
     if (req)
       return 0;
   }
@@ -2052,7 +2452,7 @@ static int chathistory_before(struct Client *sptr, const char *target,
   count = presence_filter_and_replay(sptr, lookup_target, &messages, count,
                                      ops_override, cli_label(sptr),
                                      (complete ? REPLAY_COMPLETE : 0)
-                                     | (partial ? REPLAY_PARTIAL : 0), target);
+                                     | (partial ? REPLAY_PARTIAL : 0), target, NULL);
 
   return 0;
 }
@@ -2073,7 +2473,7 @@ static int chathistory_after(struct Client *sptr, const char *target,
   enum HistoryRefType ref_type;
   const char *ref_value;
   int limit, count, max_limit;
-  int force_fed = 0, partial = 0;
+  int fed_why = FED_WHY_NONE, partial = 0;
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
@@ -2086,8 +2486,6 @@ static int chathistory_after(struct Client *sptr, const char *target,
               "Invalid message reference");
     return 0;
   }
-  if (fail_unknown_msgid(sptr, "AFTER", target, ref_type, ref_value))
-    return 0;
 
   limit = atoi(limit_str);
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
@@ -2101,10 +2499,15 @@ static int chathistory_after(struct Client *sptr, const char *target,
               "No access to target");
     return 0;
   }
+  if (fail_unknown_msgid(sptr, "AFTER", target, lookup_target, ref_type, ref_value))
+    return 0;
+  if (ring_only_pair(sptr, lookup_target))
+    return ring_answer(sptr, "AFTER", HM_PAGE_AFTER, target, lookup_target,
+                       ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
-                               ops_override, cli_label(sptr), 1, target);
+                               ops_override, cli_label(sptr), 1, target, NULL);
     return 0;
   }
   hook = query_row_filter(sptr, pf, &bare);
@@ -2119,20 +2522,27 @@ static int chathistory_after(struct Client *sptr, const char *target,
   }
 
   /* Check if we should try federation */
-  /* Split windows: a page whose span overlaps a known store's absence
-   * fans out even when the local page is full, and is partial while that
-   * store is still away (chathistory-partial, 2026-09-08). */
-  force_fed = split_check(messages, count, limit, ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
-  if (should_federate(lookup_target, count, limit) || force_fed) {
+  /* A channel page fans out when the span it claims was not received
+   * here (the receive windows, W5 Task 9), a PM page when it is short;
+   * either when the span overlaps a known store's absence, and then it is
+   * partial while that store is still away (chathistory-partial,
+   * 2026-09-08). */
+  fed_why = federation_wanted(lookup_target, FP_AFTER, count, limit, messages,
+                              ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
+  if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "AFTER",
                                               ref_str, limit, messages, count,
                                               ops_override, NULL, complete);
-    if (!req && fed_start_capacity_miss) {
-      complete = 0;   /* federation wanted, no slot: withhold the end tag */
+    fed_count(req, fed_why);
+    /* Federation wanted and a peer not asked (no slot, or federation off
+     * here: fed_start_missed): withhold the end tag -- unless only the
+     * rows' context was wanted (their own span is complete here). */
+    if (!req && fed_start_missed() && fed_why != FED_WHY_CONTEXT) {
+      complete = 0;
       partial = 1;
     }
     if (req)
-      fed_request_set_partial(req, partial);
+      fed_request_set_why(req, fed_why, partial);
     if (req)
       return 0;
   }
@@ -2148,7 +2558,7 @@ static int chathistory_after(struct Client *sptr, const char *target,
   count = presence_filter_and_replay(sptr, lookup_target, &messages, count,
                                      ops_override, cli_label(sptr),
                                      (complete ? REPLAY_COMPLETE : 0)
-                                     | (partial ? REPLAY_PARTIAL : 0), target);
+                                     | (partial ? REPLAY_PARTIAL : 0), target, NULL);
 
   return 0;
 }
@@ -2169,8 +2579,9 @@ static int chathistory_around(struct Client *sptr, const char *target,
   enum HistoryRefType ref_type;
   const char *ref_value;
   int limit, count, max_limit;
-  int force_fed = 0, partial = 0;
+  int fed_why = FED_WHY_NONE, partial = 0;
   int complete = 1;
+  int around_exhausted = 0;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
@@ -2182,8 +2593,6 @@ static int chathistory_around(struct Client *sptr, const char *target,
               "Invalid message reference");
     return 0;
   }
-  if (fail_unknown_msgid(sptr, "AROUND", target, ref_type, ref_value))
-    return 0;
 
   limit = atoi(limit_str);
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
@@ -2197,16 +2606,24 @@ static int chathistory_around(struct Client *sptr, const char *target,
               "No access to target");
     return 0;
   }
+  if (fail_unknown_msgid(sptr, "AROUND", target, lookup_target, ref_type, ref_value))
+    return 0;
+  if (ring_only_pair(sptr, lookup_target))
+    return ring_answer(sptr, "AROUND", HM_PAGE_AROUND, target, lookup_target,
+                       ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
-                               ops_override, cli_label(sptr), 1, target);
+                               ops_override, cli_label(sptr), 1, target, NULL);
     return 0;
   }
   hook = query_row_filter(sptr, pf, &bare);
   count = history_query_around(lookup_target, ref_type, ref_value, limit,
-                               &messages, hook);
-  complete = query_page_complete(hook, count, limit);
+                               &messages, hook, &around_exhausted);
+  /* The last page only when nothing lies past EITHER end (#214): a short
+   * page is not enough -- a back half that filled up may have more
+   * before it however few rows came after. */
+  complete = around_exhausted && !hook->truncated;
   presence_query_filter_close(pf);
   if (count < 0) {
     send_fail(sptr, "CHATHISTORY", "MESSAGE_ERROR", ch_fail_ctx("AROUND", target),
@@ -2215,20 +2632,27 @@ static int chathistory_around(struct Client *sptr, const char *target,
   }
 
   /* Check if we should try federation */
-  /* Split windows: a page whose span overlaps a known store's absence
-   * fans out even when the local page is full, and is partial while that
-   * store is still away (chathistory-partial, 2026-09-08). */
-  force_fed = split_check(messages, count, limit, ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
-  if (should_federate(lookup_target, count, limit) || force_fed) {
+  /* A channel page fans out when the span it claims was not received
+   * here (the receive windows, W5 Task 9), a PM page when it is short;
+   * either when the span overlaps a known store's absence, and then it is
+   * partial while that store is still away (chathistory-partial,
+   * 2026-09-08). */
+  fed_why = federation_wanted(lookup_target, FP_AROUND, count, limit, messages,
+                              ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
+  if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "AROUND",
                                               ref_str, limit, messages, count,
                                               ops_override, NULL, complete);
-    if (!req && fed_start_capacity_miss) {
-      complete = 0;   /* federation wanted, no slot: withhold the end tag */
+    fed_count(req, fed_why);
+    /* Federation wanted and a peer not asked (no slot, or federation off
+     * here: fed_start_missed): withhold the end tag -- unless only the
+     * rows' context was wanted (their own span is complete here). */
+    if (!req && fed_start_missed() && fed_why != FED_WHY_CONTEXT) {
+      complete = 0;
       partial = 1;
     }
     if (req)
-      fed_request_set_partial(req, partial);
+      fed_request_set_why(req, fed_why, partial);
     if (req)
       return 0;
   }
@@ -2244,7 +2668,7 @@ static int chathistory_around(struct Client *sptr, const char *target,
   count = presence_filter_and_replay(sptr, lookup_target, &messages, count,
                                      ops_override, cli_label(sptr),
                                      (complete ? REPLAY_COMPLETE : 0)
-                                     | (partial ? REPLAY_PARTIAL : 0), target);
+                                     | (partial ? REPLAY_PARTIAL : 0), target, NULL);
 
   return 0;
 }
@@ -2266,7 +2690,7 @@ static int chathistory_between(struct Client *sptr, const char *target,
   enum HistoryRefType ref_type1, ref_type2;
   const char *ref_value1, *ref_value2;
   int limit, count, max_limit;
-  int force_fed = 0, partial = 0;
+  int fed_why = FED_WHY_NONE, partial = 0;
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
@@ -2286,9 +2710,6 @@ static int chathistory_between(struct Client *sptr, const char *target,
               "Invalid second message reference");
     return 0;
   }
-  if (fail_unknown_msgid(sptr, "BETWEEN", target, ref_type1, ref_value1)
-      || fail_unknown_msgid(sptr, "BETWEEN", target, ref_type2, ref_value2))
-    return 0;
 
   limit = atoi(limit_str);
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
@@ -2302,10 +2723,16 @@ static int chathistory_between(struct Client *sptr, const char *target,
               "No access to target");
     return 0;
   }
+  if (fail_unknown_msgid(sptr, "BETWEEN", target, lookup_target, ref_type1, ref_value1)
+      || fail_unknown_msgid(sptr, "BETWEEN", target, lookup_target, ref_type2, ref_value2))
+    return 0;
+  if (ring_only_pair(sptr, lookup_target))
+    return ring_answer(sptr, "BETWEEN", HM_PAGE_BETWEEN, target, lookup_target,
+                       ref_type1, ref_value1, ref_type2, ref_value2, limit);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
-                               ops_override, cli_label(sptr), 1, target);
+                               ops_override, cli_label(sptr), 1, target, NULL);
     return 0;
   }
   hook = query_row_filter(sptr, pf, &bare);
@@ -2323,20 +2750,27 @@ static int chathistory_between(struct Client *sptr, const char *target,
   /* Federation (oversight fix): BETWEEN was the one subcommand that
    * never federated -- the CH Q wire had a single ref slot; W now
    * carries an optional trailing second ref. */
-  /* Split windows: a page whose span overlaps a known store's absence
-   * fans out even when the local page is full, and is partial while that
-   * store is still away (chathistory-partial, 2026-09-08). */
-  force_fed = split_check(messages, count, limit, ref_type1, ref_value1, ref_type2, ref_value2, &partial);
-  if (should_federate(lookup_target, count, limit) || force_fed) {
+  /* A channel page fans out when the span it claims was not received
+   * here (the receive windows, W5 Task 9), a PM page when it is short;
+   * either when the span overlaps a known store's absence, and then it is
+   * partial while that store is still away (chathistory-partial,
+   * 2026-09-08). */
+  fed_why = federation_wanted(lookup_target, FP_BETWEEN, count, limit, messages,
+                              ref_type1, ref_value1, ref_type2, ref_value2, &partial);
+  if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "BETWEEN",
                                               ref1_str, limit, messages, count,
                                               ops_override, ref2_str, complete);
-    if (!req && fed_start_capacity_miss) {
-      complete = 0;   /* federation wanted, no slot: withhold the end tag */
+    fed_count(req, fed_why);
+    /* Federation wanted and a peer not asked (no slot, or federation off
+     * here: fed_start_missed): withhold the end tag -- unless only the
+     * rows' context was wanted (their own span is complete here). */
+    if (!req && fed_start_missed() && fed_why != FED_WHY_CONTEXT) {
+      complete = 0;
       partial = 1;
     }
     if (req)
-      fed_request_set_partial(req, partial);
+      fed_request_set_why(req, fed_why, partial);
     if (req)
       return 0;  /* messages ownership transferred to req */
   }
@@ -2352,7 +2786,7 @@ static int chathistory_between(struct Client *sptr, const char *target,
   count = presence_filter_and_replay(sptr, lookup_target, &messages, count,
                                      ops_override, cli_label(sptr),
                                      (complete ? REPLAY_COMPLETE : 0)
-                                     | (partial ? REPLAY_PARTIAL : 0), target);
+                                     | (partial ? REPLAY_PARTIAL : 0), target, NULL);
 
   return 0;
 }
@@ -2364,33 +2798,89 @@ static int chathistory_between(struct Client *sptr, const char *target,
 
 /** Maximum pending federation requests */
 #define MAX_FED_REQUESTS 64
+/** The federation slots a client's SEARCH parts (N013) and REDACT lookups
+ * leave free (hm_fed_slots_admit), for every other client's pages. */
+#define FED_SLOTS_RESERVE (MAX_FED_REQUESTS / 4)
 
 /** Maximum messages collected per request */
 #define MAX_FED_MESSAGES 500
 
+/** The row limit of a page or SEARCH query from another server (the
+ * <limit> of CH Q), as this server answers it: at most MAX_FED_MESSAGES,
+ * what a requester keeps of one request (add_fed_message drops a row
+ * past it, across all its responders), so a larger limit would only have
+ * this server read and send rows the requester throws away; never below
+ * 0.  Read saturating: atoi() of a number past INT_MAX is undefined, and
+ * the walk's limit+1 probe must not overflow.
+ * @param[in] text The limit parameter as it came.
+ * @param[out] clamped 1 when the asking server wanted more than that.
+ * @return The limit to answer with, 0 to MAX_FED_MESSAGES. */
+static int fed_limit_clamp(const char *text, int *clamped)
+{
+  long v = text ? strtol(text, NULL, 10) : 0;
+
+  *clamped = 0;
+  if (v < 0)
+    return 0;
+  if (v > MAX_FED_MESSAGES) {
+    *clamped = 1;
+    return MAX_FED_MESSAGES;
+  }
+  return (int)v;
+}
+/** The page leg's context children a request keeps (W5 Task 15, F-4):
+ * their own bound, apart from MAX_FED_MESSAGES, so a reaction-heavy reply
+ * can neither cut the page nor push a row out, and a peer cannot flood
+ * memory with them.  The excess is dropped: a lost child costs context,
+ * never a row, and is never partial (user decision 2026-11-08 15:08). */
+#define MAX_FED_CONTEXT 500
+
+/** The children request (CH Q K, W5 Task 14): the most context children a
+ * request takes (the requester's bound, and the <cap> it puts on the wire;
+ * a responder sends at most min(<cap>, this) per line). */
+#define FED_CHILDREN_MAX 500
+/** The most msgids one CH Q K line is read for (a 510-byte line holds no
+ * more than this many one-character tokens). */
+#define FED_K_IDS_MAX 256
+
 /** Structure for a pending federation request */
-/** Parent linkage for a federated context child (CH C declaration). */
+/** Parent linkage for a children-leg context child (CH C <reqid>K); the
+ * page leg's live in its hm_page_leg (HM_DECL_MAX, remove-on-match). */
 struct FedCtxPair {
   char child[HISTORY_MSGID_LEN];
   char parent[HISTORY_MSGID_LEN];
   char tags[512];   /**< Child's client-only tags (CH R never carries them) */
 };
-#define MAX_FED_CTX 64
+/** The children leg's CH C declarations in flight (W5 Task 14).  Each one
+ * is removed when its row arrives (add_fed_child), and a responder sends a
+ * declaration right before its row, so this bounds what interleaves across
+ * responders.  A full table costs nothing: the row names its parent itself
+ * (hm_context_parent). */
+#define FED_K_DECL_MAX 16
 
 struct FedRequest {
   char reqid[32];                     /**< Request ID */
+  /** The row types the request reads (requester_type_mask at its start):
+   * the local walk, the CH Q to the storage servers and the page sent at
+   * completion all use this one decision, whatever CAP changes come in
+   * between. */
+  unsigned int type_mask;
   char target[CHANNELLEN + 1];        /**< Target channel */
   char requested[CHANNELLEN + 1];     /**< Target as the client typed it (batch name) */
   char client_yxx[6];                 /**< Client numeric (YXX) for safe lookup */
   struct HistoryMessage *local_msgs;  /**< Local LMDB results */
-  struct HistoryMessage *fed_msgs;    /**< Federated results */
+  /** The peers' replies on the page leg (chathistory_merge.h): their rows
+   * (leg.rows against MAX_FED_MESSAGES) and context children (leg.ctx
+   * against MAX_FED_CONTEXT), the CH C declarations in flight, and the
+   * targets of REDACTs dropped for budget (W5 Task 15).  Every request
+   * type keeps its replies here. */
+  struct hm_page_leg leg;
   int partial;                        /**< a known store is away over the span */
   int cut;                            /**< a responder was lost: timeout/SQUIT or
                                        *   the aggregate cap dropped rows (partial);
                                        *   NOT a responder's own full page (that is
                                        *   fed_truncated = "more exists") */
   int local_count;                    /**< Number of local messages */
-  int fed_count;                      /**< Number of federated messages */
   int servers_pending;                /**< Servers we're waiting for */
   time_t start_time;                  /**< When request started */
   int limit;                          /**< Original limit requested */
@@ -2401,301 +2891,406 @@ struct FedRequest {
   int fed_truncated;                  /**< Any storage server flagged its result truncated (CH E ... T) */
   int local_incomplete;               /**< The origin's own walk did not exhaust (scan cap / short) */
   int keep_oldest;                    /**< Merge trim direction: 1 keep oldest (AFTER/asc BETWEEN), 0 keep newest */
-  struct FedCtxPair ctx_pairs[MAX_FED_CTX]; /**< Declared context children (CH C) */
-  int ctx_pair_count;
+  int context_only;                   /**< Federated only for the rows' context
+                                       *   (FED_WHY_CONTEXT): the local rows are the
+                                       *   page, the peers add context to them */
+  int around;                         /**< An AROUND page whose reference resolved:
+                                       *   the merge is centred on it (hm_trim_around) */
+  uint64_t around_ms;                 /**< That reference's time (epoch ms) */
+  char around_msgid[HISTORY_MSGID_LEN]; /**< ... and row, for a msgid reference (else empty) */
+  int peer_walk_wider;                /**< The responders' walks are not filtered as
+                                       *   this page's was: strict presence, and a
+                                       *   requester with no account (a responder
+                                       *   filters only by account presence) */
   unsigned char e_seen[MAX_AD_SERVERS / 8]; /**< responders whose CH E arrived (dup guard) */
+  /* The children request (CH Q K, W5 Task 14): its own reply leg, under
+   * <reqid>K (find_fed_request_leg).  Its replies never touch fed_count,
+   * fed_truncated, cut, partial or ctx_pairs: a context gap is never
+   * partial (user decision 2026-11-08 15:08). */
+  int k_pending;                      /**< K-capable stores whose last-line E has not come */
+  unsigned char k_e_seen[MAX_AD_SERVERS / 8]; /**< children leg CH E dup guard */
+  struct HistoryMessage *k_msgs;      /**< the children (is_context, ctx_parent set) */
+  int k_count;
+  struct FedCtxPair k_decl[FED_K_DECL_MAX]; /**< children leg CH C, removed on match */
+  int k_decl_count;
+  char (*k_ids)[HISTORY_MSGID_LEN];   /**< the msgids asked about, sorted (fed_k_listed) */
+  int k_id_count;
   void (*completion_cb)(struct FedRequest *); /**< Custom completion (NULL = send_fed_response) */
   void *cb_data;                      /**< Custom data for completion callback */
   void (*cleanup_cb)(void *cb_data);  /**< Custom cleanup for cb_data (NULL = MyFree) */
   char label[64];                     /**< Saved label for labeled-response on async completion */
 };
 
-static void fed_request_set_partial(struct FedRequest *req, int partial)
+/** Record why a subcommand page federates (federation_wanted's reason) and
+ * whether a store away over its own span makes it partial. */
+static void fed_request_set_why(struct FedRequest *req, int why, int partial)
 {
   req->partial = partial;
+  req->context_only = (why == FED_WHY_CONTEXT);
 }
 
 /** Global array of pending federation requests */
 static struct FedRequest *fed_requests[MAX_FED_REQUESTS];
 
+/** The federation requests of kind @a cb (their completion callback) that
+ * @a sptr has in flight. */
+static int fed_requests_of(struct Client *sptr,
+                           void (*cb)(struct FedRequest *))
+{
+  char yxx[6];
+  int i, n = 0;
+
+  ircd_snprintf(0, yxx, sizeof(yxx), "%s%s", NumNick(sptr));
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i]
+        && fed_requests[i]->completion_cb == cb
+        && 0 == strcmp(fed_requests[i]->client_yxx, yxx))
+      n++;
+  return n;
+}
+
 /** Counter for generating unique request IDs */
 static unsigned long fed_reqid_counter = 0;
 
 /* ---------------------------------------------------------------- */
-/* TARGETS Federation Support                                        */
+/* CHATHISTORY TARGETS (W5 Task 11)                                  */
+/*                                                                  */
+/* TARGETS lists the REQUESTER'S OWN targets -- its channels and its */
+/* PM pairs (the pair index) -- read one by one, never a walk over   */
+/* every target the server holds.  It has BETWEEN's semantics        */
+/* (chathistory.md :111, :119): both bounds exclusive, the limit      */
+/* counted from the first argument, the argument order the direction */
+/* (forwards from an older first bound, backwards from a newer one); */
+/* rows ascending (:126), ties by folded name (:128); a group of     */
+/* equal stamps never split at the page edge (hm_targets_page).      */
+/* Times compare as integer ms, never as "sec.mmm" strings.          */
+/*                                                                  */
+/* A target's "latest" is network-wide: the maximum over the stores  */
+/* that answered.  Each server sends the requester's targets whose   */
+/* stamp is above the window's lower bound -- in-window rows, and    */
+/* veto rows at or past its upper bound, which can only disqualify a */
+/* target another store holds in the window -- and the requester     */
+/* merges them, keeps the window, and pages.                         */
 /* ---------------------------------------------------------------- */
+
+/** The most CH T lines one responder sends for a request (in-window rows
+ * first, nearest the first selector; veto rows last: hm_targets_responder).
+ * Past it the answer ends "E <reqid> <n> T". */
+#define CH_T_MAX_ROWS 500
+
+static int server_ad_index(struct Client *server);   /* below */
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
-  struct HistoryTarget *local_targets;   /**< Local MDBX results */
-  struct HistoryTarget *fed_targets;     /**< Accumulated federated results */
-  char ts1[64];                          /**< Requested window start (client ref) */
-  char ts2[64];                          /**< Requested window end (client ref) */
-  int local_count;
-  int fed_count;
+  struct HistoryTarget *local_targets;   /**< The requester's own (targets_collect) */
+  struct HistoryTarget *fed_targets;     /**< The peers' CH T rows */
+  uint64_t first_ms;                     /**< The client's first bound */
+  uint64_t second_ms;                    /**< ... and its second */
+  struct hm_targets_resp *resp;          /**< One per responder heard from */
+  int nresp, resp_max;
 };
 
 /* Forward declarations for TARGETS federation */
 static void complete_targets_fed(struct FedRequest *req);
 static void cleanup_targets_context(void *data);
 
-/** Check if we should federate a TARGETS query. */
-static int should_federate_targets(int local_count, int limit)
+/** Is @a name one of @a rq's own targets, one it may be shown?  A channel
+ * it is a member of (an unjoined +H channel is not its target: decided
+ * 2026-10-25) that check_history_access lets it read; a PM pair whose one
+ * half is its identity (account, else session id). */
+static int targets_own(struct Client *rq, const char *name)
 {
-  if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
+  if (IsChannelName(name)) {
+    struct Channel *ch = FindChannel(name);
+    if (!ch || !find_member_link(ch, rq))
+      return 0;
+    return check_history_access(rq, ch->chname, NULL, 0) == 0;
+  } else {
+    const char *colon = strchr(name, ':');
+    if (!colon || colon == name || !colon[1] || strchr(colon + 1, ':'))
+      return 0;
+    return history_pm_identity_matches(rq, name, (size_t)(colon - name))
+        || history_pm_identity_matches(rq, colon + 1, strlen(colon + 1));
+  }
+}
+
+/** Prepend a copy of (@a name, @a ts) to @a *list. */
+static void targets_push(struct HistoryTarget **list, const char *name, const char *ts)
+{
+  struct HistoryTarget *t = (struct HistoryTarget *)MyCalloc(1, sizeof(*t));
+  ircd_strncpy(t->target, name, sizeof(t->target));
+  ircd_strncpy(t->last_timestamp, ts, sizeof(t->last_timestamp));
+  t->next = *list;
+  *list = t;
+}
+
+/** @a rq's own targets this store holds a stamp for above @a lo_ms
+ * (exclusive; veto rows included): each channel it is a member of that
+ * targets_own accepts (one point read in the targets index), and with
+ * CHATHISTORY_PRIVATE its PM pairs (the pair index) and, for a local
+ * requester without an account, the conversations its ephemeral ring
+ * holds (#215: two parties without an account are never stored, only
+ * ringed, so the pair index never had them and TARGETS never listed one
+ * that LATEST returned).  Uncapped: bounded by the requester's own
+ * memberships and conversations.  Works for a remote @a rq too (a
+ * responder): membership and identity are network-wide; a ring is held
+ * by its client's own server alone, which lists it.
+ * @return The count, or -1 on a storage error (*out NULL). */
+static int targets_collect(struct Client *rq, uint64_t lo_ms, struct HistoryTarget **out)
+{
+  struct HistoryTarget *list = NULL;
+  struct Membership *m;
+  int n = 0;
+
+  *out = NULL;
+  if (!cli_user(rq))
     return 0;
-  if (local_count >= limit)
-    return 0;  /* Local DB satisfied the request */
-  if (count_storage_servers(NULL, 0) == 0)
-    return 0;  /* No storage servers to query */
-  return 1;
-}
-
-/** Accumulate a CH T response into the federated targets list. */
-static void add_fed_target(struct FedRequest *req, const char *target,
-                           const char *last_timestamp)
-{
-  struct TargetsFedContext *ctx;
-  struct HistoryTarget *tgt;
-
-  if (!req || !req->cb_data)
-    return;
-
-  ctx = (struct TargetsFedContext *)req->cb_data;
-
-  tgt = (struct HistoryTarget *)MyCalloc(1, sizeof(struct HistoryTarget));
-  ircd_strncpy(tgt->target, target, sizeof(tgt->target) - 1);
-  ircd_strncpy(tgt->last_timestamp, last_timestamp,
-               sizeof(tgt->last_timestamp) - 1);
-
-  /* Prepend to list (order doesn't matter pre-merge) */
-  tgt->next = ctx->fed_targets;
-  ctx->fed_targets = tgt;
-  ctx->fed_count++;
-}
-
-/** Merge local + federated targets: dedup by name, keep latest timestamp,
- * sort descending by recency (most recent first, per IRCv3 spec). */
-static struct HistoryTarget *merge_targets(struct HistoryTarget *local,
-                                            struct HistoryTarget *remote)
-{
-  struct HistoryTarget *result = NULL, *tail = NULL;
-  struct HistoryTarget *tgt, *existing;
-
-  /* 1. Start with copies of all local targets */
-  for (tgt = local; tgt; tgt = tgt->next) {
-    struct HistoryTarget *copy = (struct HistoryTarget *)MyCalloc(1, sizeof(struct HistoryTarget));
-    memcpy(copy, tgt, sizeof(struct HistoryTarget));
-    copy->next = NULL;
-    if (tail) { tail->next = copy; tail = copy; }
-    else { result = tail = copy; }
-  }
-
-  /* 2. Merge remote targets: dedup by target name, keep latest timestamp */
-  for (tgt = remote; tgt; tgt = tgt->next) {
-    existing = NULL;
-    for (struct HistoryTarget *r = result; r; r = r->next) {
-      if (ircd_strcmp(r->target, tgt->target) == 0) {
-        existing = r;
-        break;
-      }
-    }
-    if (existing) {
-      /* Keep the later timestamp */
-      if (strcmp(tgt->last_timestamp, existing->last_timestamp) > 0)
-        ircd_strncpy(existing->last_timestamp, tgt->last_timestamp,
-                     sizeof(existing->last_timestamp) - 1);
-    } else {
-      struct HistoryTarget *copy = (struct HistoryTarget *)MyCalloc(1, sizeof(struct HistoryTarget));
-      memcpy(copy, tgt, sizeof(struct HistoryTarget));
-      copy->next = NULL;
-      if (tail) { tail->next = copy; tail = copy; }
-      else { result = tail = copy; }
-    }
-  }
-
-  /* 3. Sort descending by last_timestamp (most recent first).
-   * Bubble sort — target lists are small (capped by limit * over-fetch). */
-  if (result && result->next) {
-    int swapped;
-    do {
-      swapped = 0;
-      struct HistoryTarget **pp = &result;
-      while ((*pp)->next) {
-        struct HistoryTarget *a = *pp;
-        struct HistoryTarget *b = a->next;
-        if (strcmp(a->last_timestamp, b->last_timestamp) < 0) {
-          a->next = b->next;
-          b->next = a;
-          *pp = b;
-          swapped = 1;
-        }
-        pp = &((*pp)->next);
-      }
-    } while (swapped);
-  }
-
-  return result;
-}
-
-/** Drop merged TARGETS rows whose final (network-wide max) latest
- * falls outside the requested window.  Local and remote queries run
- * with include_newer so out-of-window-high latests arrive as veto
- * rows; after the merge keeps the max per target, anything outside
- * [ts1,ts2] is a target the network-wide latest disqualifies. */
-static void filter_targets_window(struct HistoryTarget **list,
-                                  const char *ref_ts1, const char *ref_ts2)
-{
-  char u1[HISTORY_TIMESTAMP_LEN], u2[HISTORY_TIMESTAMP_LEN];
-  const char *ts1, *ts2;
-  struct HistoryTarget **pp;
-
-  ts1 = (history_iso_to_unix(ref_ts1, u1, sizeof(u1)) == 0) ? u1 : ref_ts1;
-  ts2 = (history_iso_to_unix(ref_ts2, u2, sizeof(u2)) == 0) ? u2 : ref_ts2;
-  if (strcmp(ts1, ts2) > 0) {
-    const char *tmp = ts1;
-    ts1 = ts2;
-    ts2 = tmp;
-  }
-
-  pp = list;
-  while (*pp) {
-    struct HistoryTarget *t = *pp;
-    if (strcmp(t->last_timestamp, ts1) < 0
-        || strcmp(t->last_timestamp, ts2) > 0) {
-      *pp = t->next;
-      t->next = NULL;
-      history_free_targets(t);
-    } else
-      pp = &t->next;
-  }
-}
-
-/** Send TARGETS results to a client with access filtering and limit.
- * @param[in] sptr Client to send to.
- * @param[in] targets List of targets to send.
- * @param[in] limit Maximum number of targets.
- * @param[in] label Label string for labeled-response (NULL for auto-replay).
- */
-/** history_query_targets filter: the target is one @a ctx (the requester)
- * may read, and -- for a channel under strict presence without +H --
- * one it was present in at the target's last activity.  Same rules as
- * send_targets_batch's emit loop, applied INSIDE the walk so other
- * people's targets never count against the requester's limit. */
-static int targets_visible_cb(const char *target, const char *last_ts, void *ctx)
-{
-  struct Client *sptr = (struct Client *)ctx;
-
-  if (check_history_access(sptr, target, NULL, 0) != 0)
-    return 0;
-  if (feature_bool(FEAT_CHATHISTORY_STRICT_PRESENCE) && IsChannelName(target)) {
-    struct Channel *pchan = FindChannel(target);
-    if (!(pchan && (pchan->mode.exmode & EXMODE_PUBLICHISTORY))) {
-      int p_is_session = 0;
-      const char *p_anchor = presence_anchor_for(sptr, &p_is_session);
-      int64_t act = PRESENCE_TIME_FROM_MS_LATE((int64_t)history_parse_ms(last_ts));
-      if (!p_anchor || act == 0
-          || !presence_was_present(p_anchor, p_is_session, target, act))
-        return 0;
-    }
-  }
-  return 1;
-}
-
-static void send_targets_batch(struct Client *sptr, struct HistoryTarget *targets,
-                               int limit, const char *label, int query_complete)
-{
-  char batchid[BATCH_ID_LEN];
-  char iso_time[32];
-  const char *time_str;
-  int sent = 0;
-  int final;
-
-  generate_batch_id(batchid, sizeof(batchid), sptr);
-
-  /* Completeness (spec: valueless draft/chathistory-end on the FIRST
-   * BATCH line of a draft/chathistory-targets batch when no more are
-   * available).  This used to be stamped unconditionally ("TARGETS
-   * always returns all results") -- false: the query over-fetch, the
-   * access/presence filters, and the send limit all clip.  The tag
-   * rides the opener, so pre-count the eligible rows: final only when
-   * the QUERY was exhausted and everything eligible fits the limit. */
-  final = query_complete;
-  if (final) {
-    int eligible = 0;
-    struct HistoryTarget *tgt;
-    for (tgt = targets; tgt && eligible <= limit; tgt = tgt->next) {
-      if (check_history_access(sptr, tgt->target, NULL, 0) != 0)
-        continue;
-      if (!IsChannelName(tgt->target) && strchr(tgt->target, ':')) {
-        char name[NICKLEN + 1];
-        if (!replay_pm_display_nick(sptr, tgt->target, name, sizeof(name)))
-          continue;   /* nobody to name it after (see the emit loop) */
-      }
-      if (feature_bool(FEAT_CHATHISTORY_STRICT_PRESENCE)
-          && IsChannelName(tgt->target)) {
-        struct Channel *pchan = FindChannel(tgt->target);
-        if (!(pchan && (pchan->mode.exmode & EXMODE_PUBLICHISTORY))) {
-          int p_is_session = 0;
-          const char *p_anchor = presence_anchor_for(sptr, &p_is_session);
-          /* The index holds only the last activity's millisecond; read it
-           * as the end of that millisecond so activity in the join's own
-           * millisecond counts as witnessed (rows are ordered exactly by
-           * their msgid's HLC when they are queried). */
-          int64_t act = PRESENCE_TIME_FROM_MS_LATE((int64_t)history_parse_ms(tgt->last_timestamp));
-          if (!p_anchor || act == 0
-              || !presence_was_present(p_anchor, p_is_session,
-                                       tgt->target, act))
-            continue;
-        }
-      }
-      eligible++;
-    }
-    if (eligible > limit)
-      final = 0;
-  }
-
-  if (CapRecipientHas(sptr, CAP_BATCH)) {
-    if (label && label[0] && feature_bool(FEAT_CAP_labeled_response) &&
-        CapRecipientHas(sptr, CAP_LABELEDRESP)) {
-      sendrawto_one(sptr, "@%slabel=%s :%s " MSG_BATCH_CMD " +%s draft/chathistory-targets",
-                    final ? "draft/chathistory-end;" : "",
-                    label, cli_name(&me), batchid);
-      cli_label_responded(sptr) = 1;
-    } else if (final) {
-      sendrawto_one(sptr, "@draft/chathistory-end :%s " MSG_BATCH_CMD " +%s draft/chathistory-targets",
-                    cli_name(&me), batchid);
-    } else {
-      sendrawto_one(sptr, ":%s " MSG_BATCH_CMD " +%s draft/chathistory-targets",
-                    cli_name(&me), batchid);
-    }
-  }
-
-  for (struct HistoryTarget *tgt = targets; tgt && sent < limit; tgt = tgt->next) {
-    /* Access filter — skip targets the client can't read */
-    if (check_history_access(sptr, tgt->target, NULL, 0) != 0)
+  for (m = cli_user(rq)->channel; m; m = m->next_channel) {
+    char ts[HISTORY_TIMESTAMP_LEN];
+    int rc;
+    if (!m->channel || check_history_access(rq, m->channel->chname, NULL, 0) != 0)
       continue;
+    rc = history_target_latest(m->channel->chname, ts, sizeof(ts));
+    if (rc < 0) {
+      history_free_targets(list);
+      return -1;
+    }
+    if (rc > 0 || history_parse_ms(ts) <= lo_ms)
+      continue;
+    targets_push(&list, m->channel->chname, ts);
+    n++;
+  }
+  if (feature_bool(FEAT_CHATHISTORY_PRIVATE)) {
+    char identity[S2S_SESSID_BUFSIZE];
+    struct HistoryTarget *pm = NULL, *t;
+    int rc;
+    history_pm_identity(rq, identity, sizeof(identity));
+    rc = history_identity_pm_targets(identity, lo_ms, 0, /*include_newer=*/1,
+                                     /*max=*/0, &pm, NULL, NULL);
+    if (rc < 0) {
+      history_free_targets(list);
+      return -1;
+    }
+    for (t = pm; t && t->next; t = t->next)
+      ;
+    if (t) {
+      t->next = list;
+      list = pm;
+    }
+    n += rc;
+    if (MyConnect(rq) && !IsAccount(rq)) {
+      struct HistoryTarget *ring = NULL;
+      int rn = chathistory_ephemeral_targets(rq, lo_ms, &ring);
+      for (t = ring; t && t->next; t = t->next)
+        ;
+      if (t) {
+        t->next = list;
+        list = ring;
+      }
+      n += rn;
+    }
+  }
+  *out = list;
+  return n;
+}
 
-    /* Strict-presence filter (oversight fix): TARGETS leaked the
-     * last-activity timestamp of channels the requester was a member
-     * of but NOT present for.  Same policy as the message filter:
-     * channel targets require presence at the activity time; +H
-     * bypasses; PM targets are already participant-checked above. */
-    if (feature_bool(FEAT_CHATHISTORY_STRICT_PRESENCE)
-        && IsChannelName(tgt->target)) {
-      struct Channel *pchan = FindChannel(tgt->target);
+/** Should a TARGETS page ask the storage peers (W5 Task 11)?  It should
+ * whenever a peer could hold a stamp for one of the requester's targets
+ * that this store lacks:
+ *   - with CHATHISTORY_PRIVATE, always: a PM pair is held only where one of
+ *     its parties had a connection, so any store may hold one;
+ *   - a channel the requester is a member of, unless this store received it
+ *     (history_recv_covers) and no storage peer was away (the absence
+ *     table) from its own latest stamp here -- or, with none, from the
+ *     channel's creation (channel_span_clamp) -- up to now.  One whose
+ *     stamp here is already at or past the window's upper bound is out of
+ *     the window whatever a peer says (the latest only rises).
+ * A storage peer that is away right now (store_away_now: an open absence,
+ * or, since this server restarted, one it has had that is not back yet)
+ * leaves a known hole: *@a partial is set (user decision 2026-11-08: no
+ * end tag, and evilnet.github.io/chathistory-partial), even when no peer
+ * is left to ask -- this replaces "no storage peers, so complete".  So is a
+ * page from
+ * a store whose PM pair index rebuild failed at this start
+ * (history_pm_index_whole).
+ * @return 1 to federate, 0 not. */
+/** qsort / bsearch order of a HistoryTarget pointer array by name (the
+ * IRC case mapping, as channel names compare). */
+static int targets_by_name(const void *a, const void *b)
+{
+  const struct HistoryTarget *const *x = (const struct HistoryTarget *const *)a;
+  const struct HistoryTarget *const *y = (const struct HistoryTarget *const *)b;
+  return ircd_strcmp((*x)->target, (*y)->target);
+}
+
+static int targets_federation_wanted(struct Client *sptr, struct HistoryTarget *local,
+                                     uint64_t lo_ms, uint64_t hi_ms, int *partial)
+{
+  struct Membership *m;
+  struct HistoryTarget **byname = NULL, *t;
+  int want = 0, n = 0;
+
+  (void)lo_ms;
+  if (!cli_user(sptr))
+    return 0;
+  if (feature_bool(FEAT_CHATHISTORY_PRIVATE)) {
+    /* An open absence always meets [lo, now]; so does a storage peer this
+     * server has had and that is not back since it restarted (W5 Push F,
+     * I-1: store_away_now). */
+    if (store_away_now())
+      *partial = 1;
+    /* A pair index whose rebuild failed at this start may lack pairs: the
+     * page may lack PM conversations this store holds. */
+    if (!history_pm_index_whole())
+      *partial = 1;
+    /* Decided: it federates, and the channels below could only set partial
+     * for a store away now, which the test above already did (final review
+     * m-1: their checks were dead work on every TARGETS with PM history,
+     * prod's setting). */
+    return 1;
+  }
+  /* The requester's own channel stamps, looked up by name: one sort, not a
+   * walk of the list per membership (m-1). */
+  for (t = local; t; t = t->next)
+    n++;
+  if (n > 0) {
+    int i = 0;
+    byname = (struct HistoryTarget **)MyMalloc((size_t)n * sizeof(*byname));
+    for (t = local; t; t = t->next)
+      byname[i++] = t;
+    qsort(byname, (size_t)n, sizeof(*byname), targets_by_name);
+  }
+  for (m = cli_user(sptr)->channel; m; m = m->next_channel) {
+    struct Channel *ch = m->channel;
+    struct HistoryTarget key, *kp = &key, **hit = NULL;
+    time_t from = 0;
+
+    if (!ch || check_history_access(sptr, ch->chname, NULL, 0) != 0)
+      continue;
+    if (byname) {
+      ircd_strncpy(key.target, ch->chname, sizeof(key.target));
+      hit = (struct HistoryTarget **)bsearch(&kp, byname, (size_t)n, sizeof(*byname),
+                                             targets_by_name);
+    }
+    if (hit) {
+      uint64_t ms = history_parse_ms((*hit)->last_timestamp);
+      if (ms >= hi_ms)
+        continue;
+      from = (time_t)(ms / 1000ULL);
+    }
+    if (channel_range_check(ch->chname, from, 0, partial) != FED_WHY_NONE)
+      want = 1;
+  }
+  if (byname)
+    MyFree(byname);
+  return want;
+}
+
+/** hm_targets_page's eligibility test: what the requester may be shown,
+ * judged on the merged (network-wide) stamp -- its own target
+ * (targets_own); for a channel under strict presence without +H, one it
+ * was present in at that last activity; for a PM pair, one with somebody
+ * to name it after (replay_pm_display_nick: never a session id, never a
+ * service bot), and for a conversation held only in the requester's
+ * ephemeral ring, only under a name that CHATHISTORY reaches it by --
+ * the same access check and key derivation LATEST uses (#215).  An
+ * unauthenticated party is weaker identity than an account: a nick can
+ * pass to someone else, and the ring is keyed by session ids, so the
+ * listing follows LATEST rather than any name the ring remembers. */
+/** targets_eligible's context: the requester, and the names of its stored
+ * PM pairs, built at the first ring pair that needs them (one walk of the
+ * stored pairs per TARGETS answer, not one per ring pair: review A4). */
+struct TargetsEligible {
+  struct Client *sptr;
+  struct PmNickMap *names;
+};
+
+static int targets_eligible(const struct HistoryTarget *t, void *ctx)
+{
+  struct TargetsEligible *te = (struct TargetsEligible *)ctx;
+  struct Client *sptr = te->sptr;
+
+  if (!targets_own(sptr, t->target))
+    return 0;
+  if (IsChannelName(t->target)) {
+    if (feature_bool(FEAT_CHATHISTORY_STRICT_PRESENCE)) {
+      struct Channel *pchan = FindChannel(t->target);
       if (!(pchan && (pchan->mode.exmode & EXMODE_PUBLICHISTORY))) {
         int p_is_session = 0;
         const char *p_anchor = presence_anchor_for(sptr, &p_is_session);
-        /* Same reading as the local TARGETS check: the index holds only
-         * the last activity's millisecond, read as the end of it. */
-        int64_t act = PRESENCE_TIME_FROM_MS_LATE((int64_t)history_parse_ms(tgt->last_timestamp));
+        /* The index holds only the last activity's millisecond; read it
+         * as the end of that millisecond so activity in the join's own
+         * millisecond counts as witnessed. */
+        int64_t act = PRESENCE_TIME_FROM_MS_LATE((int64_t)history_parse_ms(t->last_timestamp));
         if (!p_anchor || act == 0
-            || !presence_was_present(p_anchor, p_is_session,
-                                     tgt->target, act))
-          continue;
+            || !presence_was_present(p_anchor, p_is_session, t->target, act))
+          return 0;
       }
     }
+    return 1;
+  } else {
+    char name[CHANNELLEN + 1];
+    if (!replay_pm_display_nick(sptr, t->target, name, sizeof(name)))
+      return 0;
+    if (chathistory_ephemeral_has_target(sptr, t->target)) {
+      /* The ring pair is listed as `name` only when LATEST <name> reads
+       * exactly it: not when another conversation answers to that name
+       * (normalize_pm_target's stored-pair fallback) or access is refused. */
+      char lookup[CHANNELLEN + 1];
+      if (!te->names)
+        te->names = replay_pm_nick_map(sptr);
+      if (check_history_access_ex(sptr, name, lookup, sizeof(lookup), te->names) != 0
+          || ircd_strcmp(lookup, t->target) != 0)
+        return 0;
+    }
+    return 1;
+  }
+}
+
+/** Send a TARGETS page (@a page: ascending, every row eligible).
+ * @a end sets draft/chathistory-end ("the next page will return an empty
+ * batch", :136); @a partial sets evilnet.github.io/chathistory-partial (a
+ * storage peer's answer is known to be missing) and always withholds the
+ * end tag, as on chathistory batches. */
+static void send_targets_batch(struct Client *sptr, struct HistoryTarget *page,
+                               const char *label, int end, int partial)
+{
+  char batchid[BATCH_ID_LEN];
+  char iso_time[32];
+  struct HistoryTarget *tgt;
+  int batch = CapRecipientHas(sptr, CAP_BATCH);
+
+  if (partial)
+    end = 0;
+  generate_batch_id(batchid, sizeof(batchid), sptr);
+  if (batch) {
+    char tagbuf[256];
+    int tl = 0;
+    int want_label = label && label[0] && feature_bool(FEAT_CAP_labeled_response)
+                     && LabeledResponseInUse(sptr);
+    tagbuf[0] = '\0';
+    if (end)
+      tl += ircd_snprintf(0, tagbuf + tl, sizeof(tagbuf) - tl, "draft/chathistory-end");
+    if (partial)
+      tl += ircd_snprintf(0, tagbuf + tl, sizeof(tagbuf) - tl,
+                          "%sevilnet.github.io/chathistory-partial", tl ? ";" : "");
+    if (want_label)
+      tl += ircd_snprintf(0, tagbuf + tl, sizeof(tagbuf) - tl, "%slabel=%s",
+                          tl ? ";" : "", label);
+    if (tagbuf[0])
+      sendrawto_one(sptr, "@%s :%s " MSG_BATCH_CMD " +%s draft/chathistory-targets",
+                    tagbuf, cli_name(&me), batchid);
+    else
+      sendrawto_one(sptr, ":%s " MSG_BATCH_CMD " +%s draft/chathistory-targets",
+                    cli_name(&me), batchid);
+    if (want_label)
+      cli_label_responded(sptr) = 1;
+  }
+
+  for (tgt = page; tgt; tgt = tgt->next) {
+    const char *row_target = tgt->target;
+    const char *time_str;
+    char other_buf[CHANNELLEN + 1];
 
     if (history_unix_to_iso(tgt->last_timestamp, iso_time, sizeof(iso_time)) == 0)
       time_str = iso_time;
@@ -2704,78 +3299,163 @@ static void send_targets_batch(struct Client *sptr, struct HistoryTarget *target
 
     /* Spec conformance (#565 clarified format): response rows carry a
      * BARE ISO timestamp -- the "timestamp=" prefix belongs to request
-     * syntax only; conformant clients failed to parse prefixed rows.
-     * PM rows: the store key is the identity pair "a:b"; the spec's
-     * <nickname> is the OTHER participant, so emit the half that is
-     * not the requester (identity = account for authed users). */
-    {
-      const char *row_target = tgt->target;
-      char other_buf[CHANNELLEN + 1];
-      if (IsChannelName(tgt->target)) {
-        /* The index keys folded names (db_casefold.h); show a live
-         * channel under its current spelling. */
-        struct Channel *live = FindChannel(tgt->target);
-        if (live)
-          row_target = live->chname;
-      } else if (strchr(tgt->target, ':')) {
-        /* PM pair key: name the row after the other party (their live
-         * nick, else the nick their newest row carries).  The raw half
-         * of the key is an identity -- for an account-less party a
-         * session id -- and must never reach a client as a "target":
-         * PoxChat opened "Dialog with AaBj..." on prod (2026-09-02).
-         * Pairs nobody can be named for, and pairs with a service bot,
-         * are not listed. */
-        if (!replay_pm_display_nick(sptr, tgt->target, other_buf, sizeof(other_buf)))
-          continue;
-        row_target = other_buf;
-      }
-      if (CapRecipientHas(sptr, CAP_BATCH))
-        sendrawto_one(sptr, "@batch=%s :%s!%s@%s CHATHISTORY TARGETS %s %s",
-                      batchid, cli_name(&me), "chathistory", cli_name(&me),
-                      row_target, time_str);
-      else
-        sendrawto_one(sptr, ":%s!%s@%s CHATHISTORY TARGETS %s %s",
-                      cli_name(&me), "chathistory", cli_name(&me),
-                      row_target, time_str);
+     * syntax only.  PM rows: the store key is the identity pair "a:b";
+     * the spec's <nickname> is the OTHER participant. */
+    if (IsChannelName(tgt->target)) {
+      /* The index keys folded names (db_casefold.h); show a live
+       * channel under its current spelling. */
+      struct Channel *live = FindChannel(tgt->target);
+      if (live)
+        row_target = live->chname;
+    } else {
+      /* PM pair key: name the row after the other party from the newest
+       * stored rows (replay_pm_display_nick): the nick the other party's
+       * newest row carries -- that same session's current nick while it
+       * is connected -- else the nick the requester addressed, else the
+       * other party's account.  Never another live client's nick: an
+       * account's connections are not interchangeable.  The raw half of
+       * the key is an identity -- for an account-less party a session id
+       * -- and must never reach a client as a "target" (PoxChat opened
+       * "Dialog with AaBj..." on prod, 2026-09-02).  targets_eligible
+       * already kept only pairs that can be named. */
+      if (!replay_pm_display_nick(sptr, tgt->target, other_buf, sizeof(other_buf)))
+        continue;
+      row_target = other_buf;
     }
-    sent++;
+    if (batch)
+      sendrawto_one(sptr, "@batch=%s :%s!%s@%s CHATHISTORY TARGETS %s %s",
+                    batchid, cli_name(&me), "chathistory", cli_name(&me),
+                    row_target, time_str);
+    else
+      sendrawto_one(sptr, ":%s!%s@%s CHATHISTORY TARGETS %s %s",
+                    cli_name(&me), "chathistory", cli_name(&me),
+                    row_target, time_str);
   }
 
-  if (CapRecipientHas(sptr, CAP_BATCH))
+  if (batch)
     sendcmdto_one(&me, CMD_BATCH_CMD, sptr, "-%s", batchid);
 }
 
-/** Initiate a federated TARGETS query to storage servers. */
+/** Page and send a TARGETS answer from @a list (consumed: the requester's
+ * own targets, merged with its peers' when it federated).
+ * @param[in] whole Every store that could be asked answered in full (no
+ *   responder cut its rows, none was lost, no request slot was missing).
+ * @param[in] partial A store's answer is known to be missing.
+ * @param[in] resp What each responder sent (NULL when local): a cut one's
+ *   answer may leave a hole the page reaches into (hm_targets_cut_partial). */
+static void targets_answer(struct Client *sptr, struct HistoryTarget *list,
+                           uint64_t first_ms, uint64_t second_ms, int limit,
+                           const char *label, int whole, int partial,
+                           const struct hm_targets_resp *resp, int nresp)
+{
+  int more = 0;
+  struct TargetsEligible te;
+
+  te.sptr = sptr;
+  te.names = NULL;
+  hm_targets_page(&list, first_ms, second_ms, limit, targets_eligible, &te, &more);
+  replay_pm_nick_map_free(te.names);
+  if (resp && hm_targets_cut_partial(resp, nresp, first_ms, second_ms, list, more))
+    partial = 1;
+  /* The end tag (I8): nothing eligible beyond the page in its direction,
+   * and the network's answer whole. */
+  send_targets_batch(sptr, list, label, whole && !partial && !more, partial);
+  history_free_targets(list);
+}
+
+/** The responder entry for @a si (added when new; NULL past the table). */
+static struct hm_targets_resp *targets_resp(struct TargetsFedContext *ctx, int si)
+{
+  int i;
+  for (i = 0; i < ctx->nresp; i++)
+    if (ctx->resp[i].si == si)
+      return &ctx->resp[i];
+  if (ctx->nresp >= ctx->resp_max)
+    return NULL;
+  memset(&ctx->resp[ctx->nresp], 0, sizeof(ctx->resp[0]));
+  ctx->resp[ctx->nresp].si = si;
+  return &ctx->resp[ctx->nresp++];
+}
+
+/** Accumulate a CH T response into the federated targets list. */
+static void add_fed_target(struct FedRequest *req, struct Client *from,
+                           const char *target, const char *last_timestamp)
+{
+  struct TargetsFedContext *ctx;
+  struct hm_targets_resp *r;
+
+  if (!req || !req->cb_data || req->completion_cb != complete_targets_fed)
+    return;
+  ctx = (struct TargetsFedContext *)req->cb_data;
+  targets_push(&ctx->fed_targets, target, last_timestamp);
+
+  /* Where this responder's answer has reached (it sends in-window rows
+   * nearest the first selector first, veto rows last). */
+  r = targets_resp(ctx, server_ad_index(from));
+  if (r)
+    hm_targets_resp_row(r, ctx->first_ms, ctx->second_ms,
+                        history_parse_ms(last_timestamp));
+}
+
+/** A TARGETS responder's E carried T: it cut its answer at CH_T_MAX_ROWS. */
+static void targets_note_cut(struct FedRequest *req, struct Client *from)
+{
+  struct hm_targets_resp *r;
+  if (!req || !req->cb_data || req->completion_cb != complete_targets_fed)
+    return;
+  r = targets_resp((struct TargetsFedContext *)req->cb_data, server_ad_index(from));
+  if (r)
+    r->cut = 1;
+}
+
+/** Initiate a federated TARGETS query to storage servers.  Takes
+ * ownership of @a local_targets when it returns a request. */
 static struct FedRequest *start_fed_targets_query(
   struct Client *sptr,
   const char *ts1, const char *ts2,
+  uint64_t first_ms, uint64_t second_ms,
   int limit,
   struct HistoryTarget *local_targets,
-  int local_count)
+  int partial)
 {
   struct FedRequest *req;
   struct TargetsFedContext *ctx;
   char reqid[32];
-  char s2s_ref[64];
+  char s2s_ref[128];
+  char idtok[ACCOUNTLEN + S2S_SESSID_BUFSIZE + 2];
   int i, server_count;
 
+  fed_start_capacity_miss = 0;
+  fed_start_unasked = 0;
   server_count = count_storage_servers(NULL, 0);
+  if (!feature_bool(FEAT_CHATHISTORY_FEDERATION)) {
+    fed_start_unasked = server_count > 0;   /* a peer not asked (I-1) */
+    return NULL;
+  }
   if (server_count == 0)
     return NULL;
 
   /* Find empty slot */
-  fed_start_capacity_miss = 0;
   for (i = 0; i < MAX_FED_REQUESTS; i++) {
     if (!fed_requests[i])
       break;
   }
   if (i >= MAX_FED_REQUESTS) {
-    fed_start_capacity_miss = 1;   /* caller: the local page is not complete */
+    fed_start_capacity_miss = 1;   /* caller: the local page is partial */
     return NULL;
   }
 
-  /* Build S2S dual-timestamp ref: <ts1>,<ts2> */
+  /* S2S dual-timestamp ref: the client's two bounds, in its order (the
+   * responder pages from the first: hm_targets_responder). */
   ircd_snprintf(0, s2s_ref, sizeof(s2s_ref), "%s,%s", ts1, ts2);
+
+  /* The requester's identity, so a responder never takes a reused or
+   * swapped numeric (BX P) for it: A<account>, else S<session id>
+   * (targets_requester). */
+  if (IsAccount(sptr) && cli_user(sptr) && cli_user(sptr)->account[0])
+    ircd_snprintf(0, idtok, sizeof(idtok), "A%s", cli_user(sptr)->account);
+  else
+    ircd_snprintf(0, idtok, sizeof(idtok), "S%s", cli_session_id(sptr));
 
   /* Generate request ID */
   ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu",
@@ -2784,9 +3464,10 @@ static struct FedRequest *start_fed_targets_query(
   /* Create context for targets accumulation */
   ctx = (struct TargetsFedContext *)MyCalloc(1, sizeof(struct TargetsFedContext));
   ctx->local_targets = local_targets;
-  ctx->local_count = local_count;
-  ircd_strncpy(ctx->ts1, ts1, sizeof(ctx->ts1) - 1);
-  ircd_strncpy(ctx->ts2, ts2, sizeof(ctx->ts2) - 1);
+  ctx->first_ms = first_ms;
+  ctx->second_ms = second_ms;
+  ctx->resp_max = server_count;
+  ctx->resp = (struct hm_targets_resp *)MyCalloc((size_t)server_count, sizeof(*ctx->resp));
 
   /* Create request */
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
@@ -2798,6 +3479,7 @@ static struct FedRequest *start_fed_targets_query(
   req->servers_pending = server_count;
   req->start_time = CurrentTime;
   req->limit = limit;
+  req->partial = partial;
   req->completion_cb = complete_targets_fed;
   req->cb_data = ctx;
   req->cleanup_cb = cleanup_targets_context;
@@ -2836,11 +3518,12 @@ static struct FedRequest *start_fed_targets_query(
       if (is_ulined_server(server))
         continue;
 
-      /* Trailing "*" keeps ref2's slot; P<yxx> names the requester so
-       * the responder filters the walk to ITS targets (older responders
-       * ignore both). */
-      sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s",
-                    s2s_ref, limit, reqid, dest_yxx, req->client_yxx);
+      /* "*" keeps ref2's slot; P<yxx> names the requester, "0" holds the
+       * type mask's slot (a responder parses parv[10] as a hex mask for
+       * every subcommand: 0 = all), and the identity token follows
+       * (parv[11]; a middle hop re-emits it, older responders ignore it). */
+      sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s 0 %s",
+                    s2s_ref, limit, reqid, dest_yxx, req->client_yxx, idtok);
     }
   }
 
@@ -2865,22 +3548,18 @@ static void complete_targets_fed(struct FedRequest *req)
 
   ctx = (struct TargetsFedContext *)req->cb_data;
 
-  /* Merge local + federated targets (dedup + sort by recency), then
-   * re-filter to the requested window: the merge keeps the network-wide
-   * max latest per target, and veto rows (include_newer) can push a
-   * target's final latest out of the window. */
-  merged = merge_targets(ctx->local_targets, ctx->fed_targets);
-  filter_targets_window(&merged, ctx->ts1, ctx->ts2);
-
-  /* Send to client with access filtering and limit enforcement */
-  /* Complete only if nothing was cut: a storage server that timed out
-   * or capped its rows (fed_truncated) leaves targets unlisted, and the
-   * end tag would tell the client it may skip them. */
-  send_targets_batch(client, merged, req->limit, req->label,
-                     ctx->local_count + ctx->fed_count < req->limit
-                     && !req->fed_truncated);
-
-  history_free_targets(merged);
+  /* One row per target at its network-wide latest, then the page.  A
+   * responder lost (timeout, SQUIT) or one that could not answer (U)
+   * leaves a known hole: partial, no end tag (user decision 2026-11-08).
+   * One that cut its rows (T) leaves the answer not whole: no end tag; and
+   * where it cut before its veto rows, a hole the page may reach into
+   * (hm_targets_cut_partial). */
+  merged = hm_targets_merge(ctx->local_targets, ctx->fed_targets);
+  ctx->local_targets = NULL;
+  ctx->fed_targets = NULL;
+  targets_answer(client, merged, ctx->first_ms, ctx->second_ms, req->limit,
+                 req->label, !req->fed_truncated && !req->cut,
+                 req->partial || req->cut, ctx->resp, ctx->nresp);
 }
 
 /** Custom cleanup for TargetsFedContext — frees inner target lists. */
@@ -2893,7 +3572,53 @@ static void cleanup_targets_context(void *data)
     history_free_targets(ctx->local_targets);
   if (ctx->fed_targets)
     history_free_targets(ctx->fed_targets);
+  if (ctx->resp)
+    MyFree(ctx->resp);
   MyFree(ctx);
+}
+
+/** The requester a CH Q * T names: P<yxx> (or F<yxx>) is its numeric and
+ * @a idtok, when the origin sent one, its identity -- A<account> or
+ * S<session id> (start_fed_targets_query).  The numeric's client when it
+ * carries that identity; else, for a session id, the one non-alias user
+ * carrying it (the numeric was reused, or BX P swapped it in place); else
+ * nobody.  An origin that sends no token (an older build) gets the numeric
+ * alone, as before.
+ * @return The requester, or NULL (answered E <reqid> 0 U). */
+static struct Client *targets_requester(const char *ptok, const char *idtok)
+{
+  struct Client *rq = NULL;
+
+  if (ptok && (ptok[0] == 'P' || ptok[0] == 'F') && ptok[1])
+    rq = findNUser(ptok + 1);
+  if (rq && (!IsUser(rq) || !cli_user(rq)))
+    rq = NULL;
+  if (!idtok || !idtok[0])
+    return rq;
+  if (idtok[0] == 'A' && idtok[1]) {
+    if (rq && IsAccount(rq) && cli_user(rq)->account[0]
+        && ircd_strcmp(cli_user(rq)->account, idtok + 1) == 0)
+      return rq;
+    return NULL;
+  }
+  if (idtok[0] == 'S' && idtok[1]) {
+    struct Client *found[BOUNCER_MAX_ALIASES + 4], *one = NULL;
+    size_t n, i;
+    if (rq && !IsAccount(rq) && strcmp(cli_session_id(rq), idtok + 1) == 0)
+      return rq;
+    n = client_find_by_session_id(idtok + 1, found, sizeof(found) / sizeof(found[0]));
+    if (n > sizeof(found) / sizeof(found[0]))
+      n = sizeof(found) / sizeof(found[0]);
+    for (i = 0; i < n; i++) {
+      if (!found[i] || IsBouncerAlias(found[i]) || IsAccount(found[i]) || !cli_user(found[i]))
+        continue;
+      if (one)
+        return NULL;   /* not one: cannot tell */
+      one = found[i];
+    }
+    return one;
+  }
+  return NULL;
 }
 
 /** Handle CHATHISTORY TARGETS subcommand. */
@@ -2903,21 +3628,23 @@ static int chathistory_targets(struct Client *sptr, const char *ref1_str,
   struct HistoryTarget *targets = NULL;
   enum HistoryRefType ref_type1, ref_type2;
   const char *ts1, *ts2;
+  uint64_t first_ms, second_ms, lo, hi;
   int limit, count, max_limit;
-  int slot_miss = 0;
+  int partial = 0, whole = 1;
 
   /* TARGETS uses timestamp references only */
   if (parse_reference(ref1_str, &ref_type1, &ts1) != 0 ||
-      ref_type1 != HISTORY_REF_TIMESTAMP) {
+      ref_type1 != HISTORY_REF_TIMESTAMP ||
+      parse_reference(ref2_str, &ref_type2, &ts2) != 0 ||
+      ref_type2 != HISTORY_REF_TIMESTAMP) {
     send_fail(sptr, "CHATHISTORY", "INVALID_PARAMS", "TARGETS",
               "TARGETS requires timestamp references");
     return 0;
   }
-
-  if (parse_reference(ref2_str, &ref_type2, &ts2) != 0 ||
-      ref_type2 != HISTORY_REF_TIMESTAMP) {
+  /* Integer ms, whatever the width of the seconds (I1). */
+  if (hm_targets_ref_ms(ts1, &first_ms) != 0 || hm_targets_ref_ms(ts2, &second_ms) != 0) {
     send_fail(sptr, "CHATHISTORY", "INVALID_PARAMS", "TARGETS",
-              "TARGETS requires timestamp references");
+              "Invalid timestamp");
     return 0;
   }
 
@@ -2928,57 +3655,41 @@ static int chathistory_targets(struct Client *sptr, const char *ref1_str,
   if (limit > max_limit)
     limit = max_limit;
 
-  /* Over-fetch from MDBX to compensate for post-query access filtering */
-  {
-    int fetch_limit = limit * 3;
-    if (fetch_limit > 500)
-      fetch_limit = 500;
+  lo = first_ms < second_ms ? first_ms : second_ms;
+  hi = first_ms < second_ms ? second_ms : first_ms;
+  if (lo == hi) {
+    /* Both bounds exclusive: an empty window, and so is every page from it. */
+    send_targets_batch(sptr, NULL, cli_label(sptr), 1, 0);
+    return 0;
+  }
 
-    count = history_query_targets(ts1, ts2, /*include_newer=*/1,
-                                  fetch_limit, &targets,
-                                  targets_visible_cb, sptr);
-    if (count < 0) {
-      send_fail(sptr, "CHATHISTORY", "MESSAGE_ERROR", ch_fail_ctx("TARGETS", "*"),
-                "Failed to retrieve targets");
-      return 0;
+  count = targets_collect(sptr, lo, &targets);
+  if (count < 0) {
+    send_fail(sptr, "CHATHISTORY", "MESSAGE_ERROR", ch_fail_ctx("TARGETS", "*"),
+              "Failed to retrieve targets");
+    return 0;
+  }
+
+  if (targets_federation_wanted(sptr, targets, lo, hi, &partial)) {
+    struct FedRequest *req = start_fed_targets_query(sptr, ts1, ts2, first_ms, second_ms,
+                                                     limit, targets, partial);
+    if (req)
+      return 0;  /* Deferred: complete_targets_fed answers */
+    /* No request slot, or federation off here while a storage peer is
+     * linked: the peers' answers are missing (partial, as the row handlers
+     * do; re-review 2026-09-07 R19; W5 Push F, I-1).  No peer to ask: the
+     * local answer is all there is -- partial when one is away
+     * (targets_federation_wanted). */
+    if (fed_start_missed()) {
+      if (fed_start_capacity_miss)
+        fed_slot_misses++;
+      whole = 0;
+      partial = 1;
     }
   }
 
-  /* Federation decision: if local didn't fill the request, ask storage servers */
-  if (should_federate_targets(count, limit)) {
-    struct FedRequest *req = start_fed_targets_query(sptr, ts1, ts2, limit,
-                                                      targets, count);
-    if (req)
-      return 0;  /* Deferred — response sent asynchronously by complete_targets_fed */
-    /* Federation failed to start — fall through to local-only response.
-     * targets ownership stays with us (not transferred to FedRequest).
-     * A slot-exhaustion miss withholds the end tag, as the five row
-     * handlers do (re-review 2026-09-07 R19). */
-    if (fed_start_capacity_miss)
-      slot_miss = 1;
-  }
-
-  /* Local-only path: sort by recency and send.  Query exhaustion:
-   * the over-fetch returned fewer rows than it asked for. */
-  {
-    struct HistoryTarget *sorted = merge_targets(targets, NULL);
-    int fetch_limit = limit * 3;
-    /* Complete only when the network was exhausted.  If the local walk
-     * filled the page, federation was skipped, but other storage servers
-     * may hold targets that belong on it: say nothing, and let the client
-     * page on.  Without federation (or nobody to ask) local is all. */
-    int fed_skipped = feature_bool(FEAT_CHATHISTORY_FEDERATION)
-                      && count >= limit
-                      && count_storage_servers(NULL, 0) > 0;
-    if (fetch_limit > 500)
-      fetch_limit = 500;
-    filter_targets_window(&sorted, ts1, ts2);
-    send_targets_batch(sptr, sorted, limit, cli_label(sptr),
-                       count < fetch_limit && !slot_miss && !fed_skipped);
-    history_free_targets(sorted);
-  }
-  history_free_targets(targets);
-
+  targets_answer(sptr, targets, first_ms, second_ms, limit, cli_label(sptr),
+                 whole, partial, NULL, 0);
   return 0;
 }
 
@@ -3119,6 +3830,8 @@ struct ChunkEntry {
                                       * measured wire chunking and was then cut
                                       * on reassembly (re-review R14) */
   char account[ACCOUNTLEN + 1];
+  char client_tags[512];   /**< the first line's ,C tags (W5 Task 2), kept
+                            * for the final chunk; as wide as the row's */
   char *b64_data;          /**< Accumulated base64 */
   size_t b64_len;
   size_t b64_alloc;
@@ -3365,16 +4078,39 @@ static void process_write_forward(const char *target, const char *msgid,
     Debug((DEBUG_DEBUG, "CH W: Channel %s doesn't exist locally, storing anyway (CH W trust)", target));
   }
 
-  /* REDACT: delete the original message before storing the REDACT event */
-  if (type == HISTORY_REDACT && content) {
+  /* REDACT: stored once -- beside its message, or as a tombstone for a
+   * message this store does not hold (the rule every REDACT that reaches
+   * this store from elsewhere follows; redact_apply_row, rdx_row_decide).
+   * A repeat under a new REDACT msgid stores no second row (the msgid
+   * dedup above catches only the same one).  The +P check above comes
+   * first: a +P channel stores nothing new. */
+  if (type == HISTORY_REDACT) {
     char target_msgid[HISTORY_MSGID_LEN];
-    const char *space = strchr(content, ' ');
-    size_t len = space ? (size_t)(space - content) : strlen(content);
+    const char *space;
+    size_t len;
+    int d;
+
+    if (!content)
+      return;
+    space = strchr(content, ' ');
+    len = space ? (size_t)(space - content) : strlen(content);
     if (len >= sizeof(target_msgid))
       len = sizeof(target_msgid) - 1;
     memcpy(target_msgid, content, len);
     target_msgid[len] = '\0';
-    history_redact_message(target, target_msgid);
+    d = redact_row_judge(target, target_msgid);
+    if (d == RDX_ROW_SKIP_APPLIED || d == RDX_ROW_RETRY) {
+      Debug((DEBUG_DEBUG, "CH W: REDACT %s of %s in %s from %s not stored (%s)",
+             msgid, target_msgid, target, origin,
+             d == RDX_ROW_SKIP_APPLIED ? "already redacted" : "store not read"));
+      if (d == RDX_ROW_RETRY)
+        log_write(LS_SYSTEM, L_NOTICE, 0,
+                  "CH W: REDACT %s %s from %s: the store could not be read; no REDACT row stored",
+                  target, target_msgid, origin);
+      return;
+    }
+    if (d == RDX_ROW_APPLY)
+      history_redact_message(target, target_msgid);
   }
 
   /* Check if this is a new channel for Layer 1 advertisement */
@@ -3400,6 +4136,26 @@ static void process_write_forward(const char *target, const char *msgid,
       broadcast_channel_advertisement(target);
     }
   }
+}
+
+/** Send one CH W/WB line to @a server, untouched by the S2S tag state.
+ * A write-forward goes out ahead of its message's own relay
+ * (forward_channel_history, ircd_relay.c; m_tagmsg.c), while the relay's
+ * msgid/time/sessid/alias overrides are already armed, and sendcmdto_one
+ * consumes or clears every one of them: the relay would lose its tags.
+ * The CH W payload names its msgid and time itself, so the line needs no
+ * tags.  Ungated like sendcmdto_one: a burst-gated store still gets it.
+ * @param[in] server Target storage server.
+ * @param[in] pattern Format for the CH arguments (after "CH ").
+ */
+static void ch_write_line(struct Client *server, const char *pattern, ...)
+{
+  struct VarData vd;
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  sendrawto_one(cli_from(server), "%:#C %s %v", &me, TOK_CHATHISTORY, &vd);
+  va_end(vd.vd_args);
 }
 
 /** Send CH W or CH WB to a target server.
@@ -3449,7 +4205,7 @@ static void send_ch_write(struct Client *server, const char *target,
 
   /* Plain W only when the content has no newline AND fits one line. */
   if (strchr(content, '\n') == NULL && strlen(content) <= full) {
-    sendcmdto_one(&me, CMD_CHATHISTORY, server, "W %s %s %s %s %s %c :%s",
+    ch_write_line(server, "W %s %s %s %s %s %c :%s",
                   target, msgid, timestamp, sender, account, type_char, content);
     return;
   }
@@ -3459,7 +4215,7 @@ static void send_ch_write(struct Client *server, const char *target,
   b64_len = ((content_len + 2) / 3) * 4 + 1;
   b64 = MyMalloc(b64_len);
   if (!b64) {
-    sendcmdto_one(&me, CMD_CHATHISTORY, server, "W %s %s %s %s %s %c :[content too large]",
+    ch_write_line(server, "W %s %s %s %s %s %c :[content too large]",
                   target, msgid, timestamp, sender, account, type_char);
     return;
   }
@@ -3469,7 +4225,7 @@ static void send_ch_write(struct Client *server, const char *target,
 
   /* If it fits in one message, send complete WB message (no + marker) */
   if (b64_total <= full) {
-    sendcmdto_one(&me, CMD_CHATHISTORY, server, "WB %s %s %s %s %s %c :%s",
+    ch_write_line(server, "WB %s %s %s %s %s %c :%s",
                   target, msgid, timestamp, sender, account, type_char, b64);
     MyFree(b64);
     return;
@@ -3493,17 +4249,17 @@ static void send_ch_write(struct Client *server, const char *target,
 
     if (first) {
       if (more)
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "WB %s %s %s %s %s %c + :%s",
+        ch_write_line(server, "WB %s %s %s %s %s %c + :%s",
                       target, msgid, timestamp, sender, account, type_char, chunk);
       else
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "WB %s %s %s %s %s %c :%s",
+        ch_write_line(server, "WB %s %s %s %s %s %c :%s",
                       target, msgid, timestamp, sender, account, type_char, chunk);
       first = 0;
     } else if (more) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, server, "WB %s %s + :%s",
+      ch_write_line(server, "WB %s %s + :%s",
                     target, msgid, chunk);
     } else {
-      sendcmdto_one(&me, CMD_CHATHISTORY, server, "WB %s %s :%s",
+      ch_write_line(server, "WB %s %s :%s",
                     target, msgid, chunk);
     }
     offset += chunk_size;
@@ -3709,8 +4465,14 @@ int chathistory_retention_advertised(void)
   return widest < 0 ? -1 : widest * 86400;
 }
 
-/** Keep ISUPPORT evilnet/CHATHISTORYRETENTION at the value above and,
- * when it changed and @a announce is set, push a fresh 005 to the
+/** The retention token's name: a vendor name prefixed by a DNS domain,
+ * as a vendor capability's must be.  The older "evilnet/" spelling is
+ * advertised beside it, with the same value, for a transition release. */
+#define RETENTION_TOKEN "evilnet.github.io/CHATHISTORYRETENTION"
+#define RETENTION_TOKEN_OLD "evilnet/CHATHISTORYRETENTION"
+
+/** Keep ISUPPORT RETENTION_TOKEN (and RETENTION_TOKEN_OLD) at the value
+ * above and, when it changed and @a announce is set, push a fresh 005 to the
  * clients that negotiated draft/extended-isupport.  Called from the
  * 005 build, the feature notifiers, and every store advertisement
  * change: a CH A S (a store linked), a CH A R (one changed its
@@ -3723,10 +4485,13 @@ void chathistory_update_retention_isupport(int announce)
   if (now == last)
     return;
   last = now;
-  if (now < 0)
-    del_isupport("evilnet/CHATHISTORYRETENTION");
-  else
-    add_isupport_i("evilnet/CHATHISTORYRETENTION", now);
+  if (now < 0) {
+    del_isupport(RETENTION_TOKEN);
+    del_isupport(RETENTION_TOKEN_OLD);
+  } else {
+    add_isupport_i(RETENTION_TOKEN, now);
+    add_isupport_i(RETENTION_TOKEN_OLD, now);
+  }
   if (announce)
     send_isupport_update();
 }
@@ -3743,6 +4508,7 @@ void clear_server_ad(struct Client *server)
   if (server_ads[idx] && server_ads[idx]->has_advertisement
       && server_ads[idx]->is_storage_server)
     absence_open(idx);   /* a known store is going away: remember it */
+  rdx_retry_cancel(idx);   /* its catch-up waits for its next advertisement */
   if (server_ads[idx]) {
     /* Free channel array if present */
     if (server_ads[idx]->channels) {
@@ -3756,6 +4522,7 @@ void clear_server_ad(struct Client *server)
     server_ads[idx] = NULL;
   }
   chathistory_update_retention_isupport(1);   /* a store may have left: no grace */
+  history_recv_peers_linked(storage_peers_linked());
 }
 
 /** Re-flood every known storage advertisement to a newly linked peer,
@@ -3774,6 +4541,7 @@ void chathistory_reflood_ads(struct Client *newpeer)
     struct ChathistoryAd *ad = server_ads[si];
     struct Client *owner;
     char yxx[4];
+    char letters[CH_AD_LETTERS_MAX + 2];
     if (!ad || !ad->has_advertisement || !ad->is_storage_server)
       continue;
     inttobase64(yxx, si, 2);
@@ -3790,7 +4558,97 @@ void chathistory_reflood_ads(struct Client *newpeer)
       continue;
     if (cli_from(owner) == newpeer)
       continue;   /* reached via the new peer -- it already has this ad */
-    sendcmdto_one(owner, CMD_CHATHISTORY, newpeer, "A S %d", ad->retention_days);
+    sendcmdto_one(owner, CMD_CHATHISTORY, newpeer, "A S %d%s", ad->retention_days,
+                  ad_feature_suffix(ad, letters, sizeof(letters)));
+  }
+}
+
+/** Is the burst that carries @a server's state to us still open?  Its own
+ * (a store still bursting, its EB not seen yet) or that of any server on
+ * the path to it: a server that gated its burst toward its new uplink holds
+ * the burst tail (the users and channels of every server behind it) and its
+ * EB, and drops the serv_butone lines meanwhile, the REDACTs of a store
+ * behind it among them (52ac2d63).  That junction need not be our direct
+ * link: in A-B-C-D, with D already linked to C and C relinking to B, A sees
+ * C bursting while D and B are not, and D's CH A S still reaches A (C's
+ * reflood goes to B ungated, B relays it).  So walk the uplinks to us, as
+ * m_server's net-junction check does; for a direct store this is
+ * IsBurst(server). */
+static int ad_burst_pending(struct Client *server)
+{
+  struct Client *s;
+  for (s = server; s && !IsMe(s) && cli_serv(s); s = cli_serv(s)->up)
+    if (IsBurst(s))
+      return 1;
+  return 0;
+}
+
+/** A store advertised and the burst that carries its state here has ended:
+ * it is back for real.  The one closer: the CH A S handler calls it for a
+ * store that advertises after that burst (an ungated relink: its EB comes
+ * first), chathistory_server_eob for one that advertised before it. */
+/** The storage peers linked here whose burst has ended (W5 Push F, I-1:
+ * the receive windows' storage-peer mark, history_recv_peers_linked). */
+static int storage_peers_linked(void)
+{
+  int si, n = 0;
+  char yxx[4];
+
+  for (si = 0; si < MAX_AD_SERVERS; si++) {
+    struct ChathistoryAd *ad = server_ads[si];
+    struct Client *server;
+
+    if (!ad || !ad->has_advertisement || !ad->is_storage_server || ad->eob_pending)
+      continue;
+    server = FindNServer(inttobase64(yxx, si, 2));
+    if (server && server != &me && IsServer(server) && !is_ulined_server(server))
+      n++;
+  }
+  return n;
+}
+
+static void ad_store_back(int idx)
+{
+  absence_close(idx);   /* back: close its absence */
+  rdx_retry_reset(idx);   /* the kick below is the attempt (I-3) */
+  redact_catchup_kick((unsigned int)idx);   /* what did we miss while it was away? */
+  /* The first one after boot: this server receives the network's traffic
+   * from now on, so its receive windows open (W5 Task 9; later calls do
+   * nothing). */
+  history_recv_link_up();
+  /* A storage peer is linked: remembered on disk, so a restart before it
+   * is back answers pages over spans never received here partial (W5 Push
+   * F, I-1). */
+  history_recv_peers_linked(storage_peers_linked());
+}
+
+/** A server's END_OF_BURST arrived (ms_end_of_burst, after ClearBurst; for
+ * every server, relayed EBs included): every store whose CH A S came while
+ * its burst was still open, and whose burst has now ended -- its own EB and
+ * that of every server on the path to it seen -- is back (ad_store_back),
+ * and its flag is cleared (W5 Task 12).  The EB that ends a pending store's
+ * burst is its own or that of a server on its path, so one EB can settle
+ * several stores; checking every pending ad covers them all.
+ * @param[in] server The server whose EB this is. */
+void chathistory_server_eob(struct Client *server)
+{
+  int si;
+  if (!server || !IsServer(server))
+    return;
+  for (si = 0; si < MAX_AD_SERVERS; si++) {
+    struct ChathistoryAd *ad = server_ads[si];
+    struct Client *owner;
+    char yxx[4];
+    if (!ad || !ad->eob_pending)
+      continue;
+    inttobase64(yxx, si, 2);
+    owner = FindNServer(yxx);
+    if (!owner || owner == &me || !IsServer(owner) || ad_burst_pending(owner))
+      continue;
+    ad->eob_pending = 0;
+    Debug((DEBUG_DEBUG, "CH A S: %s's burst ended (EB of %s): absence closed, REDACT catch-up kicked",
+           cli_name(owner), cli_name(server)));
+    ad_store_back(si);
   }
 }
 
@@ -4008,10 +4866,11 @@ void chathistory_report_ads(struct Client *to, const struct StatDesc *sd, char *
     if (ad->is_storage_server) {
       storage_count++;
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
-                 "A :  %s: STORE retention=%d days (updated %s)",
+                 "A :  %s: STORE retention=%d days (updated %s)%s%s",
                  cli_name(server),
                  ad->retention_days,
-                 timebuf);
+                 timebuf,
+                 ad->letters[0] ? " features=" : "", ad->letters);
     } else if (ad->has_advertisement) {
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
                  "A :  %s: advertisement present but not storage",
@@ -4312,12 +5171,17 @@ void chathistory_fed_cleanup_link(struct Client *link)
   for (i = 0; i < MAX_PENDING_WRITE_CHUNKS; i++)
     if (pending_write_chunks[i] && pending_write_chunks[i]->link == link)
       free_write_chunk(pending_write_chunks[i]);
+  /* A SEARCH scan it asked for and is not here to hear the answer of
+   * (struct SearchJob): directly linked or behind the link that broke. */
+  store_jobs_link_gone(link);
 }
 
-/** Create a new chunk entry */
+/** Create a new chunk entry.  @a client_tags are the first line's ,C
+ * tags (may be NULL or empty): only that line carries them. */
 static struct ChunkEntry *create_chunk(const char *reqid, const char *msgid,
                                        const char *timestamp, int type,
-                                       const char *sender, const char *account)
+                                       const char *sender, const char *account,
+                                       const char *client_tags)
 {
   struct ChunkEntry *chunk;
   int i;
@@ -4337,6 +5201,8 @@ static struct ChunkEntry *create_chunk(const char *reqid, const char *msgid,
   chunk->type = type;
   ircd_strncpy(chunk->sender, sender, sizeof(chunk->sender) - 1);
   ircd_strncpy(chunk->account, account, sizeof(chunk->account) - 1);
+  if (client_tags)
+    ircd_strncpy(chunk->client_tags, client_tags, sizeof(chunk->client_tags));
   chunk->b64_alloc = 1024;
   chunk->b64_data = MyMalloc(chunk->b64_alloc);
   chunk->b64_data[0] = '\0';
@@ -4435,14 +5301,16 @@ struct RdxCatchup {
 
 static struct FedRequest *find_fed_request(const char *reqid);
 static void free_fed_request(struct FedRequest *req);
-static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms, int round);
+static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms,
+                                               int round, int *slot_miss);
+static void rdx_retry_arm(int idx, int soon, const char *why);
 
 /* A CH D row -> a REDACT HistoryMessage on the request (target carried). */
 static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
 {
   struct HistoryMessage *msg, *tail;
   struct RdxCatchup *rc = (struct RdxCatchup *)req->cb_data;
-  if (req->fed_count >= MAX_FED_MESSAGES) {
+  if (req->leg.rows >= MAX_FED_MESSAGES) {
     req->fed_truncated = 1;
     return;
   }
@@ -4458,27 +5326,59 @@ static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
   else
     ircd_strncpy(msg->content, rr->v.parent_msgid, sizeof(msg->content) - 1);
   msg->next = NULL;
-  if (!req->fed_msgs)
-    req->fed_msgs = msg;
+  if (!req->leg.msgs)
+    req->leg.msgs = msg;
   else {
-    for (tail = req->fed_msgs; tail->next; tail = tail->next) ;
+    for (tail = req->leg.msgs; tail->next; tail = tail->next) ;
     tail->next = msg;
   }
-  req->fed_count++;
+  req->leg.rows++;
   if (rc && rr->time_ms > rc->last_ms)
     rc->last_ms = rr->time_ms;
 }
 
-/* Completion: apply every row (idempotent), then move the watermark.  A
- * truncated reply continues from its newest row for a few rounds; a cut
- * (timeout) advances nothing. */
+/* A catch-up continues a truncated reply for at most this many rounds. */
+#define RDX_CATCHUP_ROUNDS 8
+
+/* Completion: judge every row against this store, then move the watermark.
+ * - A row is stored and shown to the channel's local members when this
+ *   store holds its message and has not applied it (redact_apply_row,
+ *   rdx_row_decide).  An orphan (a message this store does not hold: it
+ *   never reached it, or the trim evicted it) is stored as a tombstone
+ *   (redact_apply_row says why; none in a +P channel, logged "+P skipped")
+ *   and shown to no client: no member here saw its message.  A redaction
+ *   applied or tombstoned already, live or by an
+ *   earlier round, is neither stored nor shown: every round re-reads from
+ *   the watermark less a slack.
+ * - A row the store could not read cuts the round (RETRY).
+ * - A row for a channel that does not exist here (empty network-wide since)
+ *   is skipped and counted, as before.
+ * - The watermark (rdx_watermark_decide): a cut (a timeout, a CH E U, a row
+ *   not read) keeps it.  A truncated reply continues from its newest row for
+ *   up to RDX_CATCHUP_ROUNDS rounds; after the last, the watermark stops at
+ *   that row, never past rows it did not fetch, and the next catch-up asks
+ *   for the rest.  A complete one sets it to when the round was asked.
+ * - While the store stays linked, a round that keeps the watermark, a
+ *   continue that cannot start, and a last round that left more are asked
+ *   again (rdx_retry_decide: backed off from 30 s to 10 min; the last-round
+ *   case at 30 s), never only at the store's next relink: SEARCH (local),
+ *   the context redaction lookup (F-2) and the catch-up replay all trust
+ *   this store to hold every REDACT (W5 Push F, I-3).  A complete round
+ *   resets the backoff. */
 static void complete_redact_catchup(struct FedRequest *req)
 {
   struct RdxCatchup *rc = (struct RdxCatchup *)req->cb_data;
   struct HistoryMessage *m;
-  int applied = 0;
-  for (m = req->fed_msgs; m; m = m->next) {
+  int applied = 0, repeats = 0, tombstones = 0, pskipped = 0, unread = 0, gone = 0;
+  uint64_t wm = 0;
+  enum rdx_wm wd;
+  char gonebuf[48] = "";
+  char pbuf[32] = "";
+  char why[96];
+
+  for (m = req->leg.msgs; m; m = m->next) {
     char parent[HISTORY_MSGID_LEN];
+    struct Channel *chptr;
     const char *sp = strchr(m->content, ' ');
     const char *reason = NULL;
     size_t pl = sp ? (size_t)(sp - m->content) : strlen(m->content);
@@ -4491,37 +5391,87 @@ static void complete_redact_catchup(struct FedRequest *req)
       if (*reason == ':') reason++;
       if (!*reason) reason = NULL;
     }
-    redact_apply_row(&me, m->target, parent, m->msgid, history_parse_ms(m->timestamp),
-                     reason, m->sender, m->account);
-    applied++;
+    if (!IsChannelName(m->target) || !(chptr = FindChannel(m->target))) {
+      gone++;
+      continue;
+    }
+    switch (redact_apply_row(&me, chptr, parent, m->msgid, history_parse_ms(m->timestamp),
+                             reason, m->sender, m->account, 0)) {
+    case RDX_ROW_APPLY:        applied++; break;
+    case RDX_ROW_SKIP_APPLIED: repeats++; break;
+    case RDX_ROW_SKIP_ORPHAN:  /* a tombstone, but none in +P (redact_apply_row) */
+      if (chptr->mode.exmode & EXMODE_NOSTORAGE)
+        pskipped++;
+      else
+        tombstones++;
+      break;
+    case RDX_ROW_RETRY:        unread++; req->cut = 1; break;
+    }
   }
   if (!rc)
     return;
-  if (req->cut) {
-    log_write(LS_SYSTEM, L_NOTICE, 0,
-              "REDACT catch-up from %s: cut after %d row(s), watermark kept", rc->store_yxx, applied);
-    return;
+
+  wd = rdx_watermark_decide(req->cut, req->fed_truncated, rc->round, RDX_CATCHUP_ROUNDS,
+                            rc->last_ms, rc->start_ms, &wm);
+  if (wd != RDX_WM_KEEP)
+    history_redact_watermark_set(wm);
+
+  if (wd == RDX_WM_KEEP && unread)
+    ircd_snprintf(0, why, sizeof why, "%d row(s) unread, watermark kept", unread);
+  else if (wd == RDX_WM_KEEP && req->cut)
+    ircd_snprintf(0, why, sizeof why, "cut, watermark kept");
+  else if (wd == RDX_WM_KEEP)
+    ircd_snprintf(0, why, sizeof why, "truncated with no row, watermark kept");
+  else if (wd == RDX_WM_SET_CONTINUE)
+    ircd_snprintf(0, why, sizeof why, "more -> round %d", rc->round + 1);
+  else if (req->fed_truncated)
+    ircd_snprintf(0, why, sizeof why, "more after %d rounds, watermark at the newest row %llu",
+                  rc->round, (unsigned long long)wm);
+  else
+    ircd_snprintf(0, why, sizeof why, "watermark %llu", (unsigned long long)wm);
+  if (gone)
+    ircd_snprintf(0, gonebuf, sizeof gonebuf, ", %d for a channel not here", gone);
+  if (pskipped)
+    ircd_snprintf(0, pbuf, sizeof pbuf, ", %d +P skipped", pskipped);
+  log_write(LS_SYSTEM, L_NOTICE, 0,
+            "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s; %s",
+            rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, why);
+
+  {
+    int idx = base64toint(rc->store_yxx);
+
+    if (wd == RDX_WM_SET_CONTINUE) {
+      int miss = 0;
+      if (!start_redact_catchup(rc->store_yxx, rc->last_ms, rc->round + 1, &miss))
+        rdx_retry_arm(idx, 0, miss ? "its next round found no free request slot"
+                                   : "its next round could not start");
+    } else {
+      switch (rdx_retry_decide(wd, req->fed_truncated)) {
+      case RDX_RETRY_BACKOFF:
+        rdx_retry_arm(idx, 0, why);
+        break;
+      case RDX_RETRY_SOON:
+        rdx_retry_arm(idx, 1, why);
+        break;
+      case RDX_RETRY_NONE:
+      default:
+        rdx_retry_reset(idx);
+        break;
+      }
+    }
   }
-  if (req->fed_truncated && rc->last_ms && rc->round < 8) {
-    history_redact_watermark_set(rc->last_ms);
-    log_write(LS_SYSTEM, L_NOTICE, 0,
-              "REDACT catch-up from %s: %d row(s), more -> round %d", rc->store_yxx, applied, rc->round + 1);
-    start_redact_catchup(rc->store_yxx, rc->last_ms, rc->round + 1);
-    return;
-  }
-  history_redact_watermark_set(rc->start_ms);
-  if (applied)
-    log_write(LS_SYSTEM, L_NOTICE, 0,
-              "REDACT catch-up from %s: applied %d redaction(s)", rc->store_yxx, applied);
 }
 
-static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms, int round)
+static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms,
+                                               int round, int *slot_miss)
 {
   struct FedRequest *req;
   struct RdxCatchup *rc;
   struct Client *server;
   char reqid[32];
   int i;
+  if (slot_miss)
+    *slot_miss = 0;
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION) || !history_is_available())
     return NULL;
   server = FindNServer(store_yxx);
@@ -4530,8 +5480,16 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   for (i = 0; i < MAX_FED_REQUESTS; i++)
     if (!fed_requests[i])
       break;
-  if (i >= MAX_FED_REQUESTS)
+  if (i >= MAX_FED_REQUESTS) {
+    /* It used to return here silently (W5 Push F, I-3): the caller now
+     * asks again while the store stays linked (rdx_retry_arm). */
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "REDACT catch-up from %s (round %d): no free request slot",
+              store_yxx, round);
+    if (slot_miss)
+      *slot_miss = 1;
     return NULL;
+  }
   ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu", cli_yxx(&me), ++fed_reqid_counter);
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   rc = (struct RdxCatchup *)MyCalloc(1, sizeof(struct RdxCatchup));
@@ -4558,17 +5516,156 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
 }
 
 /* Trigger: a store just (re)advertised itself -- first sight after our
- * boot, or back after a split.  Ask it for what we may have missed since
- * our watermark (60 s slack; 0 = everything, bounded per round). */
+ * boot, or back after a split -- or its retry came round (rdx_retry_cb).
+ * Ask it for what we may have missed since our watermark (60 s slack; 0 =
+ * everything, bounded per round).  No free request slot: asked again
+ * while it stays linked. */
 static void redact_catchup_kick(unsigned int store_num)
 {
   char yxx[4];
   uint64_t wm;
+  int miss = 0;
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION) || !history_is_available())
     return;
   wm = history_redact_watermark_get();
-  start_redact_catchup(inttobase64(yxx, (int)store_num, 2),
-                       wm > 60000 ? wm - 60000 : 0, 1);
+  if (!start_redact_catchup(inttobase64(yxx, (int)store_num, 2),
+                            wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
+    rdx_retry_arm((int)store_num, 0, "no free request slot");
+}
+
+/* ---- the per-store catch-up retry (W5 Push F, I-3) ------------------ */
+/* A catch-up that failed -- a slot miss at the kick, a round that kept the */
+/* watermark (a timeout, a CH E U, a row not read), a continue that could  */
+/* not start -- or stopped at RDX_CATCHUP_ROUNDS with more left used to    */
+/* wait for that store's next (re)advertisement, possibly weeks; SEARCH    */
+/* (local), F-2's authoritative lookup and the catch-up replay showed the  */
+/* redacted message meanwhile.  Now it is asked again while the store     */
+/* stays linked: one timer per store, backed off (rdx_retry_next_delay),  */
+/* reset by a complete round, dropped when the store leaves                */
+/* (clear_server_ad) or advertises again (ad_store_back kicks at once).    */
+/* No request slot is reserved for the catch-up: the retry covers a miss.  */
+
+struct RdxRetry {
+  struct Timer timer;
+  int idx;                 /**< the store's server_ads index */
+  int delay;               /**< the interval last armed, seconds (0: none yet) */
+  unsigned char armed;     /**< the timer is queued */
+  unsigned char in_cb;     /**< inside its expiry (timer_run holds the timer) */
+  unsigned char gone;      /**< the store left: freed at its ET_DESTROY */
+};
+static struct RdxRetry *rdx_retry[MAX_AD_SERVERS];
+
+/** Store @a idx, when it is linked here, advertises storage and its burst
+ * has ended; else NULL. */
+static struct Client *rdx_store_up(int idx)
+{
+  struct ChathistoryAd *ad;
+  struct Client *server;
+  char yxx[4];
+
+  if (idx < 0 || idx >= MAX_AD_SERVERS)
+    return NULL;
+  ad = server_ads[idx];
+  if (!ad || !ad->has_advertisement || !ad->is_storage_server || ad->eob_pending)
+    return NULL;
+  server = FindNServer(inttobase64(yxx, idx, 2));
+  if (!server || server == &me || !IsServer(server))
+    return NULL;
+  return server;
+}
+
+static void rdx_retry_cb(struct Event *ev)
+{
+  struct RdxRetry *rr = (struct RdxRetry *)t_data(ev_timer(ev));
+
+  if (!rr)
+    return;
+  switch (ev_type(ev)) {
+  case ET_EXPIRE: {
+    struct Client *server;
+
+    rr->armed = 0;
+    if (rr->gone || !(server = rdx_store_up(rr->idx)))
+      break;   /* gone, or not back yet: its next advertisement kicks */
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "REDACT catch-up from %s: asking again (after %d s)",
+              cli_name(server), rr->delay);
+    rr->in_cb = 1;
+    redact_catchup_kick((unsigned int)rr->idx);
+    rr->in_cb = 0;
+    break;
+  }
+  case ET_DESTROY:
+    if (rr->gone)
+      MyFree(rr);
+    break;
+  default:
+    break;
+  }
+}
+
+/** Ask store @a idx again later, while it stays linked: at the first
+ * interval when @a soon (its last round moved on and left more), else at
+ * the next backed-off one.  One retry at a time per store; nothing when it
+ * is not linked (its next advertisement kicks).  @a why is logged. */
+static void rdx_retry_arm(int idx, int soon, const char *why)
+{
+  struct RdxRetry *rr;
+  struct Client *server = rdx_store_up(idx);
+
+  if (!server)
+    return;
+  if (!(rr = rdx_retry[idx])) {
+    rr = (struct RdxRetry *)MyCalloc(1, sizeof(*rr));
+    rr->idx = idx;
+    rdx_retry[idx] = rr;
+  }
+  if (rr->armed)
+    return;
+  rr->delay = soon ? RDX_RETRY_FIRST_S : rdx_retry_next_delay(rr->delay);
+  /* Inside its own expiry timer_run still holds the timer: re-add it
+   * without timer_init (GEN_READD re-queues it after the callback). */
+  if (rr->in_cb)
+    timer_add(&rr->timer, rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->delay);
+  else
+    timer_add(timer_init(&rr->timer), rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->delay);
+  rr->armed = 1;
+  log_write(LS_SYSTEM, L_NOTICE, 0,
+            "REDACT catch-up from %s: %s; asking again in %d s while it stays linked",
+            cli_name(server), why, rr->delay);
+}
+
+/** Store @a idx's catch-up completed, or it advertised again (a fresh
+ * catch-up starts): the next failure starts at the first interval, and a
+ * queued retry is dropped. */
+static void rdx_retry_reset(int idx)
+{
+  struct RdxRetry *rr = (idx >= 0 && idx < MAX_AD_SERVERS) ? rdx_retry[idx] : NULL;
+
+  if (!rr)
+    return;
+  rr->delay = 0;
+  if (rr->armed) {
+    rr->armed = 0;
+    timer_del(&rr->timer);   /* ET_DESTROY: kept (not gone) */
+  }
+}
+
+/** Store @a idx left (clear_server_ad): its retry goes with it. */
+static void rdx_retry_cancel(int idx)
+{
+  struct RdxRetry *rr;
+
+  if (idx < 0 || idx >= MAX_AD_SERVERS || !(rr = rdx_retry[idx]))
+    return;
+  rdx_retry[idx] = NULL;
+  rr->gone = 1;
+  if (rr->armed) {
+    rr->armed = 0;
+    timer_del(&rr->timer);   /* ET_DESTROY frees it -- now, or after its expiry */
+  } else if (!rr->in_cb)
+    MyFree(rr);
+  /* else inside its expiry: timer_run's ET_DESTROY frees it */
 }
 
 static struct FedRequest *find_fed_request(const char *reqid)
@@ -4577,6 +5674,98 @@ static struct FedRequest *find_fed_request(const char *reqid)
   for (i = 0; i < MAX_FED_REQUESTS; i++) {
     if (fed_requests[i] && strcmp(fed_requests[i]->reqid, reqid) == 0)
       return fed_requests[i];
+  }
+  return NULL;
+}
+
+static void complete_redact_fed(struct FedRequest *req);
+static void complete_search_agg_part(struct FedRequest *req);
+/** The search one SEARCH without `in` answers with. */
+struct SearchAgg {
+  char client_yxx[6];        /**< the requester (cleared: it left) */
+  char label[64];            /**< the SEARCH line's label */
+  struct hm_search_agg core; /**< the parts, m_search's hold, the rows */
+};
+
+/** One channel's request in a SearchAgg (its FedRequest's cb_data). */
+struct SearchAggPart {
+  struct SearchAgg *agg;
+  int done;
+};
+
+
+/** @a sptr's connection is being replaced: a bouncer revive puts a new
+ * socket on the held ghost (bounce_revive()), which keeps the numeric
+ * every request below finds its client by (req->client_yxx), so an
+ * answer to the OLD socket's request would go to the new one -- under the
+ * old line's label.  Each request in flight for it:
+ *  - a query -- a CHATHISTORY page (send_fed_response), TARGETS
+ *    (complete_targets_fed), SEARCH (complete_search_fed) -- is the old
+ *    socket's alone: the new connection never asked, and a history batch it
+ *    did not ask for could be taken for the answer to its own next query.
+ *    Dropped: it runs to its end as one whose client left (its numeric
+ *    cleared -- findNUser() finds nobody), nothing is sent;
+ *  - the storeless auto-replay chain (complete_autoreplay_channel, its
+ *    AutoReplayContext) and a store's catch-up leg (complete_replay_leg)
+ *    belong to the old socket's catch-up, which the revive replaces with
+ *    its own, started after this (replay_forget() dropped the catch-up the
+ *    leg reports to): dropped the same way -- the chain's context is freed
+ *    at that completion and goes no further;
+ *  - a REDACT (complete_redact_fed) is an action the user took: it still
+ *    applies (its REDACT reaches the channel's members, the new connection
+ *    among them), but its answer is not the new connection's line's -- the
+ *    label goes, so a FAIL is sent unlabeled.
+ * Nothing is sent here. */
+void chathistory_forget_client(struct Client *sptr)
+{
+  char yxx[6];
+  int i;
+
+  if (!sptr || !IsUser(sptr) || !cli_user(sptr) || !cli_user(sptr)->server)
+    return;
+  ircd_snprintf(0, yxx, sizeof(yxx), "%s%s", NumNick(sptr));
+  for (i = 0; i < MAX_FED_REQUESTS; i++) {
+    struct FedRequest *req = fed_requests[i];
+
+    if (!req || req->response_sent || strcmp(req->client_yxx, yxx) != 0)
+      continue;
+    req->label[0] = '\0';
+    if (req->completion_cb != complete_redact_fed)
+      req->client_yxx[0] = '\0';   /* findNUser("") finds nobody */
+    /* A part of a SEARCH without `in`: the aggregate answers, so it
+     * forgets the client too. */
+    if (req->completion_cb == complete_search_agg_part && req->cb_data) {
+      struct SearchAgg *agg = ((struct SearchAggPart *)req->cb_data)->agg;
+      agg->client_yxx[0] = '\0';
+      agg->label[0] = '\0';
+    }
+  }
+}
+
+/** The request a reply's reqid belongs to, and its leg: the page leg's
+ * reqid exactly, else the children leg's, <reqid>K (W5 Task 14; a minted
+ * reqid ends in a digit, so the two never collide).
+ * @param[out] k_leg 1 for the children leg, else 0. */
+static struct FedRequest *find_fed_request_leg(const char *reqid, int *k_leg)
+{
+  struct FedRequest *req;
+  size_t len;
+  int i;
+
+  *k_leg = 0;
+  if (!reqid)
+    return NULL;
+  if ((req = find_fed_request(reqid)))
+    return req;
+  len = strlen(reqid);
+  if (len < 2 || reqid[len - 1] != 'K')
+    return NULL;
+  for (i = 0; i < MAX_FED_REQUESTS; i++) {
+    req = fed_requests[i];
+    if (req && strlen(req->reqid) == len - 1 && strncmp(req->reqid, reqid, len - 1) == 0) {
+      *k_leg = 1;
+      return req;
+    }
   }
   return NULL;
 }
@@ -4592,8 +5781,17 @@ static void free_fed_request(struct FedRequest *req)
   /* Free message lists */
   if (req->local_msgs)
     history_free_messages(req->local_msgs);
-  if (req->fed_msgs)
-    history_free_messages(req->fed_msgs);
+  hm_leg_free(&req->leg);
+  if (req->k_msgs)
+    history_free_messages(req->k_msgs);
+  if (req->k_ids)
+    MyFree(req->k_ids);
+  /* Its CH B entries still in reassembly (a row cut off by the timeout or
+   * the request's end): the table is global and has no expiry, so a slot
+   * left behind would make later pages lose rows (W5 Task 15 fix round 2). */
+  for (i = 0; i < MAX_PENDING_CHUNKS; i++)
+    if (pending_chunks[i] && hm_chunk_of_request(pending_chunks[i]->key, req->reqid))
+      free_chunk(pending_chunks[i]);
 
   /* Free custom callback data */
   if (req->cb_data) {
@@ -4619,244 +5817,334 @@ static void free_fed_request(struct FedRequest *req)
   MyFree(req);
 }
 
-/** Add a message to the federated results list */
+/** Add a message to the federated results list.  @a client_tags are the
+ * row's client-only tags as its responder sent them (the ,C segment of a
+ * CH R or first CH B line, or the record a CH Z carries); NULL or empty
+ * for none (an older responder sends none).  A CH C declaration's tags
+ * fill in only when the row brought none of its own.
+ *
+ * hm_leg_add decides what it is (W5 Task 15): a context child when a CH C
+ * declared it (the declaration taken out of the table), or -- on a page,
+ * once a declaration was lost to a full table (F-3's fallback) -- when its
+ * own parent is a row of the page; else a row.  A context child counts
+ * against MAX_FED_CONTEXT, never MAX_FED_MESSAGES, and past it is dropped
+ * without cutting the page (F-4).  A row past MAX_FED_MESSAGES is dropped
+ * and cuts the page.  A REDACT dropped either way leaves its target in
+ * req->leg.side, so the page still hides it. */
 static void add_fed_message(struct FedRequest *req, const char *msgid,
                             const char *timestamp, int type,
                             const char *sender, const char *account,
-                            const char *content)
+                            const char *content, const char *client_tags)
 {
-  struct HistoryMessage *msg, *tail;
+  struct HistoryMessage *msg;
 
   if (!req)
     return;
-  if (req->fed_count >= MAX_FED_MESSAGES) {
+
+  msg = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
+  ircd_strncpy(msg->msgid, msgid, sizeof(msg->msgid));
+  ircd_strncpy(msg->timestamp, timestamp, sizeof(msg->timestamp));
+  ircd_strncpy(msg->target, req->target, sizeof(msg->target));
+  ircd_strncpy(msg->sender, sender, sizeof(msg->sender));
+  if (account && strcmp(account, "*") != 0)
+    ircd_strncpy(msg->account, account, sizeof(msg->account));
+  msg->type = type;
+  if (content)
+    ircd_strncpy(msg->content, content, sizeof(msg->content));
+  if (client_tags)
+    ircd_strncpy(msg->client_tags, client_tags, sizeof(msg->client_tags));
+
+  switch (hm_leg_add(&req->leg, msg, req->local_msgs,
+                     MAX_FED_MESSAGES, MAX_FED_CONTEXT)) {
+  case HM_DROP_ROW:
     req->fed_truncated = 1;   /* rows beyond the cap are dropped: say so */
     req->cut = 1;             /* ... and dropped rows can be anywhere: partial */
+    break;
+  case HM_DROP_CONTEXT:
+    /* Context only: never partial, never a row lost. */
+    Debug((DEBUG_DEBUG, "chathistory %s: request %s keeps %d context children; "
+           "%s dropped", req->target, req->reqid, MAX_FED_CONTEXT, msgid));
+    break;
+  default:
+    break;
+  }
+}
+
+/** qsort/bsearch order of the children request's msgid list. */
+static int fed_k_id_cmp(const void *a, const void *b)
+{
+  return strcmp((const char *)a, (const char *)b);
+}
+
+/** Was @a msgid one of the rows this request asked the children of (CH Q K,
+ * W5 Task 14)?  A store answers only for the msgids it was sent, so a child
+ * of any other parent is not this page's (fix round 1). */
+static int fed_k_listed(const struct FedRequest *req, const char *msgid)
+{
+  char key[HISTORY_MSGID_LEN];
+
+  if (!req->k_ids || req->k_id_count <= 0 || !msgid || !msgid[0])
+    return 0;
+  ircd_strncpy(key, msgid, sizeof(key));
+  return bsearch(key, req->k_ids, (size_t)req->k_id_count, sizeof(req->k_ids[0]),
+                 fed_k_id_cmp) != NULL;
+}
+
+/** Add a row of the children leg (CH Q K, W5 Task 14) to req->k_msgs as a
+ * context child.  Its parent is its CH C declaration's (removed from the
+ * table on match), else the row's own (hm_context_parent: a TAGMSG's
+ * +reply / +draft/reply, a REDACT's first content word); the
+ * declaration's tags fill in when the row brought none.  Dropped (and
+ * counted) past FED_CHILDREN_MAX children (a REDACT's target is kept in
+ * req->leg.side all the same), with no parent, with a parent the request
+ * did not ask about (fed_k_listed), after the answer went out, or unless
+ * it is a TAGMSG or a REDACT.  Never touches the page leg's rows,
+ * fed_truncated or cut: a child lost costs a page context, never a row. */
+static void add_fed_child(struct FedRequest *req, const char *msgid,
+                          const char *timestamp, int type,
+                          const char *sender, const char *account,
+                          const char *content, const char *client_tags)
+{
+  struct HistoryMessage *msg, **tp;
+  char parent[HISTORY_MSGID_LEN] = "";
+  char dtags[sizeof(req->k_decl[0].tags)] = "";
+  int i;
+
+  /* A type out of range (CH R / B carry it as a number) is never taken. */
+  if (!history_type_valid(type)) {
+    fed_children_dropped++;
     return;
   }
 
-  msg = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
-  ircd_strncpy(msg->msgid, msgid, sizeof(msg->msgid) - 1);
-  ircd_strncpy(msg->timestamp, timestamp, sizeof(msg->timestamp) - 1);
-  ircd_strncpy(msg->target, req->target, sizeof(msg->target) - 1);
-  ircd_strncpy(msg->sender, sender, sizeof(msg->sender) - 1);
-  if (account && strcmp(account, "*") != 0)
-    ircd_strncpy(msg->account, account, sizeof(msg->account) - 1);
-  msg->type = type;
-  if (content)
-    ircd_strncpy(msg->content, content, sizeof(msg->content) - 1);
-  msg->next = NULL;
-
-  /* CH C declaration already seen for this msgid?  Mark the row as a
-   * context child so the merge treats it as spliced-uncounted. */
-  {
-    int ci;
-    for (ci = 0; ci < req->ctx_pair_count; ci++) {
-      if (strcmp(req->ctx_pairs[ci].child, msgid) == 0) {
-        msg->is_context = 1;
-        ircd_strncpy(msg->ctx_parent, req->ctx_pairs[ci].parent,
-                     sizeof(msg->ctx_parent) - 1);
-        if (req->ctx_pairs[ci].tags[0] && !msg->client_tags[0])
-          ircd_strncpy(msg->client_tags, req->ctx_pairs[ci].tags,
-                       sizeof(msg->client_tags) - 1);
-        break;
-      }
+  for (i = 0; i < req->k_decl_count; i++) {
+    if (strcmp(req->k_decl[i].child, msgid) == 0) {
+      ircd_strncpy(parent, req->k_decl[i].parent, sizeof(parent));
+      ircd_strncpy(dtags, req->k_decl[i].tags, sizeof(dtags));
+      req->k_decl[i] = req->k_decl[--req->k_decl_count];
+      break;
     }
   }
-
-  /* Append to list */
-  if (!req->fed_msgs) {
-    req->fed_msgs = msg;
-  } else {
-    for (tail = req->fed_msgs; tail->next; tail = tail->next)
-      ;
-    tail->next = msg;
+  if (req->response_sent || req->k_count >= FED_CHILDREN_MAX
+      || (type != HISTORY_TAGMSG && type != HISTORY_REDACT)) {
+    /* A REDACT past the cap still hides its target (W5 Task 15 fix round
+     * 1): it is kept in the request's side set. */
+    if (!req->response_sent && req->k_count >= FED_CHILDREN_MAX)
+      hm_idset_note_redact(&req->leg.side, type, content);
+    fed_children_dropped++;
+    return;
   }
-  req->fed_count++;
+  msg = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
+  ircd_strncpy(msg->msgid, msgid, sizeof(msg->msgid));
+  ircd_strncpy(msg->timestamp, timestamp, sizeof(msg->timestamp));
+  ircd_strncpy(msg->target, req->target, sizeof(msg->target));
+  ircd_strncpy(msg->sender, sender, sizeof(msg->sender));
+  if (account && strcmp(account, "*") != 0)
+    ircd_strncpy(msg->account, account, sizeof(msg->account));
+  msg->type = type;
+  if (content)
+    ircd_strncpy(msg->content, content, sizeof(msg->content));
+  if (client_tags && client_tags[0])
+    ircd_strncpy(msg->client_tags, client_tags, sizeof(msg->client_tags));
+  else if (dtags[0])
+    ircd_strncpy(msg->client_tags, dtags, sizeof(msg->client_tags));
+  if ((!parent[0] && !hm_context_parent(msg, parent, sizeof(parent)))
+      || !fed_k_listed(req, parent)) {
+    history_free_messages(msg);
+    fed_children_dropped++;
+    return;
+  }
+  msg->is_context = 1;
+  ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
+  for (tp = &req->k_msgs; *tp; tp = &(*tp)->next)
+    ;
+  *tp = msg;
+  req->k_count++;
+  fed_children_rows++;
 }
 
 /** Unlink federated context children (marked via CH C) from a
- * request's fed_msgs list.  They must not participate in the ordinary
+ * request's page leg.  They must not participate in the ordinary
  * merge -- context children are spliced after their parent, uncounted
- * (#526), not sorted/limited as rows. */
+ * (#526), not sorted/limited as rows (hm_leg_extract_context). */
 static struct HistoryMessage *extract_fed_context(struct FedRequest *req)
 {
-  struct HistoryMessage **pp = &req->fed_msgs;
-  struct HistoryMessage *ctx_head = NULL, *ctx_tail = NULL;
-
-  while (*pp) {
-    struct HistoryMessage *m = *pp;
-    if (m->is_context && m->ctx_parent[0]) {
-      *pp = m->next;
-      m->next = NULL;
-      if (ctx_tail)
-        ctx_tail->next = m;
-      else
-        ctx_head = m;
-      ctx_tail = m;
-      req->fed_count--;
-    } else
-      pp = &m->next;
-  }
-  return ctx_head;
+  return hm_leg_extract_context(&req->leg);
 }
 
-static int message_exists(struct HistoryMessage *list, struct HistoryMessage *check);
-
-/** Splice federated context children into a merged result list after
- * their parents (after any locally-attached context run).  Ownership
- * of ctx_list transfers here: spliced nodes join \a merged, children
- * whose parent is absent or already present (local copy attached by
- * history_attach_context) are freed. */
-static void splice_fed_context(struct HistoryMessage *merged,
-                               struct HistoryMessage *ctx_list)
+/** Keep the target of every REDACT the peers sent -- rows, page-leg
+ * context, children -- in the request's side set, before the merge (W5
+ * Task 15 fix round 2, I-B): the merge's limit (an AFTER page keeps the
+ * oldest rows, an AROUND page is cut on its reference) can cut a peer's
+ * REDACT row while the older row it names stays on the page.  Within the
+ * side set's bound; past it the page fails closed (fed_close_page). */
+static void fed_seed_side(struct FedRequest *req, const struct HistoryMessage *fed_ctx)
 {
-  struct HistoryMessage *ctx = ctx_list;
-
-  while (ctx) {
-    struct HistoryMessage *next_ctx = ctx->next;
-    struct HistoryMessage *parent = NULL, *m;
-
-    ctx->next = NULL;
-
-    if (!message_exists(merged, ctx)) {
-      for (m = merged; m; m = m->next) {
-        if (!m->is_context && strcmp(m->msgid, ctx->ctx_parent) == 0) {
-          parent = m;
-          break;
-        }
-      }
-    }
-
-    if (parent) {
-      /* Insert after the parent's existing context run */
-      struct HistoryMessage *ins = parent;
-      while (ins->next && ins->next->is_context)
-        ins = ins->next;
-      ctx->next = ins->next;
-      ins->next = ctx;
-    } else {
-      history_free_messages(ctx);
-    }
-    ctx = next_ctx;
-  }
+  hm_idset_note_list(&req->leg.side, req->leg.msgs);
+  hm_idset_note_list(&req->leg.side, fed_ctx);
+  hm_idset_note_list(&req->leg.side, req->k_msgs);
 }
 
-/** Check if message already exists in a list (by msgid) */
-static int message_exists(struct HistoryMessage *list, struct HistoryMessage *check)
+/** A REDACT this request could not keep -- its side set full, or lost
+ * before it was read with no declaration to name its target
+ * (fed_row_lost) -- may name any row of the page, a local one included (a
+ * children-leg REDACT always names one; a peer row's local copy is the one
+ * the merge keeps; a context-only page is all local rows): every row of
+ * the finished page a REDACT could name is withheld (hm_leg_close_page;
+ * W5 Task 15 fix rounds 1 and 2).  Never partial: as every other
+ * fail-closed hide (an unreadable child, a lookup that cannot tell). */
+static void fed_close_page(struct FedRequest *req, struct HistoryMessage **page)
 {
-  struct HistoryMessage *m;
-  const char *check_content = check->dyn_content ? check->dyn_content : check->content;
+  int n = hm_leg_close_page(&req->leg, page);
 
-  for (m = list; m; m = m->next) {
-    /* Exact msgid match */
-    if (strcmp(m->msgid, check->msgid) == 0)
+  if (req->leg.side.lost)
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "chathistory %s: request %s lost a REDACT it could not keep; "
+              "%d row(s) of the page withheld (fail closed)",
+              req->target, req->reqid, n);
+}
+
+/** Take a declaration out of the children leg's table (W5 Task 15 fix
+ * round 2): @a msgid's, its parent copied to @a parent.
+ * @return 1 when it was declared, else 0. */
+static int fed_k_forget_decl(struct FedRequest *req, const char *msgid,
+                             char *parent, size_t plen)
+{
+  int i;
+
+  for (i = 0; i < req->k_decl_count; i++) {
+    if (strcmp(req->k_decl[i].child, msgid) == 0) {
+      ircd_strncpy(parent, req->k_decl[i].parent, plen);
+      req->k_decl[i] = req->k_decl[--req->k_decl_count];
       return 1;
-    /* Semantic duplicate: same timestamp + sender + type + content.
-     * Catches the same message stored on different servers with
-     * different msgids (e.g. Bj-* on hub vs AC-* on leaf). */
-    if (m->type == check->type
-        && strcmp(m->timestamp, check->timestamp) == 0
-        && strcmp(m->sender, check->sender) == 0) {
-      const char *m_content = m->dyn_content ? m->dyn_content : m->content;
-      if (strcmp(m_content, check_content) == 0)
-        return 1;
     }
   }
   return 0;
 }
 
-/** Merge and deduplicate two message lists, sort by timestamp */
-static struct HistoryMessage *merge_messages(struct HistoryMessage *list1,
-                                              struct HistoryMessage *list2,
-                                              int limit, int keep_oldest)
+/** A peer's row this request could not take before reading its content
+ * (W5 Task 15 fix rounds 1 and 2): a CH B whose first line found no
+ * reassembly slot (MAX_PENDING_CHUNKS), a CH B or CH Z that would not
+ * decode, a CH Z with no zstd here.  @a type is the type its line carried.
+ * A REDACT row can come this way: its content is "<msgid> :<reason>", and
+ * a long or encoded reason makes send_ch_response use CH B, a compressed
+ * record CH Z.
+ *   - A declared REDACT (CH C, on either leg) still names its target: its
+ *     declaration's parent goes into the side set, and the page hides it.
+ *   - An undeclared REDACT names a target this request cannot know: the
+ *     page fails closed (req->leg.side.lost; fed_close_page).
+ *   - A row lost from the page leg that its CH C did not declare context
+ *     is a row lost: the page is cut (partial).  Lost context -- declared,
+ *     or on the children leg -- is never partial. */
+static void fed_row_lost(struct FedRequest *req, int k_leg, const char *msgid,
+                         int type)
 {
-  struct HistoryMessage *result = NULL, *tail = NULL;
-  int count = 0;
+  char parent[HISTORY_MSGID_LEN] = "";
+  int declared;
 
-  /* Merge-sort both lists by timestamp (both are already chronological).
-   * Collect ALL unique messages first, then truncate to keep the N most
-   * recent. The old code greedily filled from list1 first, which meant
-   * stale local messages (e.g. typing indicators) could crowd out newer
-   * federated messages. */
+  if (k_leg)
+    declared = fed_k_forget_decl(req, msgid, parent, sizeof(parent));
+  else
+    declared = hm_leg_forget_decl(&req->leg, msgid, parent, sizeof(parent));
+  if (type == HISTORY_REDACT) {
+    if (declared && parent[0])
+      hm_idset_add(&req->leg.side, parent);
+    else
+      req->leg.side.lost = 1;
+  }
+  if (!k_leg && !declared)
+    req->cut = 1;
+  log_write(LS_SYSTEM, L_NOTICE, 0,
+            "chathistory %s: request %s lost a peer's row %s (type %d) before "
+            "reading it%s", req->target, req->reqid, msgid, type,
+            type != HISTORY_REDACT ? ""
+            : req->leg.side.lost ? ": the page fails closed"
+            : ": its declared target is still hidden");
+}
 
-  /* Step 1: Merge both lists into one sorted list (no limit yet) */
-  struct HistoryMessage *p1 = list1, *p2 = list2;
-  while (p1 || p2) {
-    struct HistoryMessage *pick;
-    if (!p1) {
-      pick = p2; p2 = p2->next;
-    } else if (!p2) {
-      pick = p1; p1 = p1->next;
-    } else {
-      /* Same-millisecond rows from two legs must land in store-key
-       * order (msgid), or the client's next exact AFTER seek steps past
-       * the sibling the merge emitted first (re-review R10). */
-      int c = strcmp(p1->timestamp, p2->timestamp);
-      if (c == 0)
-        c = strcmp(p1->msgid, p2->msgid);
-      if (c <= 0) {
-        pick = p1; p1 = p1->next;
-      } else {
-        pick = p2; p2 = p2->next;
-      }
-    }
+/** The rows the peers sent as rows of their own pages, for a page
+ * federated for its context only (FED_WHY_CONTEXT; their declared context
+ * is already out, extract_fed_context).  @a rows is the local page.
+ *   - A duplicate of a local row is not added; the local row takes its
+ *     client-only tags when it has none (hm_merge's rule: a local row
+ *     stored before relays kept them, W5 Task 2).
+ *   - A reaction or REDACT of a local row moves out of req->leg.msgs onto
+ *     the end of @a ctx_list, marked as that row's context child: a peer
+ *     whose page reaches past ours (it lacks some of our rows) holds such
+ *     a child as a row, not behind a CH C.
+ *   - Any other row is not on the page.  One strictly between the oldest
+ *     and the newest local row should not exist -- the page's own span
+ *     was received here -- so the page is counted (STATS "window
+ *     misses") and logged: a sign that a receive window claimed what this
+ *     server did not receive.  Not when the peers' walks were wider than
+ *     this page's (req->peer_walk_wider: strict presence, a requester with
+ *     no account), nor is it proof: a peer's presence records, replicated
+ *     by observation, can differ from this server's.
+ * The rows left in req->leg.msgs are freed with the request.
+ * @return The extended context list (hm_splice_context takes it). */
+static struct HistoryMessage *context_only_peer_rows(struct FedRequest *req,
+                                                     struct HistoryMessage *rows,
+                                                     struct HistoryMessage *ctx_list)
+{
+  struct HistoryMessage **pp = &req->leg.msgs, *tail = ctx_list, *r;
+  struct HistoryMessage *first_miss = NULL;
+  uint64_t oldest = 0, newest = 0;
+  int misses = 0;
 
-    /* Deduplicate by msgid */
-    if (message_exists(result, pick))
+  while (tail && tail->next)
+    tail = tail->next;
+  for (r = rows; r; r = r->next) {
+    uint64_t t = history_parse_ms(r->timestamp);
+    if (!oldest || t < oldest)
+      oldest = t;
+    if (t > newest)
+      newest = t;
+  }
+  while (*pp) {
+    struct HistoryMessage *m = *pp;
+    char parent[HISTORY_MSGID_LEN];
+    uint64_t t;
+
+    if ((r = hm_find_dup(rows, m))) {
+      if (!r->client_tags[0] && m->client_tags[0])
+        ircd_strncpy(r->client_tags, m->client_tags, sizeof(r->client_tags));
+      pp = &m->next;
       continue;
-
-    struct HistoryMessage *copy = (struct HistoryMessage *)MyCalloc(1, sizeof(*copy));
-    memcpy(copy, pick, sizeof(*copy));
-    copy->next = NULL;
-    /* Ownership of the heap content moves to the copy: the merged list
-     * is handed to the replay engine, which frees it with
-     * history_free_messages, and the source lists are freed by
-     * free_fed_request afterwards.  Leaving both pointing at the same
-     * raw_content/dyn_content was a double free on every federated page
-     * with a compressed (>256 B) or multiline local row (2026-09-06). */
-    pick->raw_content = NULL;
-    pick->raw_content_len = 0;
-    pick->dyn_content = NULL;
-    pick->dyn_content_len = 0;
-    if (!result) {
-      result = tail = copy;
-    } else {
-      tail->next = copy;
-      tail = copy;
     }
-    count++;
-  }
-
-  /* Step 2: trim to `limit`.  Direction matters: LATEST/BEFORE and a
-   * descending BETWEEN keep the NEWEST `limit` (drop from the front);
-   * AFTER and an ascending BETWEEN keep the OLDEST `limit` (drop from
-   * the tail) -- keeping the newest for a forward query dropped the
-   * rows right after the anchor, so the client's next AFTER started
-   * past them (audit 2026-09-06 #9).  AROUND keeps newest (rare over
-   * federation; centring would need the ref position). */
-  if (count > limit && result) {
-    if (keep_oldest) {
-      struct HistoryMessage *m = result;
-      int i = 1;
-      while (m && i < limit) { m = m->next; i++; }
-      if (m && m->next) {
-        struct HistoryMessage *drop = m->next;
+    if (hm_context_parent(m, parent, sizeof(parent))) {
+      for (r = rows; r; r = r->next)
+        if (!r->is_context && strcmp(r->msgid, parent) == 0)
+          break;
+      if (r) {
+        *pp = m->next;
         m->next = NULL;
-        history_free_messages(drop);
-      }
-    } else {
-      while (count > limit && result) {
-        struct HistoryMessage *old = result;
-        result = result->next;
-        old->next = NULL;
-        history_free_messages(old);
-        count--;
+        m->is_context = 1;
+        ircd_strncpy(m->ctx_parent, parent, sizeof(m->ctx_parent));
+        if (tail)
+          tail->next = m;
+        else
+          ctx_list = m;
+        tail = m;
+        req->leg.rows--;
+        continue;
       }
     }
+    t = history_parse_ms(m->timestamp);
+    if (oldest < t && t < newest) {
+      if (!misses++)
+        first_miss = m;
+    }
+    pp = &m->next;
   }
-
-  return result;
+  if (misses && !req->peer_walk_wider) {
+    fed_window_misses++;
+    log_write(LS_SYSTEM, L_DEBUG, 0,
+              "chathistory: %s: a page fanned out for its context only got "
+              "%d row(s) inside its own span that this store lacks (first "
+              "%s at %s): a receive window may have claimed what was not "
+              "received",
+              req->target, misses, first_miss->msgid, first_miss->timestamp);
+  }
+  return ctx_list;
 }
 
 /** Send federation results to client (does NOT free the request)
@@ -4866,7 +6154,7 @@ static void send_fed_response(struct FedRequest *req)
 {
   struct HistoryMessage *merged;
   struct Client *client;
-  int total;
+  int total, flags;
 
   if (!req || req->response_sent)
     return;
@@ -4886,7 +6174,56 @@ static void send_fed_response(struct FedRequest *req)
   {
     struct HistoryMessage *fed_ctx = extract_fed_context(req);
 
-    merged = merge_messages(req->local_msgs, req->fed_msgs, req->limit, req->keep_oldest);
+    /* Every REDACT the peers sent keeps its target past the merge's cut
+     * (I-B). */
+    fed_seed_side(req, fed_ctx);
+
+    if (req->context_only) {
+      /* Federated for the rows' context only: the page's own span was
+       * received here and no absence overlaps it, so the local rows are
+       * complete for it and ARE the page -- a peer's wider page (an AROUND
+       * centred where it lacks our rows, an AFTER that runs on past them)
+       * must not move or trim it.  The peers add context to those rows: the
+       * children they declared (CH C) and any row of theirs that is a
+       * child of ours; a duplicate of ours lends it its client-only tags
+       * (context_only_peer_rows).  The local list goes to the replay engine
+       * whole; it leaves the request so free_fed_request does not free it
+       * too. */
+      merged = req->local_msgs;
+      req->local_msgs = NULL;
+      fed_ctx = context_only_peer_rows(req, merged, fed_ctx);
+    } else {
+      /* Once a CH C was lost to a full table (and only then), a peer row
+       * with no declaration whose own parent is a row of the page is
+       * context, not a row (W5 Task 15, F-3's fallback): one whose parent
+       * arrived after it, from another responder (add_fed_message took the
+       * rest).  A child whose parent the merge drops is freed by the
+       * splice. */
+      hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
+      if (req->around) {
+        /* Merged uncut, then centred on the reference (hm_trim_around frees
+         * the rows it cuts, which are the merge's own copies). */
+        merged = hm_trim_around(hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0),
+                                req->limit, req->around_ms, req->around_msgid);
+      } else
+        merged = hm_merge(req->local_msgs, req->leg.msgs, req->limit, req->keep_oldest);
+    }
+
+    /* The children leg's (CH Q K, W5 Task 14) go after the page leg's
+     * context: the children of local rows a peer holds and this store
+     * lacks.  They are never counted (total is counted before them) and
+     * spliced like the rest, so a child already on the page -- attached
+     * locally, brought by the page leg, or a row of the merge -- appears
+     * once (hm_splice_context's hm_find_dup), and one whose parent the
+     * merge dropped is freed. */
+    if (req->k_msgs) {
+      struct HistoryMessage **tp = &fed_ctx;
+      while (*tp)
+        tp = &(*tp)->next;
+      *tp = req->k_msgs;
+      req->k_msgs = NULL;
+      req->k_count = 0;
+    }
 
     /* Count total */
     total = 0;
@@ -4897,19 +6234,28 @@ static void send_fed_response(struct FedRequest *req)
      * then splice the remote-only children (dedup against the local
      * attach by msgid). */
     history_attach_context(req->target, merged);
-    splice_fed_context(merged, fed_ctx);
+    hm_splice_context(merged, fed_ctx);
+    /* A REDACT lost with its target unknown: the page fails closed. */
+    fed_close_page(req, &merged);
   }
   /* Async replay — ownership of merged list transfers to ReplayState.
    * Completeness judged on the PRE-filter merged total (see the
    * query_count note in the subcommand handlers). */
   /* Partial = a responder was cut (timeout/SQUIT/aggregate cap) or a
-   * known store was away over the span (chathistory-partial). */
-  total = presence_filter_and_replay(client, req->target, &merged, total,
-                                     req->ops_override, req->label,
-                                     ((total < req->limit && !req->fed_truncated
-                                       && !req->local_incomplete) ? REPLAY_COMPLETE : 0)
-                                     | ((req->cut || req->partial) ? REPLAY_PARTIAL : 0),
-                                     req->requested);
+   * known store was away over the span (chathistory-partial).  A page
+   * federated for its context only is as complete as its local walk: a
+   * lost responder or a store away costs it context, never a row, and that
+   * is not partial (user decision 2026-11-08 15:08). */
+  if (req->context_only)
+    flags = req->local_incomplete ? 0 : REPLAY_COMPLETE;
+  else
+    flags = ((total < req->limit && !req->fed_truncated
+              && !req->local_incomplete) ? REPLAY_COMPLETE : 0)
+            | ((req->cut || req->partial) ? REPLAY_PARTIAL : 0);
+  total = presence_filter_and_replay_mask(client, req->target, &merged, total,
+                                          req->ops_override, req->label, flags,
+                                          req->requested, &req->leg.side,
+                                          req->type_mask);
 }
 
 /** Complete a federation request - sends response and triggers cleanup.
@@ -4964,6 +6310,10 @@ static void fed_timeout_callback(struct Event *ev)
       req->fed_truncated = 1;
       req->cut = 1;   /* a responder never answered: partial */
     }
+    /* A children-leg store that never answered (W5 Task 14) costs the page
+     * context only: counted, never partial. */
+    if (req->k_pending > 0)
+      fed_children_unanswered += (unsigned long)req->k_pending;
     complete_fed_request(req);
     break;
 
@@ -5075,9 +6425,10 @@ static int count_storage_servers(const char *target, time_t query_time)
  * Only queries servers that have advertised chathistory storage (CH A S)
  * and whose retention window covers the query timeframe.
  */
-/** Resolve a client reference (ISO timestamp, msgid, or *) to a Unix
- * "sec.mmm" string for BETWEEN direction comparison; empty on failure. */
-static void fed_ref_to_unix(const char *ref, char *out, size_t n)
+/** Resolve a client reference (ISO timestamp, msgid, or *) on @a target's
+ * store key to a Unix "sec.mmm" string for BETWEEN direction comparison;
+ * empty on failure. */
+static void fed_ref_to_unix(const char *target, const char *ref, char *out, size_t n)
 {
   enum HistoryRefType t;
   const char *v;
@@ -5088,48 +6439,119 @@ static void fed_ref_to_unix(const char *ref, char *out, size_t n)
     if (history_iso_to_unix(v, out, n) != 0)
       ircd_strncpy(out, v, n - 1), out[n-1] = '\0';
   } else if (t == HISTORY_REF_MSGID) {
-    if (history_msgid_to_timestamp(v, out) != 0)
+    if (history_msgid_ref_timestamp(target, v, out) < 0)
       out[0] = '\0';
   }
   /* HISTORY_REF_NONE ("*"): leave empty -> no direction preference. */
 }
 
-static struct FedRequest *start_fed_query(struct Client *sptr, const char *target,
-                                           const char *requested,
-                                           const char *subcmd, const char *ref,
-                                           int limit,
-                                           struct HistoryMessage *local_msgs,
-                                           int local_count, int ops_override,
-                                           const char *ref2, int local_complete)
+/** hm_children_wanted's test for a channel page's row (W5 Task 14): was
+ * [@a ms, now], widened to whole seconds, received here and clear of every
+ * storage peer's absence?  The page's own context check (federation_wanted),
+ * applied per row; @a ctx is the channel name. */
+static int fed_ctx_received(uint64_t ms, void *ctx)
+{
+  int partial = 0;
+  return channel_range_check((const char *)ctx, (time_t)(ms / 1000ULL), 0,
+                             &partial) == FED_WHY_NONE;
+}
+
+/** Is @a si's ad a store a children request may go to: it advertised
+ * storage with K, and it is a linked, non-U-lined server other than us
+ * (every skip the page loop applies, except retention: a child's time is
+ * not its parent's, so a short-retention store can hold a recent reaction
+ * to an old row; W5 Task 14). */
+static struct Client *children_store(int si)
+{
+  struct ChathistoryAd *ad = server_ads[si];
+  struct Client *server;
+  char yxx[4];
+
+  if (!ad || !ad->has_advertisement || !ad->is_storage_server
+      || !(ad->features & CH_AD_CHILDREN))
+    return NULL;
+  server = FindNServer(inttobase64(yxx, si, 2));
+  if (!server || server == &me || is_ulined_server(server))
+    return NULL;
+  return server;
+}
+
+/** Send one store the children request (CH Q K, W5 Task 14): @a ids packed
+ * into lines of at most @a room bytes of list, '+' on every line but the
+ * last ('*').  Every id fits a line (start_fed_query dropped any that
+ * could not).
+ * @return the lines sent. */
+static int send_children_request(struct Client *server, const char *dest_yxx,
+                                 const char *target, const char *kreqid,
+                                 char token, const char *client_yxx,
+                                 unsigned int mask, const char *const *ids,
+                                 int n, size_t room)
+{
+  char list[BUFSIZE];
+  int from = 0, lines = 0;
+
+  while (from < n) {
+    int got = hm_pack_ids(ids, n, from, room, list, sizeof(list));
+    if (got <= 0)
+      break;   /* not reached: every id fits */
+    from += got;
+    sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s K %c %d %s %s * %c%s %x :%s",
+                  target, from < n ? '+' : '*', FED_CHILDREN_MAX, kreqid, dest_yxx,
+                  token, client_yxx, mask, list);
+    lines++;
+  }
+  return lines;
+}
+
+/** start_fed_query, and the bouncer catch-up's channel leg (W5 Push F, I-2)
+ * with @a own_label 0: a leg started while the client's command is still
+ * being processed (an alias attach at registration) must not take that
+ * command's label nor suppress its acknowledgement -- its rows go to the
+ * catch-up's batches, never to a labeled response. */
+static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *target,
+                                              const char *requested,
+                                              const char *subcmd, const char *ref,
+                                              int limit,
+                                              struct HistoryMessage *local_msgs,
+                                              int local_count, int ops_override,
+                                              const char *ref2, int local_complete,
+                                              int own_label)
 {
   struct FedRequest *req;
 
   fed_start_capacity_miss = 0;
+  fed_start_unasked = 0;
   char reqid[32];
-  char s2s_ref[64];
-  char s2s_ref2[64];
+  char s2s_ref[HISTORY_MSGID_LEN + 8];    /* msgid=<id> */
+  char s2s_ref2[HISTORY_MSGID_LEN + 8];
   char s2s_subcmd;
   int i, server_count;
+  const char **kids = NULL;   /* the children request's msgids (W5 Task 14) */
+  int k_n = 0, k_stores = 0, pages_sent = 0, label_responded;
   time_t query_time = 0;
   enum HistoryRefType ref_type;
   const char *ref_value;
 
-  /* Check if federation is enabled */
-  if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
+  /* Check if federation is enabled.  Off while a storage peer is linked:
+   * that peer may hold what the page lacks and is not asked -- the page is
+   * not complete (fed_start_unasked; W5 Push F, I-1). */
+  if (!feature_bool(FEAT_CHATHISTORY_FEDERATION)) {
+    fed_start_unasked = count_storage_servers(target, 0) > 0;
     return NULL;
+  }
 
   /* Convert to efficient S2S format */
   s2s_subcmd = subcmd_to_s2s(subcmd);
   if (s2s_subcmd == '?')
     return NULL;  /* Unknown subcmd */
 
-  if (!ref_to_s2s(ref, s2s_ref, sizeof(s2s_ref)))
+  if (!chathistory_ref_to_s2s(ref, s2s_ref, sizeof(s2s_ref)))
     return NULL;  /* Invalid reference */
 
   /* Optional second reference (BETWEEN/W): empty when absent. */
   s2s_ref2[0] = '\0';
   if (ref2 && ref2[0]) {
-    if (!ref_to_s2s(ref2, s2s_ref2, sizeof(s2s_ref2)))
+    if (!chathistory_ref_to_s2s(ref2, s2s_ref2, sizeof(s2s_ref2)))
       return NULL;  /* Invalid second reference */
   }
 
@@ -5158,8 +6580,36 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
    * Layer 1: Also filters by channel advertisements if present.
    */
   server_count = count_storage_servers(target, query_time);
-  if (server_count == 0)
+
+  /* The children request (W5 Task 14): the page's own rows whose children
+   * a peer may hold and this store lacks -- those whose context range
+   * [row, now] was not received here (hm_children_wanted, newest first,
+   * the first rejection taking every older row).  A store that never held
+   * such a row still answers for it: its reply index is keyed by the
+   * parent's msgid.  Asked of every K-capable store, whatever the page's
+   * retention filter, so a request starts for it alone when no store
+   * covers the page.  Channel pages only. */
+  if (local_count > 0 && local_msgs && IsChannelName(target)
+      && feature_bool(FEAT_CHATHISTORY_FED_CHILDREN)) {
+    int si, rows = 0;
+    struct HistoryMessage *m;
+
+    for (si = 0; si < MAX_AD_SERVERS; si++)
+      if (children_store(si))
+        k_stores++;
+    for (m = local_msgs; m; m = m->next)
+      rows++;
+    if (k_stores > 0 && rows > 0) {
+      kids = (const char **)MyMalloc((size_t)rows * sizeof(*kids));
+      k_n = hm_children_wanted(local_msgs, fed_ctx_received, (void *)target,
+                               kids, rows);
+    }
+  }
+  if (server_count == 0 && k_n == 0) {
+    if (kids)
+      MyFree(kids);
     return NULL;  /* No storage servers to query */
+  }
 
   /* Find empty slot */
   for (i = 0; i < MAX_FED_REQUESTS; i++) {
@@ -5167,7 +6617,11 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
       break;
   }
   if (i >= MAX_FED_REQUESTS) {
-    fed_start_capacity_miss = 1;   /* callers: the page is not complete */
+    /* callers: the page is not complete -- unless only children were to be
+     * asked (no store covers the page): a context gap is never partial */
+    fed_start_capacity_miss = server_count > 0;
+    if (kids)
+      MyFree(kids);
     return NULL;  /* No room */
   }
 
@@ -5186,8 +6640,8 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = local_msgs;
   req->local_count = local_count;
-  req->fed_msgs = NULL;
-  req->fed_count = 0;
+  req->type_mask = requester_type_mask(sptr);   /* as the local walk read */
+  req->leg.derive = 1;   /* a page: F-3's fallback may apply */
   req->servers_pending = server_count;
   req->start_time = CurrentTime;
   req->limit = limit;
@@ -5205,24 +6659,51 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
     enum HistoryRefType t1, t2;
     const char *v1, *v2;
     int desc = -1;
-    if (parse_s2s_reference(ref, &t1, &v1) == 0
-        && parse_s2s_reference(ref2, &t2, &v2) == 0)
+    if (chathistory_parse_s2s_ref(ref, &t1, &v1) == 0
+        && chathistory_parse_s2s_ref(ref2, &t2, &v2) == 0)
       desc = history_between_descending(target, t1, v1, t2, v2);
     if (desc >= 0) {
       req->keep_oldest = !desc;
     } else {
       char u1[HISTORY_TIMESTAMP_LEN], u2[HISTORY_TIMESTAMP_LEN];
-      fed_ref_to_unix(ref, u1, sizeof(u1));
-      fed_ref_to_unix(ref2, u2, sizeof(u2));
+      fed_ref_to_unix(target, ref, u1, sizeof(u1));
+      fed_ref_to_unix(target, ref2, u2, sizeof(u2));
       req->keep_oldest = (u1[0] && u2[0] && strcmp(u1, u2) <= 0) ? 1 : 0;
     }
   } else {
     req->keep_oldest = 0;
   }
+  /* An AROUND page is merged uncut and then centred on its reference, as a
+   * local AROUND page is (hm_trim_around).  The handler already resolved a
+   * msgid reference here (fail_unknown_msgid); one that does not resolve
+   * now keeps the newest-limit trim. */
+  if (s2s_subcmd == 'R' && parse_reference(ref, &ref_type, &ref_value) == 0
+      && ref_value) {
+    char ts[HISTORY_TIMESTAMP_LEN];
+    if (ref_type == HISTORY_REF_MSGID
+        && history_msgid_ref_timestamp(target, ref_value, ts) >= 0) {
+      req->around_ms = history_parse_ms(ts);
+      ircd_strncpy(req->around_msgid, ref_value, sizeof(req->around_msgid));
+    } else if (ref_type == HISTORY_REF_TIMESTAMP) {
+      if (history_iso_to_unix(ref_value, ts, sizeof(ts)) != 0)
+        ircd_strncpy(ts, ref_value, sizeof(ts));
+      req->around_ms = history_parse_ms(ts);
+    }
+    req->around = req->around_ms != 0;   /* 0: unparseable */
+  }
+  /* Strict presence filters this page's walk for any requester, but a
+   * responder filters its own only by ACCOUNT presence (a session anchor
+   * lives here alone): with no account the peers' pages are wider, and a
+   * row of theirs this page lacks is no sign of a wrong window
+   * (context_only_peer_rows). */
+  req->peer_walk_wider = feature_bool(FEAT_CHATHISTORY_STRICT_PRESENCE)
+                         && !(IsAccount(sptr) && cli_user(sptr)
+                              && cli_user(sptr)->account[0]);
 
   /* Save label for async response delivery */
   req->label[0] = '\0';
-  if (cli_label(sptr)[0]) {
+  label_responded = cli_label_responded(sptr);
+  if (own_label && cli_label(sptr)[0]) {
     ircd_strncpy(req->label, cli_label(sptr), sizeof(req->label));
     cli_label_responded(sptr) = 1;  /* Suppress generic ACK */
   }
@@ -5239,10 +6720,37 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
    * Uses dest_numeric for multi-hop routing — intermediates forward
    * without processing, only the destination processes the query.
    *
-   * CH Q <target> <subcmd:1char> <ref:T/M prefix> <limit> <reqid> <dest_numeric>
+   * CH Q <target> <subcmd:1char> <ref: ts, msgid=<id> or *> <limit> <reqid> <dest_numeric>
    */
   {
     int si;
+    unsigned int mask = req->type_mask;
+    char token = ops_override ? 'F' : 'P';
+    char kreqid[sizeof(req->reqid) + 1] = "";
+    size_t room = 0;
+
+    /* The children request's lines: the fixed part measured once (every
+     * destination is two characters), the list in what is left of the 510
+     * a P10 line may carry, 4 bytes spare (send_ch_response's margin).  An
+     * id that could not fit a line alone is dropped (none can: a msgid is
+     * at most 63 bytes, the room at least ~245). */
+    if (k_n > 0) {
+      char fixed[BUFSIZE];
+      int j, kept = 0;
+      size_t flen;
+
+      ircd_snprintf(0, kreqid, sizeof(kreqid), "%sK", reqid);
+      ircd_snprintf(0, fixed, sizeof(fixed), "Q %s K * %d %s AA * %c%s %x",
+                    target, FED_CHILDREN_MAX, kreqid, token, req->client_yxx, mask);
+      flen = strlen(fixed);
+      room = (6 /* "<YY> CH " */ + flen + 2 /* " :" */ + 4 < 510)
+             ? 510 - 6 - flen - 2 - 4 : 0;
+      for (j = 0; j < k_n; j++)
+        if (strlen(kids[j]) <= room)
+          kids[kept++] = kids[j];
+      k_n = kept;
+    }
+
     for (si = 0; si < MAX_AD_SERVERS; si++) {
       struct ChathistoryAd *ad = server_ads[si];
       struct Client *server;
@@ -5259,44 +6767,96 @@ static struct FedRequest *start_fed_query(struct Client *sptr, const char *targe
       if (is_ulined_server(server))
         continue;
 
-      if (query_time != 0 && !server_retention_covers(server, query_time))
-        continue;
+      /* The page query, to a store whose retention covers the page. */
+      if (query_time == 0 || server_retention_covers(server, query_time)) {
+        /* Layer 1 channel-list filter intentionally NOT applied here —
+         * see the matching rationale in count_storage_servers(): CH A F
+         * is burst-time only and silently breaks federation for any
+         * channel created post-burst.  Keep this loop in sync with the
+         * counter; the bloom-filter design at
+         * .claude/plans/federation-dedup-s2s-msgid.md will revive a
+         * principled per-target filter when it lands. */
+        /* Trailing requester token (presence-aware paging on the
+         * responder): P<yxx> = filter to the requester's presence,
+         * F<yxx> = the requester asked for ":full" (the responder applies
+         * has_ops_override itself).  ref2 is "*" when absent so the token
+         * keeps its slot; older responders ignore both. */
+        /* Trailing type mask (hex): the row types the requester can
+         * receive, so the responder skips the rest INSIDE its walk and
+         * its limit+1 probe counts VISIBLE rows.  0 = all types.  Older
+         * responders ignore the extra param (audit #8). */
+        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x",
+                      target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
+                      s2s_ref2[0] ? s2s_ref2 : "*",
+                      token, req->client_yxx, mask);
+        pages_sent++;
+      }
 
-      /* Layer 1 channel-list filter intentionally NOT applied here —
-       * see the matching rationale in count_storage_servers(): CH A F
-       * is burst-time only and silently breaks federation for any
-       * channel created post-burst.  Keep this loop in sync with the
-       * counter; the bloom-filter design at
-       * .claude/plans/federation-dedup-s2s-msgid.md will revive a
-       * principled per-target filter when it lands. */
-      /* Trailing requester token (presence-aware paging on the
-       * responder): P<yxx> = filter to the requester's presence,
-       * F<yxx> = the requester asked for ":full" (the responder applies
-       * has_ops_override itself).  ref2 is "*" when absent so the token
-       * keeps its slot; older responders ignore both. */
-      /* Trailing type mask (hex): the row types the requester can
-       * receive, so the responder skips the rest INSIDE its walk and
-       * its limit+1 probe counts VISIBLE rows.  0 = all types.  Older
-       * responders ignore the extra param (audit #8). */
-      sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x",
-                    target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
-                    s2s_ref2[0] ? s2s_ref2 : "*",
-                    ops_override ? 'F' : 'P', req->client_yxx,
-                    requester_type_mask(sptr));
+      /* Then the children request (W5 Task 14), to every K-capable store
+       * whatever the page's retention filter (children_store).  On its own
+       * reply leg, <reqid>K. */
+      if (k_n > 0 && children_store(si) == server) {
+        fed_children_lines += send_children_request(server, dest_yxx, target, kreqid,
+                                                     token, req->client_yxx, mask,
+                                                     kids, k_n, room);
+        req->k_pending++;
+        fed_children_asked++;
+      }
     }
   }
 
+  /* The msgids asked about, kept to check each child's parent against
+   * (fed_k_listed; fix round 1). */
+  if (req->k_pending > 0 && k_n > 0) {
+    int j;
+    req->k_ids = MyMalloc((size_t)k_n * sizeof(req->k_ids[0]));
+    for (j = 0; j < k_n; j++)
+      ircd_strncpy(req->k_ids[j], kids[j], sizeof(req->k_ids[0]));
+    qsort(req->k_ids, (size_t)k_n, sizeof(req->k_ids[0]), fed_k_id_cmp);
+    req->k_id_count = k_n;
+  }
+  if (kids)
+    MyFree(kids);
+
+  /* Nothing went out (fix round 1: the counts above and the loop apply
+   * the same skips, so this should not happen): no reply will come, and
+   * waiting for the timeout would only delay the page.  Give the rows back
+   * and answer locally.  A store that was counted but not asked is a page
+   * that is not complete, as for a missing slot. */
+  if (pages_sent == 0 && req->k_pending <= 0) {
+    fed_start_capacity_miss = server_count > 0;
+    req->local_msgs = NULL;   /* the caller keeps them and answers with them */
+    cli_label_responded(sptr) = label_responded;
+    req->timer_active = 0;
+    timer_del(&req->timer);   /* ET_DESTROY frees the request */
+    return NULL;
+  }
+
   return req;
+}
+
+static struct FedRequest *start_fed_query(struct Client *sptr, const char *target,
+                                           const char *requested,
+                                           const char *subcmd, const char *ref,
+                                           int limit,
+                                           struct HistoryMessage *local_msgs,
+                                           int local_count, int ops_override,
+                                           const char *ref2, int local_complete)
+{
+  return start_fed_query_ex(sptr, target, requested, subcmd, ref, limit, local_msgs,
+                            local_count, ops_override, ref2, local_complete, 1);
 }
 
 /*
  * ============================================================================
  * Federated REDACT Support
  *
- * When a non-storing server receives a REDACT, it cannot look up the message
- * locally. Instead, it sends a CH Q X (exact msgid lookup) federation query
- * to storage servers. On completion, the callback validates authorization
- * and propagates the REDACT if permitted.
+ * When a REDACT names a message this server does not store -- it has no
+ * store, or the row never reached it (a channel message reaches only the
+ * servers with a member) -- it sends a CH Q X (exact msgid lookup)
+ * federation query to the storage servers.  On completion, the callback
+ * authorizes under the one rule (redact_authorize, redact_index.c) and
+ * shows and relays the REDACT if permitted.
  * ============================================================================
  */
 
@@ -5308,17 +6868,212 @@ struct RedactContext {
   int is_oper;                         /**< Whether requester is oper */
 };
 
-/** Completion callback for federated REDACT.
- * Runs authorization logic on the looked-up message and propagates if permitted.
+/** Answer a federated REDACT (complete_redact_fed, below, wraps it in
+ * the requester's labeled-response).
+ * The parent is the first non-context row a storage peer returned (a
+ * responder sends the row first, then its context children); it is
+ * authorized under the same rule as a row found locally, and a REDACT
+ * child of it (or a local REDACT row) makes the request an idempotent
+ * repeat.  Otherwise the REDACT is shown to the local members under its
+ * own msgid and time and relayed, and this store keeps it as a tombstone
+ * (it does not hold the message): every other store keeps its row when the
+ * relayed REDACT reaches it, and the requester never receives its own
+ * relay (W5 Task 5, R23).
  */
+static void redact_fed_answer(struct FedRequest *req, struct RedactContext *ctx,
+                              struct Client *sptr)
+{
+  struct Channel *chptr;
+  struct HistoryMessage *msg, *m;
+  struct redact_auth_in ai;
+  enum redact_auth verdict;
+  char fctx[BUFSIZE];   /* spec: <target> <msgid> */
+  char req_mask[HISTORY_SENDER_LEN];
+  const char *reason;
+  long window = 0;
+  int already = 0;
+
+  /* Look up the channel */
+  chptr = FindChannel(req->target);
+  if (!chptr) {
+    send_fail(sptr, "REDACT", "INVALID_TARGET", req->target,
+              "No such channel");
+    return;
+  }
+
+  ircd_snprintf(0, fctx, sizeof(fctx), "%s %s", req->target, ctx->msgid);
+  reason = ctx->reason[0] ? ctx->reason : NULL;
+
+  /* The parent: the first non-context row (CH C marked the children)
+   * that IS the requested message -- a row with any other msgid is not
+   * it, and authorizing against it would judge the wrong message. */
+  for (msg = req->leg.msgs; msg; msg = msg->next)
+    if (!msg->is_context && strcmp(msg->msgid, ctx->msgid) == 0)
+      break;
+  if (!msg) {
+    /* No store returned it.  When a store never answered (timeout, SQUIT,
+     * CH E U) the row may still exist there, but the redaction spec has
+     * no "unavailable" code: answer UNKNOWN_MSGID as for a row no store
+     * holds (ruling R20) and say in the log the lookup was cut. */
+    if (req->cut)
+      log_write(LS_SYSTEM, L_NOTICE, 0,
+                "REDACT %s %s by %s: federated lookup cut (a store did not answer); "
+                "answering UNKNOWN_MSGID", req->target, ctx->msgid, cli_name(sptr));
+    send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fctx, "Message not found");
+    return;
+  }
+
+  /* The one rule, as for a local row -- but never the unauthenticated
+   * mask path: the row's sender came over the wire (header_repaired). */
+  ircd_snprintf(0, req_mask, sizeof(req_mask), "%s!%s@%s",
+                cli_name(sptr), cli_user(sptr)->username,
+                cli_user(sptr)->host);
+  memset(&ai, 0, sizeof(ai));
+  ai.msg_type = msg->type;
+  ai.msg_time = (long)strtoul(msg->timestamp, NULL, 10);
+  ai.now = (long)CurrentTime;
+  ai.msg_account = msg->account;
+  ai.msg_sender = msg->sender;
+  ai.req_account = cli_user(sptr)->account;
+  ai.req_mask = req_mask;
+  ai.header_repaired = 1;
+  ai.is_oper = ctx->is_oper;
+  ai.is_chanop = ctx->is_chanop;
+  ai.chanop_others = feature_bool(FEAT_REDACT_CHANOP_OTHERS);
+  ai.window = feature_int(FEAT_REDACT_WINDOW);
+  ai.oper_window = feature_int(FEAT_REDACT_OPER_WINDOW);
+  verdict = redact_authorize(&ai, &window);
+
+  if (verdict == REDACT_AUTH_NOT_MESSAGE) {
+    send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fctx, "Not a message");
+    return;
+  }
+  if (verdict == REDACT_AUTH_EXPIRED) {
+    char wctx[BUFSIZE];   /* spec: <target> <msgid> <window> */
+    ircd_snprintf(0, wctx, sizeof(wctx), "%s %ld", fctx, window);
+    send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", wctx,
+              "Redaction window has expired");
+    return;
+  }
+  if (verdict != REDACT_AUTH_OK) {
+    send_fail(sptr, "REDACT", "REDACT_FORBIDDEN", fctx,
+              "You are not authorized to redact this message");
+    return;
+  }
+
+  /* Already redacted: a store returned a REDACT child of the row, or this
+   * server's own store holds a REDACT row for it.  A repeat is an
+   * idempotent success: the requester's echo, nothing shown to the channel,
+   * relayed or stored.  A returned child names the first REDACT event, and
+   * the echo carries its msgid and time.  The local check is the fallback
+   * for an older responder, which returns no children.  On a local miss a
+   * row here is a tombstone: an earlier REDACT of this message reached this
+   * store from elsewhere (a peer's, a catch-up row, a CH W write-forward)
+   * while the message was not here (redact_apply_row).  It answers only
+   * that one exists, so that echo carries no msgid.  An older responder's
+   * repeat with no such row is shown and relayed again, and every store
+   * skips the row it already holds. */
+  for (m = req->leg.msgs; m; m = m->next)
+    if (m->is_context && m->type == HISTORY_REDACT
+        && strcmp(m->ctx_parent, ctx->msgid) == 0)
+      break;
+  if (m) {
+    already = 1;
+    if (feature_bool(FEAT_MSGID))
+      sendcmdto_set_client_event(m->msgid, history_parse_ms(m->timestamp));
+  } else if (history_message_is_redacted(req->target, ctx->msgid) == 1)
+    already = 1;
+  if (already) {
+    redact_echo_requester(sptr, req->target, ctx->msgid, reason);
+    sendcmdto_set_client_msgid(NULL);
+    return;
+  }
+
+  /* Authorization passed: one msgid and one time for the event */
+  {
+    char redact_msgid[HISTORY_MSGID_LEN];
+    uint64_t time_ms;
+    char timestamp[32];
+    char redact_content[512];
+
+    generate_msgid(redact_msgid, sizeof(redact_msgid));
+    time_ms = history_event_time_ms(NULL);   /* the msgid's own mint time (audit #16) */
+    history_format_ms(timestamp, sizeof(timestamp), time_ms);
+    if (reason)
+      ircd_snprintf(0, redact_content, sizeof(redact_content),
+                    "%s :%s", ctx->msgid, reason);
+    else
+      ircd_snprintf(0, redact_content, sizeof(redact_content),
+                    "%s", ctx->msgid);
+
+    /* Write-forward the REDACT event to a STORE server (non-STORE only).
+     * Reason is client-supplied: sentinel-escape for the CH W payload,
+     * same as m_redact.c's forward site (missed by the 0c9d97a composer
+     * conversion). */
+    {
+      char fwd_content[sizeof(redact_content) * 2 + 1];
+      history_forward_encode(fwd_content, sizeof(fwd_content), NULL,
+                             redact_content);
+      forward_history_write(chptr, sptr, redact_msgid, timestamp,
+                            HISTORY_REDACT, fwd_content);
+    }
+
+    /* Show it to the local members under the event's msgid and time. */
+    redact_announce_local(sptr, chptr, ctx->msgid, redact_msgid, time_ms, reason);
+
+    /* Propagate to other servers (ms_redact on storage servers stores the
+     * REDACT row under this same msgid and time via the S2S tags). */
+    sendcmdto_set_s2s_tags(time_ms, redact_msgid);
+    sendcmdto_want_s2s_tags(1);
+    sendcmdto_serv_butone_v3(sptr, CMD_REDACT, sptr, "%s %s :%s",
+                          req->target, ctx->msgid, reason ? reason : "");
+    /* sendcmdto_set_s2s_tags armed the client event time too; clear it, as
+     * complete_redact_fed did before W5, or the next bare
+     * sendcmdto_set_client_msgid stamps this REDACT's time as its @time. */
+    sendcmdto_set_client_msgid(NULL);
+
+    /* This store's own row, under the same msgid and time: a tombstone, as
+     * the message is not here (a local miss) -- or beside it, should it
+     * have arrived during the lookup -- by the rule every store follows
+     * (redact_row_judge; redact_apply_row says why a tombstone).  A REDACT
+     * row that arrived during the lookup is caught by the repeat check
+     * above (history_message_is_redacted, read here at completion), which
+     * answered the request as a repeat and returned; so the judge sees
+     * APPLY or SKIP_ORPHAN, and stores nothing on SKIP_APPLIED should it
+     * see one.  Nothing in a +P channel: no message is stored there during
+     * the lookup, so the row could only be a tombstone, and +P keeps none.
+     * Nothing without a store. */
+    if (history_is_available() && !(chptr->mode.exmode & EXMODE_NOSTORAGE)) {
+      int d = redact_row_judge(chptr->chname, ctx->msgid);
+
+      if (d == RDX_ROW_APPLY || d == RDX_ROW_SKIP_ORPHAN) {
+        char sender[HISTORY_SENDER_LEN];
+        char owner[HTC_OWNER_MAX];
+
+        if (d == RDX_ROW_APPLY)
+          history_redact_message(chptr->chname, ctx->msgid);
+        ircd_snprintf(0, sender, sizeof(sender), "%s!%s@%s",
+                      cli_name(sptr), cli_user(sptr)->username,
+                      cli_user(sptr)->host);
+        history_store_message(redact_msgid, timestamp, chptr->chname, NULL,
+                              sender,
+                              cli_user(sptr)->account[0] ? cli_user(sptr)->account : "",
+                              HISTORY_REDACT, redact_content, NULL,
+                              history_owner_of(owner, sizeof(owner), sptr));
+      } else if (d == RDX_ROW_RETRY)
+        log_write(LS_SYSTEM, L_NOTICE, 0,
+                  "REDACT %s %s by %s: the store could not be read; no REDACT row stored",
+                  chptr->chname, ctx->msgid, cli_name(sptr));
+    }
+  }
+}
+
+/** Completion callback for federated REDACT: the requester still here,
+ * answer it under its saved label. */
 static void complete_redact_fed(struct FedRequest *req)
 {
   struct RedactContext *ctx;
   struct Client *sptr;
-  struct Channel *chptr;
-  struct HistoryMessage *msg;
-  time_t msg_time, window;
-  int can_redact = 0;
 
   if (!req || req->response_sent)
     return;
@@ -5329,148 +7084,35 @@ static void complete_redact_fed(struct FedRequest *req)
   if (!ctx)
     return;
 
-  /* Look up the client — may have disconnected during federation */
+  /* Look up the client -- may have disconnected during federation */
   sptr = findNUser(req->client_yxx);
-  if (!sptr)
+  if (!sptr || !MyUser(sptr) || !cli_user(sptr))
     return;
 
-  /* Look up the channel */
-  chptr = FindChannel(req->target);
-  if (!chptr) {
-    send_fail(sptr, "REDACT", "INVALID_TARGET", req->target,
-              "No such channel");
-    return;
+  /* labeled-response: the REDACT's label was saved, and its generic ACK
+   * suppressed, when the lookup started.  Answer under it -- the echo or
+   * the FAIL carries it -- and ACK when the answer sent nothing labeled
+   * (no echo-message); then clear it, as the end of a command would. */
+  if (req->label[0]) {
+    ircd_strncpy(cli_label(sptr), req->label, sizeof(cli_label(sptr)));
+    cli_label_responded(sptr) = 0;
   }
-
-  /* Check if we got a message back from federation */
-  msg = req->fed_msgs;
-  if (!msg) {
-    /* No storage server had this message */
-    {
-      char fctx[BUFSIZE];   /* spec: <target> <msgid> */
-      ircd_snprintf(0, fctx, sizeof(fctx), "%s %s", req->target, ctx->msgid);
-      send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fctx, "Message not found");
-    }
-    return;
-  }
-
-  /* Run the same authorization logic as the synchronous path in m_redact.c */
-  msg_time = (time_t)strtoul(msg->timestamp, NULL, 10);
-
-  if (ctx->is_oper) {
-    /* Opers: oper-specific window (0 = unlimited) */
-    window = (time_t)feature_int(FEAT_REDACT_OPER_WINDOW);
-    if (window > 0 && (CurrentTime - msg_time) > window) {
-      send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", ctx->msgid,
-                "Redaction window has expired");
-      return;
-    }
-    can_redact = 1;
-  } else if (msg->account[0] && cli_user(sptr)
-             && cli_user(sptr)->account[0]
-             && ircd_strcmp(msg->account, cli_user(sptr)->account) == 0) {
-    /* Authenticated owner: account match, no time window */
-    can_redact = 1;
-  } else {
-    /* Everyone else: regular time window applies */
-    window = (time_t)feature_int(FEAT_REDACT_WINDOW);
-    if (window > 0 && (CurrentTime - msg_time) > window) {
-      send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", ctx->msgid,
-                "Redaction window has expired");
-      return;
-    }
-
-    /* Chanops can redact others' messages */
-    if (ctx->is_chanop && feature_bool(FEAT_REDACT_CHANOP_OTHERS)) {
-      can_redact = 1;
-    }
-  }
-
-  if (!can_redact) {
-    send_fail(sptr, "REDACT", "REDACT_FORBIDDEN", ctx->msgid,
-              "You are not authorized to redact this message");
-    return;
-  }
-
-  /* Authorization passed — generate msgid and propagate REDACT */
-  {
-    struct Membership *member;
-    const char *reason = ctx->reason[0] ? ctx->reason : NULL;
-    char redact_msgid[HISTORY_MSGID_LEN];
-    uint64_t time_ms;
-
-    generate_msgid(redact_msgid, sizeof(redact_msgid));
-    time_ms = history_event_time_ms(NULL);   /* the msgid's own mint time (audit #16) */
-
-    /* Write-forward the REDACT event to STORE servers */
-    {
-      char timestamp[32];
-      char redact_content[512];
-
-      history_format_ms(timestamp, sizeof(timestamp), time_ms);
-
-      if (reason)
-        ircd_snprintf(0, redact_content, sizeof(redact_content),
-                      "%s :%s", ctx->msgid, reason);
-      else
-        ircd_snprintf(0, redact_content, sizeof(redact_content),
-                      "%s", ctx->msgid);
-
-      {
-        /* Reason is client-supplied: sentinel-escape for the CH W
-         * payload, same as m_redact.c's forward site (missed by the
-         * 0c9d97a composer conversion). */
-        char fwd_content[sizeof(redact_content) * 2 + 1];
-        history_forward_encode(fwd_content, sizeof(fwd_content), NULL,
-                               redact_content);
-        forward_history_write(chptr, sptr, redact_msgid, timestamp,
-                              HISTORY_REDACT, fwd_content);
-      }
-    }
-
-    /* Set msgid for live channel broadcast */
-    if (feature_bool(FEAT_MSGID))
-      sendcmdto_set_client_msgid(redact_msgid);
-
-    for (member = chptr->members; member; member = member->next_member) {
-      struct Client *acptr = member->user;
-
-      if (!MyUser(acptr))
-        continue;
-      /* Per-connection caps, not the bouncer session's union: this send
-       * is unrouted (no cap_route_ctx), so a sibling connection without
-       * the cap received the REDACT because another one had it
-       * (re-review 2026-09-07 R6; same class as wave-1 #8). */
-      if (!CapRecipientHas(acptr, CAP_DRAFT_REDACT))
-        continue;
-      if (acptr == sptr && !CapRecipientHas(acptr, CAP_ECHOMSG))
-        continue;
-
-      if (reason) {
-        sendcmdto_one(sptr, CMD_REDACT, acptr, "%s %s :%s",
-                      req->target, ctx->msgid, reason);
-      } else {
-        sendcmdto_one(sptr, CMD_REDACT, acptr, "%s %s",
-                      req->target, ctx->msgid);
-      }
-    }
-
-    /* Propagate to other servers (ms_redact on storage servers will delete
-     * and store the REDACT event with this same msgid via S2S tags). */
-    sendcmdto_set_s2s_tags(time_ms, redact_msgid);
-    sendcmdto_want_s2s_tags(1);
-    sendcmdto_serv_butone_v3(sptr, CMD_REDACT, sptr, "%s %s :%s",
-                          req->target, ctx->msgid, reason ? reason : "");
-
-    /* Disarm: this runs from a federation callback, outside any
-     * per-line reset, so a left-armed msgid tags the next unrelated
-     * client send with this REDACT's id (as m_redact.c does). */
-    sendcmdto_set_client_msgid(NULL);
+  redact_fed_answer(req, ctx, sptr);
+  if (req->label[0]) {
+    send_labeled_ack(sptr);
+    cli_label(sptr)[0] = '\0';
+    cli_label_responded(sptr) = 0;
   }
 }
 
+/** The federated REDACT lookups one client may have in flight: as many
+ * as one SEARCH's parts (SEARCH_FED_PARTS_MAX). */
+#define REDACT_FED_MAX 8
+
 /** Start a federated REDACT query (exact message lookup).
  * Sends CH Q X to storage servers and sets up async completion.
+ * A client has at most REDACT_FED_MAX of them in flight, and they leave
+ * FED_SLOTS_RESERVE slots free, as SEARCH's parts do.
  * @param[in] sptr Client requesting the redaction.
  * @param[in] chptr Channel containing the message.
  * @param[in] target Channel name.
@@ -5478,7 +7120,9 @@ static void complete_redact_fed(struct FedRequest *req)
  * @param[in] reason Redaction reason (may be NULL).
  * @param[in] is_chanop Whether requester is chanop.
  * @param[in] is_oper Whether requester is oper.
- * @return 0 on success (query started), -1 on failure.
+ * @return 0 on success (query started), -1 when there is nobody to ask
+ *   (federation off, no storage server), -2 when the client has its share
+ *   of lookups in flight or the slots are down to the reserve.
  */
 int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                            const char *target, const char *msgid,
@@ -5490,6 +7134,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   char s2s_ref[HISTORY_MSGID_LEN + 2];  /* M<msgid>\0 */
   int i, server_count;
   struct DLink *lp;
+  int free_slots = 0;
 
   /* Check if federation is enabled */
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
@@ -5503,13 +7148,21 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   if (server_count == 0)
     return -1;
 
+  /* Its own bound, and the reserve, as for SEARCH's parts. */
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (!fed_requests[i])
+      free_slots++;
+  if (!hm_fed_slots_admit(free_slots, fed_requests_of(sptr, complete_redact_fed),
+                          1, REDACT_FED_MAX, FED_SLOTS_RESERVE))
+    return -2;
+
   /* Find empty slot */
   for (i = 0; i < MAX_FED_REQUESTS; i++) {
     if (!fed_requests[i])
       break;
   }
   if (i >= MAX_FED_REQUESTS)
-    return -1;
+    return -2;
 
   /* Generate request ID */
   ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu",
@@ -5531,14 +7184,19 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = NULL;
   req->local_count = 0;
-  req->fed_msgs = NULL;
-  req->fed_count = 0;
   req->servers_pending = server_count;
   req->start_time = CurrentTime;
   req->limit = 1;
   req->ops_override = 0;
   req->completion_cb = complete_redact_fed;
   req->cb_data = ctx;
+
+  /* labeled-response: complete_redact_fed answers under this label;
+   * suppress the generic ACK the end of the command would send. */
+  if (cli_label(sptr)[0]) {
+    ircd_strncpy(req->label, cli_label(sptr), sizeof(req->label));
+    cli_label_responded(sptr) = 1;
+  }
 
   fed_requests[i] = req;
 
@@ -5582,6 +7240,9 @@ struct AutoReplayContext {
   time_t since_time;               /**< Baseline timestamp (for read marker comparison) */
   char timestamp[HISTORY_TIMESTAMP_LEN]; /**< Formatted baseline ts */
   int incomplete;                  /**< A channel was skipped (no fed slot) */
+  /** The row types this replay reads and sends, decided at its start
+   * (requester_type_mask): every channel's CH Q and every page use it. */
+  unsigned int type_mask;
 };
 
 /** Process the next channel in the auto-replay chain.
@@ -5624,49 +7285,12 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     /* Save cursor for next iteration (after this channel completes) */
     ctx->cursor = member->next_channel;
 
-    /* Try local first if available.  limit+1 completeness probe, same
-     * as the local replay legs: overflow head trimmed (LATEST =>
-     * chronological list of the latest, oldest first). */
-    if (history_is_available()) {
-      struct HistoryMessage *messages = NULL;
-      int complete = 1;
-      struct PresenceQueryFilter *pf = NULL;
-      struct HistoryRowFilter bare;
-      int count = 0;
-      /* Presence-aware paging: the walk itself skips rows outside the
-       * session's presence, so a long absence no longer empties the
-       * replay page while older visible rows sit behind it. */
-      if (open_query_presence(sptr, channame, 0, &pf) == 0)
-        count = history_query_latest(channame, HISTORY_REF_NONE, "*",
-                                     ctx->limit + 1, &messages,
-                                     query_row_filter(sptr, pf, &bare));
-      presence_query_filter_close(pf);
-      if (count > ctx->limit && messages) {
-        struct HistoryMessage *extra = messages;
-        messages = messages->next;
-        extra->next = NULL;
-        history_free_messages(extra);
-        count = ctx->limit;
-        complete = 0;
-      }
-      /* Strict-presence: this replay leg bypassed the filter (audit
-       * finding #3) -- apply it exactly like the query paths. */
-      count = presence_filter_messages(sptr, channame, &messages, count, 0);
-      if (count > 0 && messages) {
-        send_history_batch(sptr, channame, messages, count, 0, NULL, complete);
-        ctx->total_replayed += count;
-        ctx->chan_count++;
-        history_free_messages(messages);
-        /* SendQ safety — break out if sendQ is getting full */
-        if (!sendq_replay_ok(sptr))
-          return;
-        continue;
-      }
-      if (messages)
-        history_free_messages(messages);
-    }
-
-    /* No local history or insufficient — federate */
+    /* No local leg: chathistory_auto_replay_fed runs only on a server
+     * with no store (bouncer_session.c; a server with one replays through
+     * replay_start_catchup and chathistory_page_since), and a store never
+     * opens after boot (history_init runs once).  The local leg that stood
+     * here was unreachable, and replayed without the context attach or
+     * the redaction filter (W5 Task 15 fix round 1). */
     server_count = count_storage_servers(channame, 0);
     if (server_count == 0)
       continue;  /* No storage servers, skip this channel */
@@ -5695,8 +7319,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
                   cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
     req->local_msgs = NULL;
     req->local_count = 0;
-    req->fed_msgs = NULL;
-    req->fed_count = 0;
+    req->leg.derive = 1;   /* a page: F-3's fallback may apply */
     req->servers_pending = server_count;
     req->start_time = CurrentTime;
     req->limit = ctx->limit;
@@ -5741,7 +7364,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
         sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s L %s %d %s %s * P%s %x",
                       channame, ctx->timestamp[0] ? ctx->timestamp : "*",
                       ctx->limit, reqid, dest_yxx, ctx->client_yxx,
-                      requester_type_mask(sptr));
+                      ctx->type_mask);
       }
     }
 
@@ -5758,6 +7381,93 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
   }
 
   MyFree(ctx);
+}
+
+/** Drop the rows of @a *head at or before the ATTACH cursor @a since_ts /
+ * @a since_msgid, in the store's key order (time, then msgid): a peer's
+ * LATEST from the cursor's millisecond includes the cursor row and the rows
+ * before it in that millisecond, which the client saw and the local walk
+ * (floored at the cursor's own row) left out.  No-op without a msgid. */
+static void autoreplay_drop_through_cursor(struct HistoryMessage **head,
+                                           const char *since_ts,
+                                           const char *since_msgid)
+{
+  struct HistoryMessage **pp = head;
+  uint64_t cur;
+
+  if (!since_ts || !since_msgid || !since_msgid[0])
+    return;
+  cur = history_parse_ms(since_ts);
+  while (*pp) {
+    struct HistoryMessage *m = *pp;
+    uint64_t t = history_parse_ms(m->timestamp);
+
+    if (t < cur || (t == cur && strcmp(m->msgid, since_msgid) <= 0)) {
+      *pp = m->next;
+      m->next = NULL;
+      history_free_messages(m);
+      continue;
+    }
+    pp = &m->next;
+  }
+}
+
+/** The page of a federated auto-replay leg: the chain the storeless
+ * auto-replay has run since audit #3 / re-review R7, shared since W5 Push F
+ * (I-2) with a store's bouncer catch-up leg (complete_replay_leg).  The
+ * peers' declared context set aside, every REDACT they sent kept in the
+ * side set (I-B), F-3's fallback, the merge (the newest req->limit, as a
+ * LATEST page), the children leg (CH Q K, W5 Task 14: the children of
+ * local rows a peer holds; none on a storeless server), the ATTACH
+ * cursor's rows dropped (autoreplay_drop_through_cursor; @a since_ts NULL
+ * for none), context, the fail-closed close, the redaction filter and
+ * strict presence -- as presence_filter_and_replay and
+ * chathistory_page_since run them.
+ * @param[out] out The page (the caller owns it), NULL when empty.
+ * @param[out] merged The page's count before the reply-side filters.
+ * @return Its count after them. */
+static int autoreplay_page(struct FedRequest *req, struct Client *sptr,
+                           const char *since_ts, const char *since_msgid,
+                           struct HistoryMessage **out, int *merged)
+{
+  struct HistoryMessage *page, *fed_ctx;
+  int total = 0;
+
+  fed_ctx = extract_fed_context(req);
+  /* As send_fed_response: every REDACT the peers sent keeps its target
+   * past the merge; a lost declaration's child is context. */
+  fed_seed_side(req, fed_ctx);
+  hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
+  page = hm_merge(req->local_msgs, req->leg.msgs, req->limit, req->keep_oldest);
+  /* The children leg's children go after the page leg's context, spliced
+   * like the rest (send_fed_response). */
+  if (req->k_msgs) {
+    struct HistoryMessage **tp = &fed_ctx;
+    while (*tp)
+      tp = &(*tp)->next;
+    *tp = req->k_msgs;
+    req->k_msgs = NULL;
+    req->k_count = 0;
+  }
+  autoreplay_drop_through_cursor(&page, since_ts, since_msgid);
+  for (struct HistoryMessage *m = page; m; m = m->next)
+    total++;
+  hm_splice_context(page, fed_ctx);
+
+  /* Same reply-side sequence as presence_filter_and_replay and
+   * chathistory_page_since: context, redaction placeholders, then
+   * strict presence (audit #3; re-review R7 -- this leg replayed
+   * redacted originals). */
+  history_attach_context(req->target, page);
+  /* A REDACT lost with its target unknown: the page fails closed. */
+  fed_close_page(req, &page);
+  if (!page)
+    total = 0;
+  *merged = total;
+  total = redact_filter_messages(req->target, &page, total, &req->leg.side);
+  total = presence_filter_messages(sptr, req->target, &page, total, 0);
+  *out = page;
+  return total;
 }
 
 /** Completion callback for per-channel auto-replay federation request. */
@@ -5786,33 +7496,23 @@ static void complete_autoreplay_channel(struct FedRequest *req)
   }
 
   /* Deliver federated results to client */
-  if (req->fed_count > 0 && req->fed_msgs) {
-    struct HistoryMessage *merged;
-    struct HistoryMessage *fed_ctx;
-    int total;
+  if (hm_leg_has_rows(&req->leg)) {
+    struct HistoryMessage *merged = NULL;
+    int total, rows;
 
-    fed_ctx = extract_fed_context(req);
-    merged = merge_messages(req->local_msgs, req->fed_msgs, req->limit, req->keep_oldest);
-    total = 0;
-    for (struct HistoryMessage *m = merged; m; m = m->next)
-      total++;
-    splice_fed_context(merged, fed_ctx);
-
-    /* Same reply-side sequence as presence_filter_and_replay and
-     * chathistory_page_since: context, redaction placeholders, then
-     * strict presence (audit #3; re-review R7 -- this leg replayed
-     * redacted originals). */
-    history_attach_context(req->target, merged);
-    total = redact_filter_messages(&merged, total);
-    total = presence_filter_messages(sptr, req->target, &merged, total, 0);
-
+    total = autoreplay_page(req, sptr, NULL, NULL, &merged, &rows);
     if (total > 0) {
       /* Complete only when the page was short of the limit AND no
        * responder was cut (send_fed_response's rule; a full page was
-       * stamped chathistory-end here -- re-review R7). */
+       * stamped chathistory-end here -- re-review R7).  req->cut
+       * checked explicitly too: since CH E U (Task 6), a responder can
+       * set cut without fed_truncated (no store / an unknown
+       * subcommand / a read error), which this hand-inlined copy of
+       * send_fed_response's rule had missed (fix round 1). */
       send_history_batch(sptr, req->target, merged, total, 0, NULL,
                          total < req->limit && !req->fed_truncated
-                         && !req->local_incomplete);
+                         && !req->local_incomplete && !req->cut,
+                         ctx->type_mask);
       ctx->total_replayed += total;
       ctx->chan_count++;
     }
@@ -5822,6 +7522,128 @@ static void complete_autoreplay_channel(struct FedRequest *req)
 
   /* Continue to next channel */
   autoreplay_next_channel(ctx);
+}
+
+/* ---------------------------------------------------------------- */
+/* A store's bouncer catch-up, channel leg (W5 Push F, I-2)          */
+/* ---------------------------------------------------------------- */
+
+/** What a federated catch-up leg carries to its completion. */
+struct ReplayLegCtx {
+  unsigned long seq;                     /**< the catch-up's leg (replay_leg_done) */
+  char since_ts[32];                     /**< the floor, "sec.mmm" */
+  char since_msgid[HISTORY_MSGID_LEN];   /**< the ATTACH cursor's row, else empty */
+};
+
+/** A catch-up leg's federation ended: hand its page to the catch-up
+ * (replay_leg_done), which sends it in the leg's place and goes on to the
+ * next channel.  Complete as a LATEST page is (send_fed_response): short
+ * of the limit before the reply-side filters, nobody truncated or cut, the
+ * local walk exhausted; partial when a responder was cut or a store is
+ * away over the leg. */
+static void complete_replay_leg(struct FedRequest *req)
+{
+  struct ReplayLegCtx *ctx;
+  struct Client *sptr;
+  struct HistoryMessage *page = NULL;
+  int total, merged, flags;
+
+  if (!req || req->response_sent)
+    return;
+  req->response_sent = 1;
+  ctx = (struct ReplayLegCtx *)req->cb_data;   /* freed with the request */
+  sptr = findNUser(req->client_yxx);
+  if (!ctx || !sptr || !MyConnect(sptr) || IsDead(sptr))
+    return;
+  total = autoreplay_page(req, sptr, ctx->since_ts, ctx->since_msgid, &page, &merged);
+  flags = ((merged < req->limit && !req->fed_truncated && !req->local_incomplete
+            && !req->cut) ? REPLAY_COMPLETE : 0)
+          | ((req->cut || req->partial) ? REPLAY_PARTIAL : 0);
+  replay_leg_done(sptr, ctx->seq, req->target, page, total, flags,
+                  req->type_mask);
+}
+
+int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, int limit,
+                                   const char *since_timestamp, const char *since_msgid,
+                                   unsigned long seq, struct HistoryMessage **out,
+                                   int *flags)
+{
+  struct HistoryMessage *messages = NULL;
+  struct PresenceQueryFilter *pf = NULL;
+  struct HistoryRowFilter bare, *hook;
+  int count, complete, partial = 0, why;
+
+  *out = NULL;
+  *flags = 0;
+  if (!history_is_available())
+    return -1;
+
+  /* The local walk chathistory_page_since makes: LATEST with a floor, the
+   * presence hook, type mask and typing veto inside it. */
+  if (open_query_presence(sptr, channame, 0, &pf) < 0)
+    return 0;   /* fail closed: nothing visible to replay */
+  hook = query_row_filter(sptr, pf, &bare);
+  count = history_query_latest_after(channame, limit, since_timestamp,
+                                     since_msgid, &messages, hook);
+  complete = query_page_complete(hook, count, limit);
+  presence_query_filter_close(pf);
+  if (count < 0)
+    return -1;
+
+  /* The leg is a LATEST page from the floor: the same receive-window and
+   * absence decision as an on-demand LATEST (federation_wanted), so a leg
+   * whose span this store did not receive, or that crosses a storage
+   * peer's absence, asks the peers, the local rows going with the request
+   * as an on-demand page's do. */
+  why = federation_wanted(channame, FP_LATEST, count, limit, messages,
+                          HISTORY_REF_TIMESTAMP, since_timestamp, HISTORY_REF_NONE,
+                          NULL, &partial);
+  if (why) {
+    char iso[64], ref[80];
+    struct FedRequest *req = NULL;
+    int missed = 1;
+
+    if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
+      ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
+      req = start_fed_query_ex(sptr, channame, channame, "LATEST", ref, limit,
+                               messages, count, 0, NULL, complete, /*own_label=*/0);
+      fed_count(req, why);
+      missed = fed_start_missed();
+    }
+    if (req) {
+      struct ReplayLegCtx *ctx = (struct ReplayLegCtx *)MyCalloc(1, sizeof(*ctx));
+
+      ctx->seq = seq;
+      ircd_strncpy(ctx->since_ts, since_timestamp, sizeof(ctx->since_ts));
+      if (since_msgid)
+        ircd_strncpy(ctx->since_msgid, since_msgid, sizeof(ctx->since_msgid));
+      fed_request_set_why(req, why, partial);
+      req->completion_cb = complete_replay_leg;
+      req->cb_data = ctx;   /* MyFree'd with the request */
+      return REPLAY_LEG_PENDING;   /* the rows went with the request */
+    }
+    /* Not started.  A storage peer that may hold the rest exists and was
+     * not asked (no slot, federation off here): the local rows go out
+     * partial, with no end tag.  No peer to ask at all: they are all there
+     * is -- partial only when one is away (federation_wanted). */
+    if (missed && why != FED_WHY_CONTEXT)
+      partial = 1;
+  }
+
+  if (count > 0 && messages) {
+    /* Same reply-side sequence as presence_filter_and_replay. */
+    history_attach_context(channame, messages);
+    count = redact_filter_messages(channame, &messages, count, NULL);
+    count = presence_filter_messages(sptr, channame, &messages, count, 0);
+  }
+  if (count <= 0 || !messages) {
+    if (messages)
+      history_free_messages(messages);
+    return 0;
+  }
+  *out = messages;
+  *flags = (complete && !partial ? REPLAY_COMPLETE : 0) | (partial ? REPLAY_PARTIAL : 0);
+  return count;
 }
 
 /** Start federated auto-replay for a bouncer alias.
@@ -5855,6 +7677,7 @@ int chathistory_auto_replay_fed(struct Client *sptr, time_t since_time, int limi
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   ctx->cursor = cli_user(sptr)->channel;
   ctx->limit = limit;
+  ctx->type_mask = requester_type_mask(sptr);
   ctx->total_replayed = 0;
   ctx->chan_count = 0;
   ctx->since_time = since_time;
@@ -5868,6 +7691,13 @@ int chathistory_auto_replay_fed(struct Client *sptr, time_t since_time, int limi
 
 /** Raw rows one SEARCH may examine, over every channel it covers. */
 #define SEARCH_SCAN_MAX 50000
+/** Message bytes one SEARCH may read, over every channel it covers
+ * (#161).  The row budget alone let each row cost its length, and a
+ * multiline row is up to MULTILINE_MAX_BYTES long; this bounds the bytes
+ * a scan reads and matches.  A whole row budget of single-line messages
+ * (at most about 510 bytes each, 25 MB) stays under it, so only
+ * multiline rows can end a scan by bytes. */
+#define SEARCH_SCAN_BYTES (32u << 20)
 
 struct SearchMatch {
   /** The presence hook to run first, when strict presence opened one. */
@@ -5876,39 +7706,95 @@ struct SearchMatch {
   void *presence_ctx;
   char from[NICKLEN + 1];   /**< sender nick to match, or empty */
   const char *text;         /**< substring to match, or NULL */
+  struct Utf8Needle needle; /**< @a text, folded once (search_set_text) */
   int64_t after_ms;         /**< stop below this (0 = no floor) */
+  /** Message bytes the walks may still read (SEARCH_SCAN_BYTES at the
+   * start of a SEARCH, spent across its channels). */
+  size_t bytes_left;
+  int bytes_out;            /**< the byte budget ended this walk */
+  const char *target;       /**< the walk's store key (search_walk sets it) */
+  struct HistoryView *view; /**< the walk's view, or NULL (search_walk sets it) */
+  int redact_unread;        /**< matches dropped: their redaction lookup failed */
 };
 
-/** Case-insensitive substring, the ircd's case mapping. */
-static const char *search_strcasestr(const char *hay, const char *needle)
+/** Is the matched row @a msgid of @a target redacted, or not provably
+ * unredacted?  A REDACT leaves its message's row as it was
+ * (history_redact_message is a no-op): only the reply index links the row
+ * to its REDACT child, so this walks the row's children there (the cost is
+ * noted at search_row_hook).  A lookup error (-1) answers yes -- fail
+ * closed: a message this server cannot prove unredacted is not shown --
+ * and counts in @a *unread so the caller can say so once rather than per
+ * row.
+ *
+ * A walk through a view (the responder's scan, struct SearchJob) passes
+ * it: the row came from the store as it was, and the redaction is looked
+ * up there as well as in the store as it is now
+ * (history_message_is_redacted_view).  The store as it is now alone is
+ * not enough: a trim between the view and the walk deletes a redacted
+ * message with its REDACT row and their link, the view still returns the
+ * message, and nothing left says it was redacted. */
+static int search_hides(struct HistoryView *view, const char *target,
+                        const char *msgid, int *unread)
 {
-  size_t nlen = strlen(needle);
-  const char *h;
+  int r = history_message_is_redacted_view(view, target, msgid);
 
-  if (nlen == 0)
-    return hay;
-  for (h = hay; *h; h++) {
-    size_t i;
-    for (i = 0; i < nlen && h[i]; i++)
-      if (ToLower(h[i]) != ToLower(needle[i]))
-        break;
-    if (i == nlen)
-      return h;
-  }
-  return NULL;
+  if (r == 0)
+    return 0;
+  if (r < 0)
+    (*unread)++;
+  return 1;
 }
 
-/** Walk hook: the presence decision first (it may seek), then the
- * window floor, the row type and the selectors. */
+/** The walk's reference for a SEARCH `before` of @a before_unix (unix
+ * sec.ms), in @a out (may be the same buffer): the millisecond after it.
+ * The spec's `before` is "at or before this time" (#164), and a BEFORE
+ * walk excludes its reference's millisecond.  The reference also goes to
+ * the storage servers as it is, so they include that millisecond too,
+ * whatever their version. */
+static void search_before_bound(const char *before_unix, char *out, size_t n)
+{
+  history_format_ms(out, n, history_parse_ms(before_unix) + 1);
+}
+
+/** Set @a sm's text selector to @a text (NULL or empty: none), folded
+ * once for every row of the walks.  -1 for a text longer than the matcher
+ * holds (IRCD_UTF8_NEEDLE_MAX units, more than one server line carries). */
+static int search_set_text(struct SearchMatch *sm, const char *text)
+{
+  sm->text = text && text[0] ? text : NULL;
+  if (sm->text && ircd_utf8_needle_init(&sm->needle, sm->text) != 0) {
+    sm->text = NULL;
+    return -1;
+  }
+  return 0;
+}
+
+/** Walk hook: the window floor, the byte budget, the presence decision
+ * (it may seek), the row type, the selectors and last the redaction. */
 static int search_row_hook(const struct HistoryMessage *msg, int reverse,
                            void *ctx, int64_t *skip_to)
 {
   struct SearchMatch *sm = (struct SearchMatch *)ctx;
   int64_t t = (int64_t)history_parse_ms(msg->timestamp);
+  const char *body;
+  size_t len;
 
   /* The walk is newest to oldest: below the floor nothing further counts. */
   if (sm->after_ms && t && t < sm->after_ms)
     return -1;
+
+  /* The byte budget (#161).  Every row read is charged its message body,
+   * whether or not it is matched: the walk read and copied that much, and
+   * the text match reads it once more (ircd_utf8_needle_find, linear in
+   * the body).  A row that finds the budget spent ends the walk, as the
+   * row budget does -- search_walk() reports either as a cut scan. */
+  if (!sm->bytes_left) {
+    sm->bytes_out = 1;
+    return -1;
+  }
+  body = msg->dyn_content ? msg->dyn_content : msg->content;
+  len = msg->dyn_content ? msg->dyn_content_len : strlen(msg->content);
+  sm->bytes_left -= len < sm->bytes_left ? len : sm->bytes_left;
 
   if (sm->presence_fn) {
     int v = sm->presence_fn(msg, reverse, sm->presence_ctx, skip_to);
@@ -5926,11 +7812,23 @@ static int search_row_hook(const struct HistoryMessage *msg, int reverse,
       return 0;
   }
 
-  if (sm->text) {
-    const char *body = msg->dyn_content ? msg->dyn_content : msg->content;
-    if (!body || !body[0] || !search_strcasestr(body, sm->text))
-      return 0;
-  }
+  if (sm->text && (!body || !body[0] || !ircd_utf8_needle_find(&sm->needle, body)))
+    return 0;
+
+  /* A redacted message is never a match.  A page hides it by attaching
+   * its REDACT child and filtering the list; this walk never admits a
+   * REDACT row, so the check is here, inside the walk: a redacted match is
+   * skipped before it counts, and the answer is the next unredacted
+   * matches, not fewer rows.  Last, so only a row that would otherwise be
+   * returned pays for it.  Each check is the per-row cost a page pays in
+   * history_attach_context -- a bounded reply-index iterator, a seek, then
+   * one db_get and one deserialize per child (replies and reactions are
+   * children too, not only REDACTs) -- plus a snapshot of its own, where a
+   * page shares one across its rows.  Every row checked is a scanned row,
+   * so the row budget (SEARCH_SCAN_MAX) bounds how many checks a walk
+   * makes -- not what one check costs. */
+  if (search_hides(sm->view, sm->target, msg->msgid, &sm->redact_unread))
+    return 0;
 
   return 1;
 }
@@ -5944,6 +7842,11 @@ static int search_row_hook(const struct HistoryMessage *msg, int reverse,
  * 512-byte P10 body cap bounds them: SEARCH_SEL_MAX leaves room for the
  * fixed fields. */
 #define SEARCH_SEL_MAX 380
+/** The most channels one SEARCH without `in` federates (N013): each part
+ * asks every storage server for a scan of its own, so the parts are
+ * few; the remaining channels are searched on this server only. */
+#define SEARCH_FED_PARTS_MAX 8
+
 
 static void search_sel_escape(const char *in, char *out, size_t n)
 {
@@ -5969,9 +7872,19 @@ static void search_sel_unescape(char *v)
 
 /** The search walk shared by the local path and the S2S responder: BEFORE
  * from @a before_unix, the match hook chained behind @a base's presence
- * hook (if any), @a base's type mask and veto, @a *budget raw rows; the
- * newest @a limit matches in @a *out, redaction placeholders dropped.
- * @a *truncated is set when the scan budget cut the window short. */
+ * hook (if any), @a base's type mask and veto, @a *budget raw rows and
+ * @a sm's bytes_left message bytes; the newest @a limit unredacted
+ * matches in @a *out (the hook drops a redacted one inside the walk: a
+ * list filter afterwards would find no REDACT row to filter by, and could
+ * only return fewer than @a limit).  @a *truncated is set when either
+ * budget cut the window short.
+ *
+ * The responder runs this on a thread pool worker (struct SearchJob), so
+ * the walk and everything under it -- search_row_hook, the presence hook,
+ * typing_only_veto -- read their arguments and the store and nothing
+ * else: no client, channel or feature, no log line (the worker's are
+ * dropped), no static buffer.  @a base then carries the view and the
+ * channel's incarnation the main thread read (HistoryRowFilter). */
 static int search_walk(const char *lookup_target, const char *before_unix,
                        int limit, struct SearchMatch *sm, int *budget,
                        const struct HistoryRowFilter *base,
@@ -5981,26 +7894,46 @@ static int search_walk(const char *lookup_target, const char *before_unix,
   int count;
 
   *out = NULL;
-  if (*budget <= 0)
+  if (*budget <= 0 || !sm->bytes_left)
     return 0;
   memset(&filter, 0, sizeof(filter));
+  sm->bytes_out = 0;
   sm->presence_fn = base && base->fn ? base->fn : NULL;
   sm->presence_ctx = base && base->fn ? base->ctx : NULL;
+  sm->target = lookup_target;
+  sm->view = base ? base->view : NULL;
+  sm->redact_unread = 0;
   filter.fn = search_row_hook;
   filter.ctx = sm;
   filter.type_mask = base ? base->type_mask : 0;
   filter.veto = base ? base->veto : NULL;
   filter.veto_ctx = base ? base->veto_ctx : NULL;
+  filter.view = base ? base->view : NULL;
+  filter.live_inc_set = base ? base->live_inc_set : 0;
+  filter.live_inc = base ? base->live_inc : 0;
   filter.scan_max = *budget;
 
   count = history_query_before(lookup_target, HISTORY_REF_TIMESTAMP,
                                before_unix, limit, out, &filter);
   *budget -= filter.scanned;
   if (truncated)
-    *truncated = filter.truncated;
+    *truncated = filter.truncated || sm->bytes_out;
   if (count < 0)
     return -1;
-  return redact_filter_messages(out, count);
+  return count;
+}
+
+/** A store whose reply index cannot be read hides every match (each one
+ * still a scanned row, so the budget ends the walk): say so, once per
+ * walk.  The walk only counts them (SearchMatch.redact_unread): it may be
+ * on a worker, and the log is the main thread's. */
+static void search_log_unread(const char *lookup_target,
+                              const struct SearchMatch *sm)
+{
+  if (sm->redact_unread)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "SEARCH %s: %d match(es) not shown, their redaction could not be read",
+              lookup_target, sm->redact_unread);
 }
 
 static int search_one_target(struct Client *sptr, const char *lookup_target,
@@ -6013,7 +7946,7 @@ static int search_one_target(struct Client *sptr, const char *lookup_target,
   int count;
 
   *out = NULL;
-  if (*budget <= 0)
+  if (*budget <= 0 || !sm->bytes_left)
     return 0;
 
   if (open_query_presence(sptr, lookup_target, 0, &pf) < 0)
@@ -6029,23 +7962,154 @@ static int search_one_target(struct Client *sptr, const char *lookup_target,
 
   count = search_walk(lookup_target, before_unix, limit, sm, budget, phook,
                       out, NULL);
+  search_log_unread(lookup_target, sm);
   presence_query_filter_close(pf);
   if (count < 0)
     return -1;
   return presence_filter_messages(sptr, lookup_target, out, count, 0);
 }
 
-static int search_row_cmp(const void *a, const void *b)
-{
-  const struct HistoryMessage *ma = *(struct HistoryMessage *const *)a;
-  const struct HistoryMessage *mb = *(struct HistoryMessage *const *)b;
-  uint64_t ta = history_parse_ms(ma->timestamp);
-  uint64_t tb = history_parse_ms(mb->timestamp);
+/* ---------------------------------------------------------------- */
+/* The responder's scan, off the main loop                            */
+/* ---------------------------------------------------------------- */
 
-  if (ta != tb)
-    return ta < tb ? -1 : 1;
-  return strcmp(ma->msgid, mb->msgid);
+/** One federated SEARCH this server answers (CH Q <target> S ...): the
+ * scan of up to SEARCH_SCAN_MAX rows and SEARCH_SCAN_BYTES message bytes
+ * (a budget of its own, whatever the asking server spent) as a store job
+ * (store_job.h), so it runs on a thread pool worker while the main loop
+ * goes on.  A SEARCH
+ * without `in` asks for up to SEARCH_FED_PARTS_MAX of these in a row; on
+ * the main loop they were about a quarter of a second each at the full
+ * budget.
+ *
+ * The main thread (ms_chathistory) parses the line and copies into the
+ * job everything the scan needs, as of that moment: the selectors, the
+ * requester's presence record and type mask, the channel's incarnation,
+ * and a view of the store (a snapshot).  The scan therefore returns what
+ * it would have returned had it run right there -- a row stored, or a
+ * PART that closes the requester's presence, while the job waited its
+ * turn changes nothing -- with one exception on the safe side: a match's
+ * redaction is looked up in the view and again in the store as it is when
+ * the scan reaches it (search_hides), so a REDACT that came in the
+ * meantime still hides its message, and so does a redaction a trim has
+ * deleted, with the message, in the meantime.  The worker reads the job and
+ * the store and nothing else (search_walk).  search_job_done() sends the
+ * answer from the main thread: the rows, then E with T when a budget
+ * cut the scan short, or E 0 U when the store could not be read -- the
+ * lines the synchronous responder sent, later.  One job holds at most
+ * MAX_FED_MESSAGES rows (the limit is cut to that when the line
+ * arrives), so the jobs in flight hold a bounded number between them.
+ *
+ * The asking server may have left by then: chathistory_fed_cleanup_link()
+ * tells the jobs (store_jobs_link_gone), and one without a link sends
+ * nothing.  A DIE or RESTART closes the store first, which waits for the
+ * scans under way and cancels the rest (history_shutdown). */
+struct SearchJob {
+  struct StoreJob job;            /**< first; job.link is the asking server */
+  char origin_yxx[NUMNICKLEN + 1];/**< its numeric, checked again at the end */
+  char *reqid;                    /**< owned */
+  char *target;                   /**< owned */
+  char before[HISTORY_TIMESTAMP_LEN];
+  int limit;                      /**< at most MAX_FED_MESSAGES */
+  int clamped;                    /**< the asking server wanted more */
+  char sel[BUFSIZE];              /**< the selectors; sm.text points into it */
+  struct SearchMatch sm;
+  struct PresenceQueryFilter *pf; /**< the requester's presence, or NULL */
+  struct HistoryRowFilter base;   /**< its hook, the type mask and veto, the
+                                   *   view and the incarnation */
+  struct HistoryView *view;       /**< held until the scan ran or is abandoned */
+  /* The scan's result. */
+  int count;                      /**< rows, or -1: the store could not be read */
+  int truncated;
+  int budget_left;
+  struct HistoryMessage *rows;
+};
+
+/** The scan: a thread pool worker, or the main thread when the job could
+ * not leave it. */
+static void search_job_run(struct StoreJob *job)
+{
+  struct SearchJob *sj = (struct SearchJob *)job;
+  int budget = SEARCH_SCAN_MAX;
+
+  sj->sm.bytes_left = SEARCH_SCAN_BYTES;
+  sj->count = search_walk(sj->target, sj->before, sj->limit, &sj->sm, &budget,
+                          &sj->base, &sj->rows, &sj->truncated);
+  sj->budget_left = budget;
+  history_view_close(sj->view);
+  sj->view = NULL;
+  sj->base.view = NULL;
+  sj->sm.view = NULL;
 }
+
+/** A job that will not run gives its view back (main thread). */
+static void search_job_abandon(struct StoreJob *job)
+{
+  struct SearchJob *sj = (struct SearchJob *)job;
+
+  history_view_close(sj->view);
+  sj->view = NULL;
+  sj->base.view = NULL;
+}
+
+/** Answer and free (main thread).  A scan that never ran is answered
+ * "E <reqid> 0 U"; nothing is sent when the asking server has left. */
+static void search_job_done(struct StoreJob *job, int ran)
+{
+  struct SearchJob *sj = (struct SearchJob *)job;
+  struct Client *origin = (struct Client *)job->link;
+  struct HistoryMessage *r;
+
+  /* The link is cleared when its server exits, so a non-NULL one is that
+   * server still; the numeric is the second look. */
+  if (origin && (!IsServer(origin) || FindNServer(sj->origin_yxx) != origin))
+    origin = NULL;
+
+  if (ran)
+    search_log_unread(sj->target, &sj->sm);
+  /* The worker's log lines and the backend's error text are dropped
+   * (log_thread_mute), so this is the one line a failed read leaves. */
+  if (ran && sj->count < 0)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "SEARCH %s: the scan %s asked for (request %s) could not "
+              "read the store",
+              sj->target, origin ? cli_name(origin) : "a server that has left",
+              sj->reqid);
+  Debug((DEBUG_DEBUG, "CH Q S: %s %s -> %d row(s), truncated %d, budget left %d%s%s",
+         sj->target, sj->reqid, sj->count, sj->truncated, sj->budget_left,
+         ran ? "" : ", never ran", origin ? "" : ", no one to answer"));
+
+  if (ran && origin) {
+    if (sj->count < 0) {
+      sendcmdto_one(&me, CMD_CHATHISTORY, origin, "E %s 0 U", sj->reqid);
+    } else {
+      for (r = sj->rows; r; r = r->next)
+        send_ch_response(origin, sj->reqid, r);
+      /* T: the budget cut the scan, or the limit was cut to what one
+       * answer may hold and was filled -- either way there may be more. */
+      if (sj->truncated || (sj->clamped && sj->count >= sj->limit))
+        sendcmdto_one(&me, CMD_CHATHISTORY, origin, "E %s %d T", sj->reqid, sj->count);
+      else
+        sendcmdto_one(&me, CMD_CHATHISTORY, origin, "E %s %d", sj->reqid, sj->count);
+    }
+  }
+
+  /* Never ran, with the asking server still there: it waited too long
+   * for a worker, or the store is closing.  Partial, not "nothing
+   * here", and the requester need not wait out its timer. */
+  if (!ran && origin)
+    sendcmdto_one(&me, CMD_CHATHISTORY, origin, "E %s 0 U", sj->reqid);
+
+  history_free_messages(sj->rows);
+  presence_query_filter_close(sj->pf);
+  MyFree(sj->reqid);
+  MyFree(sj->target);
+  MyFree(sj);
+}
+
+static const struct StoreJobOps search_job_ops = {
+  search_job_run, search_job_abandon, search_job_done
+};
 
 /** Send the search batch: @a head ascending, @a count rows.  Channel rows
  * go to their own channel; rows of the private conversation @a pm_other
@@ -6058,14 +8122,22 @@ static void search_send(struct Client *sptr, struct HistoryMessage *head,
   const char *bid = NULL;
   struct HistoryMessage *msg;
 
+  /* The label is the SEARCH line's, saved when it came (federated SEARCH
+   * answers later): it is used only while labeled-response is still in
+   * use -- with batch, so the answer is always the labeled batch below. */
+  if (label && (!label[0] || !feature_bool(FEAT_CAP_labeled_response)
+                || !LabeledResponseInUse(sptr)))
+    label = NULL;
+
   if (CapRecipientHas(sptr, CAP_BATCH)) {
     generate_batch_id(batchid, sizeof(batchid), sptr);
     bid = batchid;
-    if (label)
-      sendrawto_one(sptr, "@label=%s :%s " MSG_BATCH_CMD " +%s search", label,
+    if (label) {
+      sendrawto_one(sptr, "@label=%s :%s " MSG_BATCH_CMD " +%s soju.im/search", label,
                     cli_name(&me), batchid);
-    else
-      sendrawto_one(sptr, ":%s " MSG_BATCH_CMD " +%s search", cli_name(&me), batchid);
+      cli_label_responded(sptr) = 1;   /* answered: no ACK after it */
+    } else
+      sendrawto_one(sptr, ":%s " MSG_BATCH_CMD " +%s soju.im/search", cli_name(&me), batchid);
   }
 
   for (msg = head; msg; msg = msg->next) {
@@ -6082,8 +8154,6 @@ static void search_send(struct Client *sptr, struct HistoryMessage *head,
 
   if (bid)
     sendrawto_one(sptr, ":%s " MSG_BATCH_CMD " -%s", cli_name(&me), batchid);
-  else if (label)
-    sendrawto_one(sptr, "@label=%s :%s ACK", label, cli_name(&me));
 }
 
 
@@ -6096,11 +8166,65 @@ static void search_send(struct Client *sptr, struct HistoryMessage *head,
  * out or hit its scan cap is not signalled: the spec has no marker for a
  * cut scan, and the client narrows its window when a full limit comes
  * back, exactly as against a single server. */
+/** A finished SEARCH request's rows: the responders' rows that pass this
+ * store's redaction check, merged with the local ones, newest limit kept,
+ * ascending.  Takes them out of the request. */
+static struct HistoryMessage *search_fed_rows(struct FedRequest *req)
+{
+  struct HistoryMessage *merged;
+  struct Client *client = findNUser(req->client_yxx);
+  int kept = 0;
+  /* A responder filters its own redacted matches (search_row_hook); an
+   * older one does not, so the responders' rows pass the same check
+   * against this store before the merge.  It finds what this store knows:
+   * a REDACT relayed here, or a tombstone.  One check per row (at most
+   * limit per responder), each costing what a walk's check costs
+   * (search_row_hook).  The local rows were checked in the walk. */
+  {
+    struct HistoryMessage **pp = &req->leg.msgs;
+    int unread = 0;
+    while (*pp) {
+      struct HistoryMessage *cur = *pp;
+      if (search_hides(NULL, req->target, cur->msgid, &unread)) {
+        *pp = cur->next;
+        cur->next = NULL;
+        history_free_messages(cur);
+        req->leg.rows--;
+      } else {
+        pp = &cur->next;
+        kept++;
+      }
+    }
+    if (unread)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "SEARCH %s: %d peer row(s) not shown, their redaction could not be read",
+                req->target, unread);
+  }
+  /* Strict presence: a responder filters by ACCOUNT presence only (a
+   * session anchor lives here alone) and an older one not at all, so the
+   * responders' rows pass the requester's presence here, as a page's do
+   * (autoreplay_page).  The local rows were filtered in
+   * search_one_target.  A requester that has gone gets none. */
+  if (client)
+    presence_filter_messages(client, req->target, &req->leg.msgs, kept, 0);
+  else {
+    history_free_messages(req->leg.msgs);
+    req->leg.msgs = NULL;
+  }
+  /* No trim in the merge (its limit is a hard cap, 0 keeps nothing):
+   * the union is sorted and trimmed below.  hm_merge assumes sorted
+   * inputs; responders' rows arrive in reply order, hence the sort. */
+  merged = hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0);
+  req->local_msgs = NULL;
+  req->leg.msgs = NULL;
+  req->leg.rows = 0;
+  return hm_keep_newest(merged, req->limit);
+}
+
 static void complete_search_fed(struct FedRequest *req)
 {
   struct Client *client;
-  struct HistoryMessage *merged, *m, **all;
-  int total = 0, k, keep;
+  struct HistoryMessage *rows;
 
   if (!req || req->response_sent)
     return;
@@ -6108,35 +8232,102 @@ static void complete_search_fed(struct FedRequest *req)
   client = findNUser(req->client_yxx);
   if (!client)
     return;
-  /* No trim in the merge (its limit is a hard cap, 0 keeps nothing):
-   * the union is sorted and trimmed below. */
-  merged = merge_messages(req->local_msgs, req->fed_msgs, INT_MAX, 0);
-  for (m = merged; m; m = m->next)
-    total++;
-  if (total == 0) {
-    search_send(client, NULL, NULL, req->label[0] ? req->label : NULL);
+  rows = search_fed_rows(req);
+  search_send(client, rows, NULL, req->label[0] ? req->label : NULL);
+  history_free_messages(rows);
+}
+
+/* SEARCH without `in` (N013): one federated request per channel, each a
+ * part of one aggregate that answers with a single batch once the last
+ * part is in. */
+
+/** Add @a rows to @a agg and finish one part; the last one sends the
+ * newest limit overall and frees the aggregate. */
+static void search_agg_finish(struct SearchAgg *agg, struct HistoryMessage *rows)
+{
+  struct Client *client;
+
+  if (!hm_search_agg_finish(&agg->core, rows, &rows))
     return;
+  client = agg->client_yxx[0] ? findNUser(agg->client_yxx) : NULL;
+  if (client)
+    search_send(client, rows, NULL, agg->label[0] ? agg->label : NULL);
+  history_free_messages(rows);
+  MyFree(agg);
+}
+
+static void complete_search_agg_part(struct FedRequest *req)
+{
+  struct SearchAggPart *part;
+
+  if (!req || req->response_sent)
+    return;
+  part = (struct SearchAggPart *)req->cb_data;
+  if (!part || part->done)
+    return;
+  req->response_sent = 1;
+  part->done = 1;
+  search_agg_finish(part->agg, search_fed_rows(req));
+}
+
+/** A part freed without completing still counts as finished, so the
+ * aggregate answers. */
+static void cleanup_search_agg_part(void *data)
+{
+  struct SearchAggPart *part = (struct SearchAggPart *)data;
+
+  if (!part->done) {
+    part->done = 1;
+    search_agg_finish(part->agg, NULL);
   }
-  /* merge_messages assumes sorted inputs; responders' rows arrive in
-   * reply order, so sort the union by time and keep the newest limit. */
-  all = (struct HistoryMessage **)MyMalloc(total * sizeof(*all));
-  for (k = 0, m = merged; m; m = m->next)
-    all[k++] = m;
-  qsort(all, total, sizeof(*all), search_row_cmp);
-  keep = total < req->limit ? total : req->limit;
-  merged = NULL;
-  for (k = total - 1; k >= 0; k--) {
-    all[k]->next = NULL;
-    if (k < total - keep) {
-      history_free_messages(all[k]);
-      continue;
-    }
-    all[k]->next = merged;
-    merged = all[k];
+  MyFree(part);
+}
+
+/** The selectors of a CH Q S line, escaped. */
+static void search_fed_selectors(const struct SearchMatch *sm, char *sel,
+                                 size_t n)
+{
+  char esc[BUFSIZE];
+
+  sel[0] = '\0';
+  if (sm->from[0]) {
+    search_sel_escape(sm->from, esc, sizeof(esc));
+    ircd_snprintf(0, sel, n, "from=%s", esc);
   }
-  MyFree(all);
-  search_send(client, merged, NULL, req->label[0] ? req->label : NULL);
-  history_free_messages(merged);
+  if (sm->text) {
+    size_t l = strlen(sel);
+    search_sel_escape(sm->text, esc, sizeof(esc));
+    ircd_snprintf(0, sel + l, n - l, "%stext=%s", l ? " " : "", esc);
+  }
+}
+
+/** Does the CH Q S line for @a target fit one 510-byte P10 line?  msgq
+ * cuts anything longer, and a cut inside "text=" would leave the
+ * responder a shorter selector than the user asked for, so it would
+ * answer rows that do not match.  Measured as sent (every destination
+ * numeric is two characters, request number @a reqno), against the same
+ * "<YY> CH " prefix and safety margin as the other CH lines.  m_search
+ * refuses a query that does not fit for a channel it searches, with any
+ * number of servers linked: answering that channel from this store
+ * alone would drop the other stores' rows without a word. */
+static int search_fed_line_fits(struct Client *sptr, const char *target,
+                                const char *before_unix,
+                                const char *after_unix, int limit,
+                                const struct SearchMatch *sm,
+                                unsigned long reqno)
+{
+  char probe[BUFSIZE * 2], sel[BUFSIZE], reqid[32];
+  int len;
+
+  search_fed_selectors(sm, sel, sizeof(sel));
+  ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu", cli_yxx(&me), reqno);
+  len = ircd_snprintf(0, probe, sizeof(probe),
+                      "Q %s S %s %d %s %s %s P%s%s %x :%s",
+                      target, before_unix, limit, reqid, "AB",
+                      after_unix && after_unix[0] ? after_unix : "*",
+                      cli_yxx(cli_user(sptr)->server), cli_yxx(sptr),
+                      requester_type_mask(sptr), sel);
+  return len >= 0 && 6 /* "<YY> CH " */ + (size_t)len + 4 < 510;
 }
 
 /** Fan a SEARCH out to every storage server for @a target.  Wire:
@@ -6153,7 +8344,7 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                                            int local_count)
 {
   struct FedRequest *req;
-  char reqid[32], sel[BUFSIZE], esc[BUFSIZE];
+  char reqid[32], sel[BUFSIZE];
   int i, si, server_count;
   time_t query_time = after_unix && after_unix[0] ? (time_t)strtoul(after_unix, NULL, 10) : 0;
 
@@ -6168,18 +8359,13 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
   if (i >= MAX_FED_REQUESTS)
     return NULL;
 
-  sel[0] = '\0';
-  if (sm->from[0]) {
-    search_sel_escape(sm->from, esc, sizeof(esc));
-    ircd_snprintf(0, sel, sizeof(sel), "from=%s", esc);
-  }
-  if (sm->text) {
-    size_t l = strlen(sel);
-    search_sel_escape(sm->text, esc, sizeof(esc));
-    ircd_snprintf(0, sel + l, sizeof(sel) - l, "%stext=%s", l ? " " : "", esc);
-  }
-
-  ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu", cli_yxx(&me), ++fed_reqid_counter);
+  /* m_search refused a query whose line cannot fit; never sent cut. */
+  if (!search_fed_line_fits(sptr, target, before_unix, after_unix, limit, sm,
+                            fed_reqid_counter + 1))
+    return NULL;
+  search_fed_selectors(sm, sel, sizeof(sel));
+  ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu", cli_yxx(&me),
+                ++fed_reqid_counter);
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
   ircd_strncpy(req->target, target, sizeof(req->target) - 1);
@@ -6220,8 +8406,8 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
     /* Same trailing shape as a page (ref2, requester token, type mask) so
      * the responder pages by the requester's presence; the selectors
      * are the trailing parameter. */
-    /* References ride bare on the wire (a unix "sec.ms" is a timestamp,
-     * a leading letter a msgid, "*" none -- parse_s2s_reference). */
+    /* The bounds are unix "sec.ms" timestamps, bare on the wire, or "*"
+     * for none (chathistory_parse_s2s_ref). */
     sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s S %s %d %s %s %s P%s %x :%s",
                   target, before_unix, limit, reqid, dest_yxx,
                   after_unix && after_unix[0] ? after_unix : "*",
@@ -6230,11 +8416,110 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
   return req;
 }
 
+/** A responder's rows and their attached context, before it sends them
+ * (W5 Task 15 fix rounds 1-3; hm_responder_skip): every context reaction
+ * this store cannot show to be unredacted is not sent -- it holds the
+ * reaction and so its REDACT, under the reaction in the reply index, and a
+ * requester lacking that REDACT (it missed it across a split, or has no
+ * store) would show the reaction.  Redacted (1) or unknown (-1: a read
+ * error, or more than CTX_REDACT_CHILDREN_MAX children an older build
+ * indexed untyped; typed children are never counted, so no one can force
+ * -1) both skip, as on the page path.  One lookup per context reaction, in
+ * one snapshot.  On the page leg (@a page_leg) a row its attach could not
+ * fully read (ctx_unread) that a REDACT could name is skipped too, with
+ * its context reactions -- only on a read error.  A REDACT entry is never
+ * skipped: it may be all that hides the requester's own copy of its
+ * target.  When its row was skipped, send_ch_rows declares it under the
+ * row before (or, with no row before it, sends it bare): its content still
+ * names its target, which reaches the requester's redacted set (the
+ * page's REDACT set, and the side-set seed), so only its position is
+ * off.  The children leg passes 0: its stub rows are never sent, and each
+ * child is checked by itself.  No line changes form. */
+static void skip_redacted_context(const char *target, struct HistoryMessage **head,
+                                  int page_leg)
+{
+  struct CtxRedactCheck c;
+
+  memset(&c, 0, sizeof(c));
+  c.target = target;
+  hm_responder_skip(head, page_leg, ctx_redacted_here, &c);
+  if (c.h)
+    history_redact_lookup_close(c.h);
+}
+
+/** Answer one line of a children request (CH Q K, W5 Task 14): the context
+ * children this store holds of the msgids in @a list, whether or not it
+ * holds those rows -- the reply index is keyed by the parent's msgid and
+ * written when the child is stored.  Each msgid becomes a stub row and
+ * history_attach_context hangs the children on it, so the rule is the
+ * local attach rule exactly (a TAGMSG or a REDACT, in index order; a child
+ * already in the list is skipped).  The requester's type mask (@a mask,
+ * 0 = all) and the typing-only veto drop what it could not show -- never a
+ * REDACT, which hides its target on the requester whatever the client sees
+ * (W5 Task 15 final fixes); no presence filter here: the requester filters
+ * every row it is sent, as for page context (a responder's replicated
+ * presence records can differ from the origin's, and only the origin holds
+ * a session anchor).  At most min(@a cap, FED_CHILDREN_MAX) children other
+ * than REDACTs, every REDACT besides.  Each child goes after a CH C naming
+ * its parent (send_ch_rows, parents 0: the stubs are not sent).  @a list
+ * is split in place.
+ * @return The children sent, REDACTs included. */
+static int fed_children_answer(struct Client *to, const char *target, const char *reqid,
+                               char *list, unsigned int mask, int cap)
+{
+  const char *ids[FED_K_IDS_MAX];
+  struct HistoryMessage *stubs = NULL, *tail = NULL, *m, **pp;
+  int n, i, sent = 0, kept = 0;
+
+  if (cap <= 0 || cap > FED_CHILDREN_MAX)
+    cap = FED_CHILDREN_MAX;
+  n = hm_parse_ids(list, ids, FED_K_IDS_MAX);
+  for (i = 0; i < n; i++) {
+    m = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
+    ircd_strncpy(m->msgid, ids[i], sizeof(m->msgid));
+    ircd_strncpy(m->target, target, sizeof(m->target));
+    if (tail)
+      tail->next = m;
+    else
+      stubs = m;
+    tail = m;
+  }
+  if (!stubs)
+    return 0;
+  history_attach_context(target, stubs);
+  skip_redacted_context(target, &stubs, 0);
+  /* A REDACT child is never dropped -- not for the requester's type mask
+   * (a client without draft/message-redaction: the requester's own replay
+   * strips the REDACT line, after its redaction filter has used it), nor
+   * for the cap, which counts the other children only.  A requester that
+   * lacks it (a split before catch-up) would show the message (W5 Task 15
+   * final fixes, M-1). */
+  for (pp = &stubs; (m = *pp); ) {
+    if (m->is_context && m->type != HISTORY_REDACT
+        && (!history_type_wanted(mask, m->type)
+            || history_row_is_typing_only(m) || kept >= cap)) {
+      *pp = m->next;
+      m->next = NULL;
+      history_free_messages(m);
+      continue;
+    }
+    if (m->is_context) {
+      sent++;
+      if (m->type != HISTORY_REDACT)
+        kept++;
+    }
+    pp = &m->next;
+  }
+  send_ch_rows(to, reqid, stubs, 0);
+  history_free_messages(stubs);
+  return sent;
+}
+
 /*
  * ms_chathistory - server message handler for S2S chathistory federation
  *
  * P10 Format (optimized for efficiency):
- *   [SERVER] CH Q <target> <subcmd:1char> <ref:T/M/*> <limit> <reqid>   - Query
+ *   [SERVER] CH Q <target> <subcmd:1char> <ref: ts, msgid=<id> or *> <limit> <reqid>   - Query
  *   [SERVER] CH R <reqid> <msgid> <ts> <type> <sender> <account> :<content>  - Response
  *   [SERVER] CH Z <reqid> <msgid> <ts> <type> <sender> <account> :<b64_zstd> - Compressed response
  *   [SERVER] CH E <reqid> <count>   - End response
@@ -6253,7 +8538,10 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
  * the first intermediate server and federation only works between directly
  * linked pairs. Drops (matching prior behavior) when the origin is unknown,
  * local (stale reply after timeout), or would bounce back out the arrival
- * link. */
+ * link.  A line that arrived with client-only tags (an R or a first B
+ * line's ,C, W5 Task 2) goes on with the same tag region -- the row's
+ * time and msgid from the link's stash beside them -- so the origin keeps
+ * the tags across a middle hop. */
 static void forward_fed_reply(struct Client *sptr, struct Client *cptr,
                               int parc, char *parv[])
 {
@@ -6281,7 +8569,10 @@ static void forward_fed_reply(struct Client *sptr, struct Client *cptr,
   for (i = 1; i < parc - 1; i++)
     out += ircd_snprintf(0, out, end - out, "%s%s", i > 1 ? " " : "", parv[i]);
   ircd_snprintf(0, out, end - out, " :%s", parv[parc - 1]);
-  sendcmdto_one(sptr, CMD_CHATHISTORY, origin, "%s", buf);
+  /* sendcmdto_one_ctags sends the plain line when the stash holds no
+   * tags (every other reply), and toward a link that takes no S2S tags. */
+  sendcmdto_one_ctags(sptr, CMD_CHATHISTORY, origin, cli_s2s_time_ms(cptr),
+                      cli_s2s_msgid(cptr), cli_s2s_client_tags(cptr), "%s", buf);
 }
 
 int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
@@ -6302,7 +8593,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
   subcmd = parv[1];
 
   if (strcmp(subcmd, "Q") == 0) {
-    /* Query: Q <target> <subcmd:1char> <ref:T/M/*> <limit> <reqid> [<dest_numeric>] */
+    /* Query: Q <target> <subcmd:1char> <ref: ts, msgid=<id> or *> <limit> <reqid> [<dest_numeric>] */
     char *target, *query_subcmd_str, *ref, *reqid;
     char *dest_numeric = NULL;
     char *ref2 = NULL;
@@ -6313,8 +8604,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     int between_desc = -1;   /* W: walk direction for the overflow trim */
     const char *query_subcmd_full;
     int limit, count;
+    int limit_clamped = 0;   /* the asking server wanted more (fed_limit_clamp) */
     struct HistoryMessage *messages = NULL;
-    struct HistoryMessage *msg;
     enum HistoryRefType ref_type;
     const char *ref_value;
 
@@ -6350,8 +8641,18 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     if (dest_numeric) {
       struct Client *dest = FindNServer(dest_numeric);
       if (dest && dest != &me) {
-        /* Forward to destination via P10 routing — don't process locally */
-        if (requester)
+        /* Forward to destination via P10 routing — don't process locally.
+         * The trailing parameter after the type mask goes on whole: a
+         * SEARCH's selectors, a children request's msgid list (CH Q K).
+         * A middle hop used to re-emit the parameters only up to the mask,
+         * so the far store got neither: it matched every row for a SEARCH
+         * (W5 Task 14, F-1).  An older middle hop still drops it. */
+        if (requester && parc >= 12 && parv[11])
+          sendcmdto_one(sptr, CMD_CHATHISTORY, dest, "Q %s %s %s %d %s %s %s %s %s :%s",
+                        target, query_subcmd_str, ref, limit, reqid,
+                        dest_numeric, ref2 ? ref2 : "*", requester,
+                        parv[10][0] ? parv[10] : "0", parv[11]);
+        else if (requester)
           sendcmdto_one(sptr, CMD_CHATHISTORY, dest, "Q %s %s %s %d %s %s %s %s%s%s",
                         target, query_subcmd_str, ref, limit, reqid,
                         dest_numeric, ref2 ? ref2 : "*", requester,
@@ -6386,14 +8687,54 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       sc.to = sptr;
       sc.reqid = reqid;
       sc.n = 0;
-      if (history_is_available())
-        history_redact_index_scan(since, lim, rdx_scan_emit_cb, &sc, &trunc);
+      if (!history_is_available()) {
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
+      /* A scan that could not start (no redact_index CF, the iterator
+       * failed) answered nothing: say so (U), or the requester reads a
+       * complete round and moves its watermark past every redaction this
+       * store holds.  A row unreadable mid-scan is skipped, as before. */
+      if (history_redact_index_scan(since, lim, rdx_scan_emit_cb, &sc, &trunc) < 0) {
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
       Debug((DEBUG_DEBUG, "CH Q D: since %llu -> %d row(s) trunc %d for %s",
              (unsigned long long)since, sc.n, trunc, reqid));
       if (trunc)
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d T", reqid, sc.n);
       else
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, sc.n);
+      return 0;
+    }
+
+    /* Children request (W5 Task 14): the context children of the msgids a
+     * requester's page holds, whatever this store's own page would be.
+     *   CH Q <target> K <+|*> <cap> <reqid>K <dest> * <P|F><yxx> <mask> :<msgid> ...
+     * '+' = more lines of this request follow, '*' = the last.  Stateless
+     * per line: each is answered as it comes, and one E follows the '*'
+     * line (P10 is FIFO per link and the path to us is fixed, so it is the
+     * last to arrive).  Only ever sent addressed, to a store whose CH A S
+     * carried K: one without a destination is ignored, never propagated.
+     * A line whose list an older middle hop dropped is answered with
+     * nothing. */
+    if (query_subcmd_str[0] == 'K' && query_subcmd_str[1] == '\0') {
+      int last = !(ref[0] == '+' && ref[1] == '\0');
+      int n = 0;
+
+      if (!dest_numeric)
+        return 0;
+      if (!history_is_available()) {
+        if (last)
+          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
+      if (IsChannelName(target) && parc >= 12 && !EmptyString(parv[11]))
+        n = fed_children_answer(sptr, target, reqid, parv[11], req_type_mask, limit);
+      Debug((DEBUG_DEBUG, "CH Q K: %s %s -> %d child(ren)%s", target, reqid, n,
+             last ? ", last line" : ""));
+      if (last)
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, n);
       return 0;
     }
 
@@ -6433,60 +8774,68 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       }
     }
 
-    /* TARGETS: handle before channel check (uses * as target) */
+    /* TARGETS (W5 Task 11): the named requester's own targets this store
+     * holds above the window's lower bound -- in-window rows first,
+     * nearest the first selector, veto rows last (hm_targets_responder),
+     * at most CH_T_MAX_ROWS, then E <reqid> <n> [T].  The requester is
+     * named by P<yxx> and, from a Task 11 origin, its identity
+     * (parv[11]: targets_requester); one this store cannot name, an
+     * unparsable span or a read error is answered E <reqid> 0 U, never a
+     * walk over every target.  A PM pair index this start could not
+     * rebuild may lack pairs: the rows it has (every channel, the pairs the
+     * index holds) still go, then E <reqid> <n> [T]U -- every linkable
+     * origin keeps CH T rows and reads U as an unanswered store, so the
+     * page keeps them and is partial (W5 Push F; it was a bare E 0 U). */
     if (query_subcmd_str[0] == 'T') {
-      struct HistoryTarget *targets = NULL;
-      struct HistoryTarget *tgt;
+      struct HistoryTarget *targets = NULL, *tgt;
+      struct Client *rq;
       char *comma;
-      char ts1_buf[HISTORY_TIMESTAMP_LEN], ts2_buf[HISTORY_TIMESTAMP_LEN];
-      int tgt_count;
-      int fetch_limit;
+      uint64_t first_ms = 0, second_ms = 0;
+      int n, cut = 0, ok, index_short;
 
       if (!history_is_available()) {
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
         return 0;
       }
 
-      /* Parse dual timestamp from ref: <ts1>,<ts2> */
+      /* Parse dual timestamp from ref: <ts1>,<ts2>, in the client's order */
       comma = strchr(ref, ',');
       if (!comma) {
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
         return 0;
       }
       *comma = '\0';
-      ircd_strncpy(ts1_buf, ref, sizeof(ts1_buf) - 1);
-      ircd_strncpy(ts2_buf, comma + 1, sizeof(ts2_buf) - 1);
-      *comma = ',';  /* Restore for propagation */
-
-      /* Over-fetch to give originating server room for access filtering */
-      fetch_limit = limit * 3;
-      if (fetch_limit > 500)
-        fetch_limit = 500;
-
-      /* Filter for the REQUESTER when the origin named it (its
-       * membership and identity are network-wide); otherwise the
-       * unfiltered walk, and the origin filters what it can. */
-      {
-        struct Client *rq = NULL;
-        if (requester && (requester[0] == 'P' || requester[0] == 'F') && requester[1])
-          rq = findNUser(requester + 1);
-        tgt_count = history_query_targets(ts1_buf, ts2_buf, /*include_newer=*/1,
-                                          fetch_limit, &targets,
-                                          rq ? targets_visible_cb : NULL, rq);
-      }
-      if (tgt_count <= 0) {
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+      ok = hm_targets_ref_ms(ref, &first_ms) == 0
+           && hm_targets_ref_ms(comma + 1, &second_ms) == 0;
+      *comma = ',';
+      if (!ok) {
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
         return 0;
       }
 
-      /* Send CH T responses */
-      for (tgt = targets; tgt; tgt = tgt->next) {
+      /* A pair index this start could not rebuild may lack pairs: the
+       * answer may be missing some -- U after the rows it has. */
+      index_short = feature_bool(FEAT_CHATHISTORY_PRIVATE) && !history_pm_index_whole();
+      rq = targets_requester(requester, (parc >= 12 && !EmptyString(parv[11])) ? parv[11] : NULL);
+      if (!rq) {
+        Debug((DEBUG_DEBUG, "CH Q T %s: requester %s %s not named here", reqid,
+               requester ? requester : "-", (parc >= 12 && parv[11]) ? parv[11] : "-"));
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
+      if (targets_collect(rq, first_ms < second_ms ? first_ms : second_ms, &targets) < 0) {
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
+      n = hm_targets_responder(&targets, first_ms, second_ms, CH_T_MAX_ROWS, &cut);
+      for (tgt = targets; tgt; tgt = tgt->next)
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "T %s %s %s",
                       reqid, tgt->target, tgt->last_timestamp);
-      }
-
-      /* End marker */
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, tgt_count);
+      if (cut || index_short)
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d %s%s", reqid, n,
+                      cut ? "T" : "", index_short ? "U" : "");
+      else
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, n);
       history_free_targets(targets);
       return 0;
     }
@@ -6497,19 +8846,58 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
 
     /* Check if we have history backend */
     if (!history_is_available()) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
       return 0;
     }
 
-    /* Parse S2S reference format (T..., M..., *) */
-    if (parse_s2s_reference(ref, &ref_type, &ref_value) != 0) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+    /* Parse the S2S reference (a timestamp, msgid=<id>, a bare msgid, or *) */
+    if (chathistory_parse_s2s_ref(ref, &ref_type, &ref_value) != 0) {
+      /* Malformed: nothing could be looked up, which is not "nothing here"
+       * -- the page is partial (U), as an empty msgid= used to answer. */
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
       return 0;
     }
 
     /* Parse single-char subcmd */
     query_subcmd_char = query_subcmd_str[0];
     query_subcmd_full = s2s_to_subcmd(query_subcmd_char);
+
+    /* A page selector this store cannot place (review A1b, issue 214):
+     * not a row of the target here and not an id of the form this family
+     * mints -- a legacy id the origin's target holds and this one does
+     * not -- or a timestamp this store cannot read (an origin on an
+     * older build passes a client's "+00:00" or "z" through).  The walk would come back empty, and a bare "E <reqid> 0" reads
+     * at the origin as "this store has nothing in the span", which lets
+     * the page claim draft/chathistory-end with this store's rows never
+     * looked for.  Answer U, "never answered the query" (the flag the
+     * origin already has for no store, an unknown subcommand, a read
+     * error): it withholds the end tag and marks the page partial, as for
+     * any store that could not answer.  An origin from before the U flag
+     * ignores the trailing parameter and reads it as before. */
+    if (query_subcmd_char == 'L' || query_subcmd_char == 'B'
+        || query_subcmd_char == 'A' || query_subcmd_char == 'R'
+        || query_subcmd_char == 'W') {
+      char ts[HISTORY_TIMESTAMP_LEN];
+      enum HistoryRefType t2;
+      const char *v2;
+      int unplaced = ref_type == HISTORY_REF_MSGID
+                     ? history_msgid_ref_timestamp(target, ref_value, ts) < 0
+                     : ref_type == HISTORY_REF_TIMESTAMP
+                       && history_ref_to_unix(ref_value, ts, sizeof(ts)) != 0;
+      if (!unplaced && query_subcmd_char == 'W' && ref2
+          && chathistory_parse_s2s_ref(ref2, &t2, &v2) == 0) {
+        if (t2 == HISTORY_REF_MSGID)
+          unplaced = history_msgid_ref_timestamp(target, v2, ts) < 0;
+        else if (t2 == HISTORY_REF_TIMESTAMP)
+          unplaced = history_ref_to_unix(v2, ts, sizeof(ts)) != 0;
+      }
+      if (unplaced) {
+        Debug((DEBUG_DEBUG, "CH Q %s %c: a selector this store cannot place: E U",
+               reqid, query_subcmd_char));
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+        return 0;
+      }
+    }
 
     /* Presence-aware paging on the responder.  The requester names its
      * client (P<yxx> / F<yxx>, F = ":full" requested) so a storage
@@ -6540,6 +8928,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * probe counts VISIBLE rows (audit #8). */
     struct HistoryRowFilter fed_bare;
     struct HistoryRowFilter *fed_hook = presence_query_filter_hook(fed_pf);
+    int walk_truncated = 0;   /* fed_hook->truncated, read before the close */
+    int around_exhausted = 1; /* R: both walks ran out (history_query_around) */
     if (!fed_hook) {
       memset(&fed_bare, 0, sizeof(fed_bare));
       fed_hook = &fed_bare;
@@ -6547,6 +8937,16 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     fed_hook->type_mask = req_type_mask;
     fed_hook->veto = typing_only_veto;
     fed_hook->veto_ctx = NULL;
+
+    /* The limit is the asking server's word: bound it by what a requester
+     * keeps for one request (fed_limit_clamp) for every subcommand below
+     * that walks by it (L/B/A/R/W/S).  The pages used to take it as sent:
+     * a huge one read and sent the whole target, the requester keeping
+     * the first MAX_FED_MESSAGES to arrive (the oldest, for L and B); one
+     * at INT_MAX overflowed the limit+1 probe, and a negative one walked
+     * nothing and answered "nothing here".  Taken from the text, not the
+     * atoi() above, which the forwarding and the D/K lines keep using. */
+    limit = fed_limit_clamp(parv[5], &limit_clamped);
 
     /* Query local LMDB based on subcommand.  For the linear shapes
      * (L/B/A) probe limit+1: an over-limit result marks this response
@@ -6557,7 +8957,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * collect reverse (latest-first) into a chronological list, so
      * their overflow is the HEAD (oldest); A walks forward, so its
      * overflow is the TAIL (newest).  R (around) is bidirectional --
-     * no probe, never flagged. */
+     * no probe: flagged when either side's walk filled up (#214; it was
+     * never flagged, so a responder's short AROUND page with a full back
+     * half read as "nothing more" at the origin). */
     if (query_subcmd_char == 'L') {
       count = history_query_latest(target, ref_type, ref_value, limit + 1,
                                    &messages, fed_hook);
@@ -6569,15 +8971,17 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
                                   &messages, fed_hook);
     } else if (query_subcmd_char == 'R') {
       count = history_query_around(target, ref_type, ref_value, limit,
-                                   &messages, fed_hook);
+                                   &messages, fed_hook, &around_exhausted);
     } else if (query_subcmd_char == 'W') {
       /* BETWEEN: second reference arrives as the optional trailing
        * param (after dest_numeric). */
       enum HistoryRefType ref_type2;
       const char *ref_value2;
-      if (!ref2 || parse_s2s_reference(ref2, &ref_type2, &ref_value2) != 0) {
+      if (!ref2 || chathistory_parse_s2s_ref(ref2, &ref_type2, &ref_value2) != 0) {
+        /* As for the first reference: nothing could be looked up, so the
+         * page is partial (U), not "nothing here". */
         presence_query_filter_close(fed_pf);
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
         return 0;
       }
       count = history_query_between(target, ref_type, ref_value,
@@ -6592,79 +8996,147 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
        * or * as ref2, the selectors as the trailing parameter (parv[11]), the
        * requester's presence already opened above.  Rows go back with
        * the page machinery; E carries T when our scan budget cut the
-       * window short. */
-      struct SearchMatch ssm;
-      struct HistoryMessage *rows = NULL, *r;
-      int budget = SEARCH_SCAN_MAX, truncated = 0, n = 0;
-      char selbuf[BUFSIZE];
+       * window short.  The walk drops a redacted match itself, so an
+       * older requester, which does not check, never receives one.
+       *
+       * Everything here is parsing and copying: the scan is a store job
+       * (struct SearchJob), which owns the presence filter from here on
+       * and answers from search_job_done(). */
+      struct SearchJob *sj;
+      struct SearchMatch *ssm;
       char before_buf[HISTORY_TIMESTAMP_LEN];
-      memset(&ssm, 0, sizeof(ssm));
+      int clamped = limit_clamped;
+
+      /* The limit is the asking server's word, and every job holds its
+       * rows until it is answered: it was bounded above by what a
+       * requester keeps for one request (fed_limit_clamp; add_fed_message
+       * drops a row past MAX_FED_MESSAGES).  This server's CHATHISTORY_MAX
+       * is not the bound: the requester applied its own, and the two may
+       * differ.  A requester that asked for more gets the newest
+       * MAX_FED_MESSAGES matches and T -- before, it was sent them all,
+       * oldest first, and kept the first MAX_FED_MESSAGES to arrive. */
+
       ircd_strncpy(before_buf, ref_type == HISTORY_REF_TIMESTAMP && ref_value ? ref_value : "",
                    sizeof(before_buf) - 1);
       before_buf[sizeof(before_buf) - 1] = '\0';
-      if (ref2) {
-        enum HistoryRefType t2;
-        const char *v2;
-        if (parse_s2s_reference(ref2, &t2, &v2) == 0 && t2 == HISTORY_REF_TIMESTAMP && v2)
-          ssm.after_ms = (int64_t)history_parse_ms(v2);
-      }
-      selbuf[0] = '\0';
-      if (parc >= 12 && parv[11])
-        ircd_strncpy(selbuf, parv[11], sizeof(selbuf) - 1);
-      {
-        char *q = selbuf, *tok;
-        while ((tok = q) && *tok) {
-          char *sp = strchr(tok, ' ');
-          if (sp) { *sp = '\0'; q = sp + 1; } else q = tok + strlen(tok);
-          if (0 == strncmp(tok, "from=", 5)) {
-            ircd_strncpy(ssm.from, tok + 5, sizeof(ssm.from));
-            search_sel_unescape(ssm.from);
-          } else if (0 == strncmp(tok, "text=", 5)) {
-            search_sel_unescape(tok + 5);
-            if (tok[5])
-              ssm.text = tok + 5;
-          }
-        }
-      }
-      Debug((DEBUG_DEBUG, "CH Q S: target %s before '%s' after %lld limit %d from '%s' text '%s' reftype %d",
-             target, before_buf, (long long)ssm.after_ms, limit, ssm.from,
-             ssm.text ? ssm.text : "", (int)ref_type));
       if (!before_buf[0]) {
+        Debug((DEBUG_DEBUG, "CH Q S: target %s %s: no <before> (reftype %d)",
+               target, reqid, (int)ref_type));
         presence_query_filter_close(fed_pf);
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
         return 0;
       }
-      n = search_walk(target, before_buf, limit, &ssm, &budget, fed_hook, &rows, &truncated);
-      Debug((DEBUG_DEBUG, "CH Q S: %s -> %d row(s), truncated %d, budget left %d", target, n, truncated, budget));
-      presence_query_filter_close(fed_pf);
+
+      sj = (struct SearchJob *)MyCalloc(1, sizeof(*sj));
+      ssm = &sj->sm;
+      memcpy(sj->before, before_buf, sizeof(sj->before));
+      if (ref2) {
+        enum HistoryRefType t2;
+        const char *v2;
+        if (chathistory_parse_s2s_ref(ref2, &t2, &v2) == 0 && t2 == HISTORY_REF_TIMESTAMP && v2)
+          ssm->after_ms = (int64_t)history_parse_ms(v2);
+      }
+      if (parc >= 12 && parv[11])
+        ircd_strncpy(sj->sel, parv[11], sizeof(sj->sel) - 1);
+      {
+        char *q = sj->sel, *tok;
+        int bad_from = 0;
+        while ((tok = q) && *tok) {
+          char *sp = strchr(tok, ' ');
+          if (sp) { *sp = '\0'; q = sp + 1; } else q = tok + strlen(tok);
+          if (0 == strncmp(tok, "from=", 5)) {
+            /* Unescape in place first: the escaped form may be longer
+             * than a nick, and copying it first cut it. */
+            search_sel_unescape(tok + 5);
+            if (strlen(tok + 5) >= sizeof(ssm->from))
+              bad_from = 1;   /* cut, it would match a shorter nick */
+            else
+              ircd_strncpy(ssm->from, tok + 5, sizeof(ssm->from));
+          } else if (0 == strncmp(tok, "text=", 5)) {
+            search_sel_unescape(tok + 5);
+            if (tok[5])
+              ssm->text = tok + 5;
+          }
+        }
+        /* Never for a text one line carries (IRCD_UTF8_NEEDLE_MAX): it
+         * cannot be searched as asked, so the answer is partial. */
+        if (search_set_text(ssm, ssm->text) != 0) {
+          MyFree(sj);
+          presence_query_filter_close(fed_pf);
+          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+          return 0;
+        }
+        /* A nick longer than ours: no row here can match it, as the
+         * requester's own check (m_search) would have said. */
+        if (bad_from) {
+          MyFree(sj);
+          presence_query_filter_close(fed_pf);
+          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+          return 0;
+        }
+      }
+      Debug((DEBUG_DEBUG, "CH Q S: target %s before '%s' after %lld limit %d from '%s' text '%s' reftype %d",
+             target, before_buf, (long long)ssm->after_ms, limit, ssm->from,
+             ssm->text ? ssm->text : "", (int)ref_type));
+
+      /* What the scan may not read for itself, as of now.  The presence
+       * hook's context is the filter, a copy of the requester's record
+       * (presence_query_filter_open), so the hook travels as it is. */
+      sj->job.ops = &search_job_ops;
+      sj->job.link = sptr;
+      ircd_strncpy(sj->origin_yxx, cli_yxx(sptr), sizeof(sj->origin_yxx));
+      DupString(sj->reqid, reqid);
+      DupString(sj->target, target);
+      sj->limit = limit;
+      sj->clamped = clamped;
+      sj->pf = fed_pf;
       fed_pf = NULL;
-      if (n < 0) {
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+      sj->base = *fed_hook;       /* hook and context, type mask, veto */
+      sj->base.live_inc_set = 1;
+      sj->base.live_inc = history_live_incarnation(target);
+      sj->view = history_view_open();
+      sj->base.view = sj->view;
+      if (!sj->view) {
+        /* No snapshot: the walk would have failed on it the same way. */
+        sj->count = -1;
+        search_job_done(&sj->job, 1);
         return 0;
       }
-      for (r = rows; r; r = r->next)
-        send_ch_response(sptr, reqid, r);
-      if (truncated)
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d T", reqid, n);
-      else
-        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, n);
-      history_free_messages(rows);
+      /* The requester gives up after its CHATHISTORY_TIMEOUT; ours is the
+       * best guess at it.  If its own is longer, the "U" a dropped scan
+       * is answered with (search_job_done()) ends its wait at once. */
+      if (feature_int(FEAT_CHATHISTORY_TIMEOUT) > 0)
+        sj->job.expire = time(NULL) + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+      store_job_start(&sj->job);  /* may have answered and freed it already */
       return 0;
     } else if (query_subcmd_char == 'X') {
       presence_query_filter_close(fed_pf);
       fed_pf = NULL;
-      /* Exact message lookup by msgid — used for federated REDACT.
-       * ref is M<msgid> format from S2S. ref_value is the msgid.
-       */
-      if (ref_type == HISTORY_REF_MSGID && ref_value) {
+      /* Exact message lookup by msgid -- used for federated REDACT.  The
+       * reference is M<msgid> (start_redact_fed_query): the prefix keeps a
+       * msgid whose server numeric starts with a digit from reading as a
+       * timestamp.  chathistory_parse_s2s_ref does not strip it -- 80859cb2 took
+       * the T/M prefixes out of the page queries before X was added -- so
+       * every X lookup used to look up "M<msgid>" and answer E 0: strip
+       * it here.  Anything else is malformed. */
+      if (ref[0] == 'M' && ref[1]) {
         struct HistoryMessage *single_msg = NULL;
-        int lrc = history_lookup_message(target, ref_value, &single_msg);
+        /* A row of the channel's previous incarnation is not found. */
+        int lrc = history_lookup_live_message(target, ref + 1, &single_msg);
         if (lrc == 0 && single_msg) {
-          send_ch_response(sptr, reqid, single_msg);
+          /* The row first, then its context children, each after its
+           * CH C: a REDACT among them tells the requester the message is
+           * already redacted (a repeat is an idempotent success there).
+           * An older requester reads only the first row -- the parent --
+           * and ignores the rest.  E counts the row alone, as for pages. */
+          history_attach_context(target, single_msg);
+          send_ch_rows(sptr, reqid, single_msg, 1);
           sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 1", reqid);
           history_free_messages(single_msg);
         } else {
-          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+          /* A read error is no answer (U), not "no such row". */
+          sendcmdto_one(&me, CMD_CHATHISTORY, sptr,
+                        lrc < 0 ? "E %s 0 U" : "E %s 0", reqid);
           if (single_msg)
             history_free_messages(single_msg);
         }
@@ -6675,14 +9147,26 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     } else {
       /* Unsupported subcommand for federation */
       presence_query_filter_close(fed_pf);
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
       return 0;
     }
+    /* A presence hook lives inside fed_pf: read what the walk left on it
+     * before the close frees it (the flag used to be read after). */
+    walk_truncated = fed_hook->truncated;
     presence_query_filter_close(fed_pf);
     fed_pf = NULL;
+    fed_hook = NULL;
 
-    if (count <= 0) {
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+    if (count < 0) {
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+      return 0;
+    }
+    if (count == 0) {
+      /* Nothing visible, but a walk that gave up (scan cap) or an AROUND
+       * side that never looked has not run out: T, as for a full page. */
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr,
+                    (walk_truncated || !around_exhausted) ? "E %s 0 T" : "E %s 0",
+                    reqid);
       return 0;
     }
 
@@ -6694,7 +9178,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
        * origin must not stamp chathistory-end on it.  Every local path
        * honours hook->truncated through query_page_complete; the
        * responder did not (re-review R8). */
-      if (fed_hook && fed_hook->truncated)
+      if (walk_truncated)
+        truncated = 1;
+      if (query_subcmd_char == 'R' && !around_exhausted)
         truncated = 1;
       if ((query_subcmd_char == 'L' || query_subcmd_char == 'B'
            || query_subcmd_char == 'A' || query_subcmd_char == 'W')
@@ -6702,13 +9188,15 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         truncated = 1;
         if (query_subcmd_char == 'A'
             || (query_subcmd_char == 'W' && between_desc == 0)) {
-          struct HistoryMessage *m = messages;
+          /* Keep the first `limit` rows (none for a limit of 0: the walk
+           * then read only the probe row, which used to be sent). */
+          struct HistoryMessage **mp = &messages;
           int n;
-          for (n = 1; n < limit && m; n++)
-            m = m->next;
-          if (m && m->next) {
-            history_free_messages(m->next);
-            m->next = NULL;
+          for (n = 0; n < limit && *mp; n++)
+            mp = &(*mp)->next;
+          if (*mp) {
+            history_free_messages(*mp);
+            *mp = NULL;
           }
         } else {
           struct HistoryMessage *extra = messages;
@@ -6726,55 +9214,28 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
        * splice on it, older requesters ignore the unknown subcommand
        * and see the child as an ordinary row (harmless). */
       history_attach_context(target, messages);
+      /* A reaction this store knows is redacted is not declared or sent
+       * (W5 Task 15 fix round 1): a requester without its REDACT -- one
+       * that missed it across a split, one with no store -- would show it. */
+      skip_redacted_context(target, &messages, 1);
 
-      /* Send response messages.
-       * Uses base64 chunked encoding for long content (>400 bytes).
+      /* Send response messages (each context child after its CH C).
+       * send_ch_response picks the line form per row:
        * - CH R: normal response (content as-is)
        * - CH B: base64 encoded response (with chunking if needed)
        */
-      {
-        const char *last_parent = NULL;
-        for (msg = messages; msg; msg = msg->next) {
-          if (msg->is_context && last_parent) {
-            /* The child's client-only tags (reactions live entirely in
-             * them) ride the declaration -- the R row's trailing param
-             * is the content, which is empty for a TAGMSG. */
-            if (msg->client_tags[0]) {
-              /* Measure the line like the R/B rows: client_tags is 512
-               * wide and the header ~170, so msgq would cut a long tag
-               * set mid-tag and the receiver stored the fragment
-               * verbatim (re-review R13).  Drop whole tags from the
-               * end at ';' boundaries until it fits. */
-              char ctags[512];
-              size_t over = 3 + 4 /* CH C */ + 4 /* spaces */ + 2 /* " :" */
-                          + strlen(reqid) + strlen(last_parent) + strlen(msg->msgid);
-              size_t room = (over + 4 < 510) ? (size_t)(510 - over - 4) : 0;
-              ircd_strncpy(ctags, msg->client_tags, sizeof(ctags) - 1);
-              ctags[sizeof(ctags) - 1] = '\0';
-              while (strlen(ctags) > room) {
-                char *semi = strrchr(ctags, ';');
-                if (!semi) { ctags[0] = '\0'; break; }
-                *semi = '\0';
-              }
-              if (ctags[0])
-                sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "C %s %s %s :%s",
-                              reqid, last_parent, msg->msgid, ctags);
-              else
-                sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "C %s %s %s",
-                              reqid, last_parent, msg->msgid);
-            } else
-              sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "C %s %s %s",
-                            reqid, last_parent, msg->msgid);
-          }
-          else if (!msg->is_context)
-            last_parent = msg->msgid;
-          send_ch_response(sptr, reqid, msg);
-        }
-      }
+      send_ch_rows(sptr, reqid, messages, 1);
 
       /* Send end marker; trailing T = this result was truncated at the
-       * requested limit (optional param, ignored by older parsers). */
-      if (truncated)
+       * requested limit (optional param, ignored by older parsers).  A
+       * result cut at the bound below what the asking server asked for
+       * is also U: its page cannot hold what it asked for, and gets the
+       * mark it gave itself when it dropped the rows past its own cap
+       * (add_fed_message: truncated and partial).  An origin from before
+       * U reads the first letter, T, as it always has. */
+      if (truncated && limit_clamped)
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d TU", reqid, count);
+      else if (truncated)
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d T", reqid, count);
       else
         sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s %d", reqid, count);
@@ -6787,40 +9248,44 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * Marks the (following or already-received) child row as a
      * context child of parent for splice-after-parent handling. */
     struct FedRequest *req;
-    struct HistoryMessage *m;
+    int k_leg;
 
     if (parc < 5)
       return 0;
 
-    req = find_fed_request(parv[2]);
+    req = find_fed_request_leg(parv[2], &k_leg);
     if (!req) {
       forward_fed_reply(sptr, cptr, parc, parv);
       return 0;
     }
 
-    if (req->ctx_pair_count < MAX_FED_CTX) {
-      struct FedCtxPair *pair = &req->ctx_pairs[req->ctx_pair_count++];
-      ircd_strncpy(pair->child, parv[4], sizeof(pair->child) - 1);
-      ircd_strncpy(pair->parent, parv[3], sizeof(pair->parent) - 1);
-      if (parc > 5 && parv[5])
-        ircd_strncpy(pair->tags, parv[5], sizeof(pair->tags) - 1);
+    if (k_leg) {
+      /* The children leg (W5 Task 14): kept until its row comes, which
+       * removes it (add_fed_child).  A full table leaves the row to name
+       * its parent itself (hm_context_parent). */
+      if (req->k_decl_count < FED_K_DECL_MAX) {
+        struct FedCtxPair *pair = &req->k_decl[req->k_decl_count++];
+        ircd_strncpy(pair->child, parv[4], sizeof(pair->child));
+        ircd_strncpy(pair->parent, parv[3], sizeof(pair->parent));
+        pair->tags[0] = '\0';
+        if (parc > 5 && parv[5])
+          ircd_strncpy(pair->tags, parv[5], sizeof(pair->tags));
+      }
+      return 0;
     }
 
-    /* Row may have arrived ahead of the declaration */
-    for (m = req->fed_msgs; m; m = m->next) {
-      if (strcmp(m->msgid, parv[4]) == 0) {
-        m->is_context = 1;
-        ircd_strncpy(m->ctx_parent, parv[3], sizeof(m->ctx_parent) - 1);
-        if (parc > 5 && parv[5] && !m->client_tags[0])
-          ircd_strncpy(m->client_tags, parv[5], sizeof(m->client_tags) - 1);
-        break;
-      }
-    }
+    /* The page leg (W5 Task 15 fix round 1): kept until its row comes,
+     * which takes it out (remove-on-match), so the 65th and later
+     * declarations of a page are honoured; a row that came first becomes
+     * the child now (hm_leg_declare).  A full table is recorded: only then
+     * may an undeclared row be derived as context (F-3's fallback). */
+    hm_leg_declare(&req->leg, parv[3], parv[4], (parc > 5 && parv[5]) ? parv[5] : "",
+                   MAX_FED_CONTEXT);
   }
   else if (strcmp(subcmd, "R") == 0) {
     /* Response: R <reqid> <msgid> <ts> <type> <sender> <account> :<content> */
     char *reqid, *msgid, *timestamp, *sender, *account, *content;
-    int type;
+    int type, k_leg;
     struct FedRequest *req;
 
     if (parc < 8)
@@ -6834,15 +9299,22 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     account = parv[7];
     content = (parc > 8) ? parv[8] : "";
 
-    /* Find the request */
-    req = find_fed_request(reqid);
+    /* Find the request (and leg: <reqid>K is the children leg's) */
+    req = find_fed_request_leg(reqid, &k_leg);
     if (!req) {
       forward_fed_reply(sptr, cptr, parc, parv);
       return 0;
     }
 
-    /* Add message to federated results */
-    add_fed_message(req, msgid, timestamp, type, sender, account, content);
+    /* Add message to federated results, with the client-only tags the
+     * line's ,C segment brought (parse_server's per-line stash of this
+     * link; empty from a responder that sends none). */
+    if (k_leg)
+      add_fed_child(req, msgid, timestamp, type, sender, account, content,
+                    cli_s2s_client_tags(cptr));
+    else
+      add_fed_message(req, msgid, timestamp, type, sender, account, content,
+                      cli_s2s_client_tags(cptr));
   }
   else if (strcmp(subcmd, "D") == 0) {   /* a redaction from the catch-up scan */
     struct rdx_reply rr;
@@ -6861,7 +9333,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * Content is base64-encoded zstd-compressed data for bandwidth savings.
      */
     char *reqid, *msgid, *timestamp, *sender, *account, *b64_content;
-    int type;
+    int type, k_leg;
     struct FedRequest *req;
 
     if (parc < 8)
@@ -6875,8 +9347,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     account = parv[7];
     b64_content = (parc > 8) ? parv[8] : "";
 
-    /* Find the request */
-    req = find_fed_request(reqid);
+    /* Find the request (and leg) */
+    req = find_fed_request_leg(reqid, &k_leg);
     if (!req) {
       forward_fed_reply(sptr, cptr, parc, parv);
       return 0;
@@ -6891,29 +9363,38 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * code passed the decompressed record blob VERBATIM as message
      * content -- header bytes rendered as message text for any
      * compressed (>threshold) record served over federation.  Wire
-     * msgid/ts/sender/account stay authoritative for parity with R/B;
-     * record client_tags are dropped like R/B drop them (tags-over-
-     * federation is a separate, pre-existing wire gap). */
+     * msgid/ts/sender/account stay authoritative for parity with R/B.
+     * The record's client_tags are the row's: they ride the payload, so
+     * Z needs no ,C segment, and they are kept like an R or B line's ,C
+     * tags (W5 Task 2). */
     {
       char *decoded;
       size_t decoded_len;
 
-      (void)type; /* wire copy; the record's own type is authoritative */
+      /* type: the wire copy; the record's own type is authoritative, the
+       * wire's names a row lost before it was read (fed_row_lost). */
       if (ch_base64_decode(b64_content, strlen(b64_content), &decoded, &decoded_len)) {
         struct HistoryMessage rec;
         memset(&rec, 0, sizeof(rec));
         if (history_deserialize_record(decoded, decoded_len, &rec) == 0) {
-          add_fed_message(req, msgid, timestamp, rec.type, sender, account,
-                          rec.content);
+          if (k_leg)
+            add_fed_child(req, msgid, timestamp, rec.type, sender, account,
+                          rec.content, rec.client_tags);
+          else
+            add_fed_message(req, msgid, timestamp, rec.type, sender, account,
+                            rec.content, rec.client_tags);
         } else {
           Debug((DEBUG_DEBUG, "CH Z: undecodable record for %s, dropping", msgid));
+          fed_row_lost(req, k_leg, msgid, type);
         }
         MyFree(decoded);
-      }
+      } else
+        fed_row_lost(req, k_leg, msgid, type);
     }
 #else
     /* No zstd support - can't decompress, skip this message */
     Debug((DEBUG_DEBUG, "CH Z: Received compressed response but USE_ZSTD not enabled"));
+    fed_row_lost(req, k_leg, msgid, type);
 #endif
   }
   else if (strcmp(subcmd, "B") == 0) {
@@ -6928,6 +9409,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     char chunk_key[128];
     int has_more = 0;
     int is_continuation = 0;
+    int k_leg;
 
     /* The shortest form is the final continuation, "B <reqid> <msgid>
      * :<b64>" (parc 5).  A 4-param line has no data: the continuation
@@ -6940,8 +9422,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     reqid = parv[2];
     msgid = parv[3];
 
-    /* Find the request */
-    req = find_fed_request(reqid);
+    /* Find the request (and leg; the chunk key below carries the reqid as
+     * sent, so the two legs' chunks never meet) */
+    req = find_fed_request_leg(reqid, &k_leg);
     if (!req) {
       forward_fed_reply(sptr, cptr, parc, parv);
       return 0;
@@ -6987,9 +9470,16 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       if (!chunk)
         return 0;  /* Continuation without start */
     } else {
-      chunk = create_chunk(reqid, msgid, parv[4], atoi(parv[5]), parv[6], parv[7]);
-      if (!chunk)
-        return 0;  /* No slots available */
+      /* Only the first line carries the row's ,C tags: keep them for
+       * the final chunk. */
+      chunk = create_chunk(reqid, msgid, parv[4], atoi(parv[5]), parv[6], parv[7],
+                           cli_s2s_client_tags(cptr));
+      if (!chunk) {
+        /* No slot: the row is lost before it is read.  Its continuations
+         * find no chunk and are ignored. */
+        fed_row_lost(req, k_leg, msgid, atoi(parv[5]));
+        return 0;
+      }
     }
     chunk->link = cptr;   /* track origin link for per-link cleanup */
 
@@ -7002,10 +9492,15 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       size_t decoded_len;
 
       if (ch_base64_decode(chunk->b64_data, chunk->b64_len, &decoded, &decoded_len)) {
-        add_fed_message(req, chunk->msgid, chunk->timestamp, chunk->type,
-                        chunk->sender, chunk->account, decoded);
+        if (k_leg)
+          add_fed_child(req, chunk->msgid, chunk->timestamp, chunk->type,
+                        chunk->sender, chunk->account, decoded, chunk->client_tags);
+        else
+          add_fed_message(req, chunk->msgid, chunk->timestamp, chunk->type,
+                          chunk->sender, chunk->account, decoded, chunk->client_tags);
         MyFree(decoded);
-      }
+      } else
+        fed_row_lost(req, k_leg, chunk->msgid, chunk->type);
       free_chunk(chunk);
     }
   }
@@ -7027,12 +9522,12 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       return 0;
     }
 
-    add_fed_target(req, target, last_timestamp);
+    add_fed_target(req, sptr, target, last_timestamp);
   }
   else if (strcmp(subcmd, "E") == 0) {
     /* End: E <reqid> <count> */
     char *reqid;
-    int count;
+    int count, k_leg;
     struct FedRequest *req;
 
     if (parc < 4)
@@ -7041,18 +9536,50 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     reqid = parv[2];
     count = atoi(parv[3]);
 
-    /* Find the request */
-    req = find_fed_request(reqid);
+    /* Find the request (and leg) */
+    req = find_fed_request_leg(reqid, &k_leg);
     if (!req) {
       forward_fed_reply(sptr, cptr, parc, parv);
       return 0;
     }
 
-    /* Optional trailing T: that server's result hit its limit.  OR
-     * across servers -- any truncated contributor means the aggregate
-     * cannot claim completeness. */
-    if (parc > 4 && parv[4] && parv[4][0] == 'T')
-      req->fed_truncated = 1;
+    /* The children leg (W5 Task 14): one E per store, after its request's
+     * last line.  Its flags are logged, never applied: a store that could
+     * not answer (U) or cut its answer (T) costs the page context, never a
+     * row, and that is not partial (user decision 2026-11-08 15:08). */
+    if (k_leg) {
+      unsigned int kflags = ch_e_flags((parc > 4 && parv[4]) ? parv[4] : NULL);
+      int si = server_ad_index(sptr);
+      if (si >= 0 && si < MAX_AD_SERVERS) {
+        if (req->k_e_seen[si >> 3] & (1u << (si & 7)))
+          return 0;
+        req->k_e_seen[si >> 3] |= (unsigned char)(1u << (si & 7));
+      }
+      if (kflags)
+        Debug((DEBUG_DEBUG, "CH E %s from %s: children leg %s%s", reqid, cli_name(sptr),
+               (kflags & CH_E_UNANSWERED) ? "unanswered" : "",
+               (kflags & CH_E_TRUNCATED) ? " truncated" : ""));
+      req->k_pending--;
+      if (req->servers_pending <= 0 && req->k_pending <= 0)
+        complete_fed_request(req);
+      return 0;
+    }
+
+    /* Optional trailing flags (letters, any order): T = that server's
+     * result hit its limit; U = that server never answered the query at
+     * all (no store, an unknown subcommand, or a read error) -- distinct
+     * from a genuine "no rows" (bare E with no flags).  OR across
+     * servers -- any truncated or unanswered contributor means the
+     * aggregate cannot claim completeness. */
+    {
+      unsigned int eflags = ch_e_flags((parc > 4 && parv[4]) ? parv[4] : NULL);
+      if (eflags & CH_E_TRUNCATED) {
+        req->fed_truncated = 1;
+        targets_note_cut(req, sptr);   /* a TARGETS request's cut responder */
+      }
+      if (eflags & CH_E_UNANSWERED)
+        req->cut = 1;   /* a responder never answered: partial, never advance the watermark */
+    }
 
     /* Decrement pending count -- once per responder: a duplicate CH E
      * from one server completed the request without the others' rows
@@ -7067,8 +9594,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     }
     req->servers_pending--;
 
-    /* If all servers have responded, complete the request */
-    if (req->servers_pending <= 0) {
+    /* If all servers have responded -- on both legs: a children request
+     * (W5 Task 14) may still be out -- complete the request */
+    if (req->servers_pending <= 0 && req->k_pending <= 0) {
       complete_fed_request(req);
     }
   }
@@ -7093,7 +9621,12 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       return 0;
 
     if (subtype[0] == 'S') {
-      /* Storage capability: S <retention_days> */
+      /* Storage capability: S <retention_days> [<features>] -- the feature
+       * letters (ch_ad_features; K = it answers CH Q K, W5 Task 14) are
+       * replaced on every CH A S, never OR'd, and relayed as received
+       * (ch_ad_letters).  An older server sends none and ignores ours; an
+       * older middle hop drops them on relay, so a store behind it looks
+       * K-less (fails safe: it is asked no K). */
       int retention;
 
       if (parc < 4)
@@ -7103,15 +9636,34 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       ad->has_advertisement = 1;
       ad->is_storage_server = 1;
       ad->retention_days = retention;
+      ch_ad_letters(parc >= 5 ? parv[4] : NULL, ad->letters, sizeof(ad->letters));
+      ad->features = ch_ad_features(ad->letters);
       ad->last_update = CurrentTime;
-      absence_close(server_ad_index(sptr));   /* back: close its absence */
-      redact_catchup_kick((unsigned int)server_ad_index(sptr));   /* what did we miss while it was away? */
+      /* Back -- but not caught up until the burst that carries its state
+       * here has ended.  A store sends CH A S when OUR end of burst reaches
+       * it, ungated; when it (or any server on the path to it) has gated
+       * its burst toward its uplink, that burst tail and EB are still held,
+       * and the serv_butone lines meanwhile (REDACT, KICK, TOPIC ...) are
+       * dropped.
+       * Closing the absence now made pages over that window look whole,
+       * and the catch-up ran before its REDACTs (W5 Task 12). */
+      if (ad_burst_pending(sptr))
+        ad->eob_pending = 1;   /* chathistory_server_eob closes and kicks */
+      else {
+        ad->eob_pending = 0;
+        ad_store_back(server_ad_index(sptr));
+      }
 
       Debug((DEBUG_DEBUG, "CH A S: Server %s advertises storage with %d day retention",
              cli_name(sptr), retention));
 
-      /* Propagate to other servers (except source) */
-      sendcmdto_serv_butone_v3(sptr, CMD_CHATHISTORY, cptr, "A S %d", retention);
+      /* Propagate to other servers (except source), its letters with it,
+       * verbatim: known here or not, and whatever our own switch says */
+      {
+        char letters[CH_AD_LETTERS_MAX + 2];
+        sendcmdto_serv_butone_v3(sptr, CMD_CHATHISTORY, cptr, "A S %d%s", retention,
+                                 ad_feature_suffix(ad, letters, sizeof(letters)));
+      }
       chathistory_update_retention_isupport(1);
     }
     else if (subtype[0] == 'R') {
@@ -7393,30 +9945,54 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
  * SEARCH -- soju.im/search
  * (https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md)
  *
- *   SEARCH in=<target> [from=<nick>] [text=<words>] [after=<ts>]
- *          [before=<ts>] [limit=<n>]
+ *   SEARCH in=<target>[;from=<nick>][;text=<words>][;after=<ts>]
+ *          [;before=<ts>][;limit=<n>]
  *
- * Answered with a batch of type `search`: the matching PRIVMSG / NOTICE
- * rows in ascending time order, each with msgid and time, or an empty
- * batch.  Malformed selectors get FAIL SEARCH INVALID_PARAMS.
+ * One parameter, values escaped like tag values (`\s` a space, `\:` a
+ * `;`), as soju reads it.  The older form, one `key=value` per parameter
+ * with a trailing last one, is still accepted when there are two or more.
+ *
+ * Answered with a batch of type `soju.im/search`, as soju sends it: the
+ * matching PRIVMSG / NOTICE rows in ascending time order, each with msgid
+ * and time, or an empty batch.  Malformed selectors get FAIL SEARCH
+ * INVALID_PARAMS; of a repeated attribute only the last counts.
  *
  * Ours is a brute scan of the store: the same walk CHATHISTORY BEFORE
- * uses, from `before` (default now) back towards `after`, keeping the
- * newest `limit` matches.  `text` is a case-insensitive substring, no
- * regular expressions (the spec's ReDoS note).  The presence hook rides
+ * uses, from `before` (default now; a row at that very millisecond
+ * included, as the spec's "at or before" says) back towards `after`
+ * (included too), keeping the newest `limit` matches.  The spec asks for
+ * a search from `after` forward when `after` is given; this one still
+ * walks back from `before` and keeps the newest (#164): the storage
+ * servers answer the newest of their own, and the merge cannot make the
+ * oldest of the union from those.  `text` is a case-insensitive
+ * substring, no regular expressions (the spec's ReDoS note).  The presence hook rides
  * in front of the match so a member who was not there does not find it,
- * and the reply side runs the same redaction and presence filters as a
- * CHATHISTORY page.  There is no index: search is bounded by a scan
- * budget of SEARCH_SCAN_MAX raw rows per request, spent across the
- * channels searched when `in` is absent; a client wanting more asks
- * narrower windows.  Without `in`, the channels the requester is in are
- * searched (private conversations need `in=<nick>`: their keyspace is
- * not enumerable per requester).  Local store only; a storage peer's
- * rows are not merged (2026-09-20).
+ * and the reply side runs the same presence filter as a CHATHISTORY page.
+ * A redacted message is never a match (search_row_hook): it is dropped
+ * inside the walk, so it takes no slot of `limit`; a storage peer's rows
+ * get the same check before the merge.  There is no index: search is
+ * bounded by a scan budget of SEARCH_SCAN_MAX raw rows and
+ * SEARCH_SCAN_BYTES message bytes per request, spent across the channels
+ * searched when `in` is absent, and the text match is linear in what it
+ * reads; a client wanting more asks narrower windows.  Without `in`, the
+ * channels the requester is in are searched (private conversations need `in=<nick>`:
+ * their keyspace is not enumerable per requester).
+ *
+ * Where the scans run.  The requester's own server scans its store here,
+ * on the main loop, before it asks the other storage servers: at most one
+ * budget per SEARCH.  It stays there because the channels of a SEARCH
+ * without `in` share that budget -- each walk starts with what the one
+ * before left -- and each channel's federated part is started, and may
+ * complete, between two of them; taking the walks off the loop means
+ * turning m_search into a state machine around the aggregate.  The other
+ * storage servers each scan a full budget per channel asked, up to
+ * SEARCH_FED_PARTS_MAX in a row for one SEARCH without `in`: those scans
+ * run on the thread pool (struct SearchJob).
  * ==================================================================== */
 
-/** Handle SEARCH (soju.im/search).  parv[1..] are `key=value` selectors;
- * the last one may carry spaces (a trailing parameter). */
+/** Handle SEARCH (soju.im/search).  parv[1] is soju's `;`-joined attribute
+ * list, tag-escaped; two or more parameters are our older form, one
+ * `key=value` each, the last one trailing so it may carry spaces. */
 int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   struct SearchMatch sm;
@@ -7427,6 +10003,10 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   const char *pm_other = NULL;
   int limit = 0, max_limit;
   int budget = SEARCH_SCAN_MAX;
+  char *cur, *next;
+  const char *v_in = NULL, *v_from = NULL, *v_text = NULL;
+  const char *v_after = NULL, *v_before = NULL, *v_limit = NULL;
+  int tagform;
   int i;
 
   if (!CapActive(sptr, CAP_SOJU_SEARCH))
@@ -7438,59 +10018,123 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   memset(&sm, 0, sizeof(sm));
+  sm.bytes_left = SEARCH_SCAN_BYTES;
   before_unix[0] = '\0';
   after_unix[0] = '\0';
 
-  for (i = 1; i < parc; i++) {
-    char *eq = strchr(parv[i], '=');
-    const char *key = parv[i];
+  /* soju.im/search sends one parameter, attributes joined by ';' and
+   * escaped like tag values (soju reads it with irc.ParseTags).  Our
+   * older form spreads them over parameters, unescaped, the last one
+   * trailing so a text may hold spaces; it is still read when there is
+   * more than one parameter. */
+  tagform = (parc == 2);
+  next = parc > 1 ? parv[1] : NULL;
+  for (i = 1; (cur = next); ) {
+    char *eq;
     const char *val;
 
-    if (!eq || eq == parv[i]) {
-      send_fail(sptr, "SEARCH", "INVALID_PARAMS", parv[i], "Selectors are key=value");
+    if (tagform) {
+      char *semi = strchr(cur, ';');
+
+      next = NULL;
+      if (semi) {
+        *semi = '\0';
+        next = semi + 1;
+      }
+      if (!*cur)
+        continue;   /* ";;" or a trailing ';' */
+    } else {
+      next = ++i < parc ? parv[i] : NULL;
+    }
+
+    eq = strchr(cur, '=');
+    if (eq == cur || (!eq && !tagform)) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "*", "Selectors are key=value");
       return 0;
     }
-    *eq = '\0';
-    val = eq + 1;
-
-    if (ircd_strcmp(key, "in") == 0) {
-      ircd_strncpy(in, val, sizeof(in));
-    } else if (ircd_strcmp(key, "from") == 0) {
-      ircd_strncpy(sm.from, val, sizeof(sm.from));
-    } else if (ircd_strcmp(key, "text") == 0) {
-      if (val[0])
-        sm.text = val;
-    } else if (ircd_strcmp(key, "after") == 0) {
-      if (!val[0] || history_iso_to_unix(val, after_unix, sizeof(after_unix)) != 0) {
-        send_fail(sptr, "SEARCH", "INVALID_PARAMS", "after", "Invalid timestamp");
-        return 0;
-      }
-    } else if (ircd_strcmp(key, "before") == 0) {
-      if (!val[0] || history_iso_to_unix(val, before_unix, sizeof(before_unix)) != 0) {
-        send_fail(sptr, "SEARCH", "INVALID_PARAMS", "before", "Invalid timestamp");
-        return 0;
-      }
-    } else if (ircd_strcmp(key, "limit") == 0) {
-      limit = atoi(val);
-      if (limit <= 0) {
-        send_fail(sptr, "SEARCH", "INVALID_PARAMS", "limit", "Invalid limit");
-        return 0;
-      }
+    if (eq) {
+      *eq = '\0';
+      val = tagform ? ircd_tag_value_unescape(eq + 1) : eq + 1;
+    } else {
+      val = "";   /* a tag with no value */
     }
+    /* An escaped CR or LF must not reach the CH Q selectors, which go
+     * to the storage servers raw. */
+    if (strpbrk(val, "\r\n")) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "*", "Line breaks are not allowed");
+      return 0;
+    }
+
+    /* The last of a repeated attribute wins, as in a tag list: only
+     * the values kept are checked, below. */
+    if (ircd_strcmp(cur, "in") == 0)
+      v_in = val;
+    else if (ircd_strcmp(cur, "from") == 0)
+      v_from = val;
+    else if (ircd_strcmp(cur, "text") == 0)
+      v_text = val;
+    else if (ircd_strcmp(cur, "after") == 0)
+      v_after = val;
+    else if (ircd_strcmp(cur, "before") == 0)
+      v_before = val;
+    else if (ircd_strcmp(cur, "limit") == 0)
+      v_limit = val;
     /* Unknown selectors are ignored (the spec leaves room for more). */
+  }
+
+  /* A value too long for its field would silently search for a
+   * different one (a shorter nick, another channel): refuse it. */
+  if (v_in) {
+    if (strlen(v_in) >= sizeof(in)) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "in", "No access to target");
+      return 0;
+    }
+    ircd_strncpy(in, v_in, sizeof(in));
+  }
+  if (v_from) {
+    if (strlen(v_from) >= sizeof(sm.from)) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "from", "Invalid nick");
+      return 0;
+    }
+    ircd_strncpy(sm.from, v_from, sizeof(sm.from));
+  }
+  sm.text = v_text && v_text[0] ? v_text : NULL;
+  if (v_after && (!v_after[0]
+                  || history_iso_to_unix(v_after, after_unix, sizeof(after_unix)) != 0)) {
+    send_fail(sptr, "SEARCH", "INVALID_PARAMS", "after", "Invalid timestamp");
+    return 0;
+  }
+  if (v_before && (!v_before[0]
+                   || history_iso_to_unix(v_before, before_unix, sizeof(before_unix)) != 0)) {
+    send_fail(sptr, "SEARCH", "INVALID_PARAMS", "before", "Invalid timestamp");
+    return 0;
+  }
+  if (v_limit) {
+    char *end;
+    long l;
+
+    errno = 0;
+    l = strtol(v_limit, &end, 10);
+    if (!IsDigit(*v_limit) || *end || errno || l <= 0) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "limit", "Invalid limit");
+      return 0;
+    }
+    limit = l > INT_MAX ? INT_MAX : (int)l;
   }
 
   max_limit = feature_int(FEAT_CHATHISTORY_MAX);
   if (limit <= 0 || limit > max_limit)
     limit = max_limit;
   /* The selectors also travel S2S in one 512-byte P10 line; refuse an
-   * oversize text here so local and federated behaviour agree. */
+   * oversize text here so local and federated behaviour agree.  The
+   * whole line of a search that federates is measured exactly, per
+   * channel (search_fed_line_fits()). */
   {
     char esc[BUFSIZE];
     size_t n = 0;
     if (sm.from[0]) { search_sel_escape(sm.from, esc, sizeof(esc)); n += 5 + strlen(esc) + 1; }
     if (sm.text) { search_sel_escape(sm.text, esc, sizeof(esc)); n += 5 + strlen(esc); }
-    if (n > SEARCH_SEL_MAX) {
+    if (n > SEARCH_SEL_MAX || search_set_text(&sm, sm.text) != 0) {
       send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text", "Selectors too long");
       return 0;
     }
@@ -7503,6 +10147,8 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     ircd_snprintf(0, before_unix, sizeof(before_unix), "%lu.%03lu",
                   (unsigned long)tv.tv_sec, (unsigned long)(tv.tv_usec / 1000));
   }
+  /* At or before: the walk starts a millisecond later (#164). */
+  search_before_bound(before_unix, before_unix, sizeof(before_unix));
 
   if (in[0]) {
     struct HistoryMessage *rows = NULL;
@@ -7512,8 +10158,19 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       send_fail(sptr, "SEARCH", "INVALID_PARAMS", "in", "No access to target");
       return 0;
     }
-    if (!IsChannelName(in))
-      pm_other = in;
+    if (!IsChannelName(in)) {
+      /* Own rows go to the nick as its holder spells it now, as a
+       * CHATHISTORY page's do (replay_name_after_request()). */
+      struct Client *live = FindUser(in);
+
+      pm_other = live ? cli_name(live) : in;
+    } else if (!search_fed_line_fits(sptr, lookup_target, before_unix,
+                                   after_unix, limit, &sm,
+                                   fed_reqid_counter + 1)) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text",
+                "Selectors too long for this channel");
+      return 0;
+    }
 
     count = search_one_target(sptr, lookup_target, before_unix, limit, &sm,
                               &budget, &rows);
@@ -7525,7 +10182,8 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
      * can live on other storage servers (a store that was split holds
      * rows the others lack), and a page of the same window would fan
      * out to them -- so does a search, or users could not trust it.
-     * Private conversations and the no-`in` form stay local. */
+     * Private conversations stay local; the no-`in` form below
+     * federates per channel (N013). */
     if (IsChannelName(in)) {
       struct FedRequest *req = start_fed_search(sptr, lookup_target, in,
                                                 before_unix, after_unix,
@@ -7538,52 +10196,110 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* No `in`: every channel the requester is in, newest `limit` overall. */
+  /* No `in`: every channel the requester is in, newest `limit` overall.
+   * Each channel's rows can live on other storage servers, as with `in`
+   * (N013), so each channel with stores elsewhere is one federated
+   * request, a part of one aggregate that sends the single batch when the
+   * last part is in.  The parts are bounded so one search cannot take the
+   * slots every other page and search federates through, nor make every
+   * peer scan once per channel: at most SEARCH_FED_PARTS_MAX of them, and
+   * never below FED_SLOTS_RESERVE free slots.  Past those, a channel is
+   * searched here only.  The parts are also counted per client, across
+   * its searches: one that cannot have the parts it would get on an idle
+   * server is refused, not answered from this store alone as if that
+   * were all there is. */
   {
     struct Membership *member;
-    struct HistoryMessage **all = NULL;
-    struct HistoryMessage *head = NULL, **tail = &head;
-    int total = 0, cap = 0, keep, k;
+    struct SearchAgg *agg;
+    int free_slots = 0, parts_left = SEARCH_FED_PARTS_MAX;
+    int parts_wanted = 0, own_parts;
+    time_t query_time = after_unix[0] ? (time_t)strtoul(after_unix, NULL, 10) : 0;
+
+    /* A channel whose line cannot fit refuses the search, as with `in`
+     * (search_fed_line_fits()). */
+    for (member = cli_user(sptr)->channel; member; member = member->next_channel)
+      if (check_history_access(sptr, member->channel->chname, lookup_target,
+                               sizeof(lookup_target)) == 0
+          /* The last id its parts can take is the widest: the counter
+           * may gain a digit between the first part and the last. */
+          && !search_fed_line_fits(sptr, lookup_target, before_unix,
+                                   after_unix, limit, &sm,
+                                   fed_reqid_counter + SEARCH_FED_PARTS_MAX)) {
+        send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text",
+                  "Selectors too long for one of your channels");
+        return 0;
+      }
+
+    for (i = 0; i < MAX_FED_REQUESTS; i++) {
+      if (!fed_requests[i])
+        free_slots++;
+    }
+    if (feature_bool(FEAT_CHATHISTORY_FEDERATION))
+      for (member = cli_user(sptr)->channel;
+           member && parts_wanted < SEARCH_FED_PARTS_MAX;
+           member = member->next_channel)
+        if (check_history_access(sptr, member->channel->chname, lookup_target,
+                                 sizeof(lookup_target)) == 0
+            && count_storage_servers(lookup_target, query_time) > 0)
+          parts_wanted++;
+    /* The parts of SEARCHes without `in` it has in flight: each is a scan
+     * on every storage server. */
+    own_parts = fed_requests_of(sptr, complete_search_agg_part);
+    parts_left -= own_parts;
+    if (!hm_fed_slots_admit(free_slots, own_parts, parts_wanted,
+                            SEARCH_FED_PARTS_MAX, FED_SLOTS_RESERVE)) {
+      send_fail(sptr, "SEARCH", "TEMPORARILY_UNAVAILABLE", "*",
+                "Too many searches in progress, try again shortly");
+      return 0;
+    }
+
+    agg = (struct SearchAgg *)MyCalloc(1, sizeof(*agg));
+    ircd_snprintf(0, agg->client_yxx, sizeof(agg->client_yxx), "%s%s",
+                  cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
+    if (cli_label(sptr)[0])
+      ircd_strncpy(agg->label, cli_label(sptr), sizeof(agg->label));
+    hm_search_agg_init(&agg->core, limit);   /* held until every channel is started */
 
     for (member = cli_user(sptr)->channel; member; member = member->next_channel) {
-      struct HistoryMessage *rows = NULL, *m;
+      struct HistoryMessage *rows = NULL;
+      struct FedRequest *req = NULL;
       int count;
 
-      if (IsMemberAlias(member))
-        continue;   /* the primary's membership covers it */
       if (check_history_access(sptr, member->channel->chname, lookup_target,
                                sizeof(lookup_target)) != 0)
         continue;
       count = search_one_target(sptr, lookup_target, before_unix, limit, &sm,
                                 &budget, &rows);
-      if (count <= 0) {
+      if (count < 0) {
         history_free_messages(rows);
-        continue;
+        rows = NULL;
+        count = 0;
       }
-      if (total + count > cap) {
-        cap = (total + count) * 2;
-        all = (struct HistoryMessage **)MyRealloc(all, cap * sizeof(*all));
+      if (parts_left > 0 && free_slots > FED_SLOTS_RESERVE) {
+        req = start_fed_search(sptr, lookup_target, member->channel->chname,
+                               before_unix, after_unix, limit, &sm, rows, count);
       }
-      for (m = rows; m; m = m->next)
-        all[total++] = m;
-    }
+      if (req) {
+        struct SearchAggPart *part;
 
-    if (total > 1)
-      qsort(all, total, sizeof(*all), search_row_cmp);
-    keep = total < limit ? total : limit;
-    /* Ascending order; the newest `limit` are the tail of the sort. */
-    for (k = 0; k < total; k++) {
-      all[k]->next = NULL;
-      if (k < total - keep) {
-        history_free_messages(all[k]);
-        continue;
+        free_slots--;
+        parts_left--;
+        part = (struct SearchAggPart *)MyCalloc(1, sizeof(*part));
+        part->agg = agg;
+        hm_search_agg_start(&agg->core);
+        req->completion_cb = complete_search_agg_part;
+        req->cb_data = part;
+        req->cleanup_cb = cleanup_search_agg_part;
+        req->label[0] = '\0';   /* the aggregate answers under it */
+      } else {
+        if (rows) {     /* trimmed to the limit as it is added */
+          hm_search_agg_start(&agg->core);
+          search_agg_finish(agg, rows);
+        }
       }
-      *tail = all[k];
-      tail = &all[k]->next;
     }
-    MyFree(all);
-    search_send(sptr, head, NULL, cli_label(sptr));
-    history_free_messages(head);
+    /* Release the hold: with no part in flight this sends now. */
+    search_agg_finish(agg, NULL);
   }
   return 0;
 }

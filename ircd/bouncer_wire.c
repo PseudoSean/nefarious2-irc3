@@ -11,6 +11,7 @@
  */
 #include "bouncer_wire.h"
 
+#include <stdio.h>
 #include <string.h>
 
 int bounce_legacy_link_knows(int link_aware, int link_gated,
@@ -21,6 +22,17 @@ int bounce_legacy_link_knows(int link_aware, int link_gated,
   if (link_aware || link_gated || face_behind_link)
     return 0;
   return 1;
+}
+
+int bounce_burst_gate_passes(const char *tok)
+{
+  /* TOK_KILL, TOK_SQUIT, TOK_END_OF_BURST and TOK_END_OF_BURST_ACK
+   * (msg.h; this file takes no ircd header, the cmocka suite checks the
+   * spellings against msg.h). */
+  if (!tok)
+    return 0;
+  return !strcmp(tok, "D") || !strcmp(tok, "SQ")
+         || !strcmp(tok, "EB") || !strcmp(tok, "EA");
 }
 
 enum bounce_demote_bar bounce_demote_check(enum bounce_demote_stage stage,
@@ -338,6 +350,24 @@ bounce_forced_exit_action(enum bounce_forced_exit why, int is_alias,
   return session_primary ? BOUNCE_FORCED_END_SESSION : BOUNCE_FORCED_PLAIN;
 }
 
+int bounce_kill_takes_killer(int killer_device_here, int killer_is_victim,
+                             int killer_in_session, int victim_is_primary)
+{
+  /* Only a device of ours that the victim's session end would reach: the
+   * session's primary is the victim, and the KILLer is not it. */
+  return killer_device_here && !killer_is_victim && killer_in_session
+         && victim_is_primary;
+}
+
+enum bounce_device_kill bounce_device_kill_action(int primary_ours,
+                                                  int primary_leaving)
+{
+  if (!primary_ours)
+    return BOUNCE_DEVICE_KILL_ELSEWHERE;
+  return primary_leaving ? BOUNCE_DEVICE_KILL_UNDER_WAY
+                         : BOUNCE_DEVICE_KILL_END_HERE;
+}
+
 char bounce_member_end_letter(enum bounce_member_end how)
 {
   switch (how) {
@@ -500,10 +530,25 @@ enum bounce_bxp_unknown bounce_bxp_unknown_action(int old_known, int new_known,
   return BOUNCE_BXP_FORWARD;
 }
 
+int bounce_bx_numeric_ok(const char *numeric)
+{
+  int i;
+
+  if (!numeric)
+    return 0;
+  for (i = 0; i < 5; i++) {
+    char c = numeric[i];
+
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9') || c == '[' || c == ']'))
+      return 0;
+  }
+  return numeric[5] == '\0';
+}
+
 int bounce_bxp_forwardable(const char *old_numeric, const char *new_numeric)
 {
-  return old_numeric && new_numeric
-         && strlen(old_numeric) == 5 && strlen(new_numeric) == 5;
+  return bounce_bx_numeric_ok(old_numeric) && bounce_bx_numeric_ok(new_numeric);
 }
 
 enum bounce_crossed_note bounce_crossed_note_state(int noted, int slot_is_kept)
@@ -864,4 +909,294 @@ int bounce_wait_entry_stays(long wait_until, long now, int waiting,
   if (rearm_in)
     *rearm_in = (int)(wait_until - now);
   return 1;
+}
+
+static int away_text_known(const char *text)
+{
+  return text && *text;
+}
+
+/* Is member @a i's event newer than member @a best's (time order, ties to
+ * the lower index; untimed, 0, below every timed one)?  @a best -1: yes. */
+static int away_newer(const struct bounce_away_member *members, int i, int best)
+{
+  if (best < 0)
+    return 1;
+  return members[i].ms > members[best].ms;
+}
+
+int bounce_away_aggregate(const struct bounce_away_member *members, int n,
+                          const char *prev, const char *fallback,
+                          const char **msg, int *winner)
+{
+  int present = -1, away = -1, star = -1;
+  int timed_text = -1, last_text = -1, prev_held = -1;
+  int i;
+
+  for (i = 0; i < n; i++) {
+    int state = members[i].state;
+
+    if (state == BOUNCE_AWAY_STAR) {
+      if (away_newer(members, i, star))
+        star = i;
+      continue;
+    }
+    if (state != BOUNCE_AWAY_AWAY) {
+      /* Present, or never reported (unknown): someone is looking. */
+      if (away_newer(members, i, present))
+        present = i;
+      continue;
+    }
+    if (away_newer(members, i, away))
+      away = i;
+    if (!away_text_known(members[i].text))
+      continue;
+    if (members[i].ms && away_newer(members, i, timed_text))
+      timed_text = i;
+    last_text = i;
+    if (prev_held < 0 && away_text_known(prev)
+        && 0 == strcmp(members[i].text, prev))
+      prev_held = i;
+  }
+  if (present >= 0) {
+    *msg = "";
+    *winner = present;
+    return BOUNCE_AWAY_PRESENT;
+  }
+  if (away < 0) {
+    *msg = "*";
+    *winner = star;
+    return BOUNCE_AWAY_STAR;
+  }
+  if (timed_text >= 0)
+    *winner = timed_text;      /* the newest explicit event's text */
+  else if (prev_held >= 0)
+    *winner = prev_held;       /* untimed only: the text shown stays */
+  else
+    *winner = last_text;       /* untimed only: the last in order */
+  if (*winner >= 0)
+    *msg = members[*winner].text;
+  else {
+    *winner = away;
+    if (away_text_known(fallback) && !(fallback[0] == '*' && fallback[1] == '\0'))
+      *msg = fallback;
+    else
+      *msg = BOUNCE_AWAY_WORD;
+  }
+  return BOUNCE_AWAY_AWAY;
+}
+
+int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms)
+{
+  return winner_ms != 0 && winner_ms > shown_ms;
+}
+
+uint64_t bounce_away_report_ms(uint64_t tag_ms, int bursting, uint64_t now_ms)
+{
+  if (tag_ms)
+    return tag_ms;
+  return bursting ? 0 : now_ms;
+}
+
+int bounce_away_parse(const char *value, enum bounce_away_form form,
+                      size_t maxlen, struct bounce_away_report *out)
+{
+  const char *text = NULL;
+
+  out->state = BOUNCE_AWAY_UNKNOWN;
+  out->text = NULL;
+  out->len = 0;
+  if (form == BOUNCE_AWAY_FORM_LINE) {
+    if (!value || !*value)
+      out->state = BOUNCE_AWAY_PRESENT;
+    else if (value[0] == '*' && value[1] == '\0')
+      out->state = BOUNCE_AWAY_STAR;
+    else {
+      out->state = BOUNCE_AWAY_AWAY;
+      text = value;
+    }
+  } else {
+    /* One digit 0-2, alone or before a space. */
+    if (!value || value[0] < '0' || value[0] > '2'
+        || (value[1] != '\0' && value[1] != ' '))
+      return out->state;
+    out->state = value[0] - '0';
+    if (out->state == BOUNCE_AWAY_AWAY && value[1] == ' ')
+      text = value + 2;
+  }
+  if (text && *text) {
+    size_t len = strlen(text);
+
+    out->text = text;
+    out->len = len > maxlen ? maxlen : len;
+  }
+  return out->state;
+}
+
+enum bounce_away_role bounce_away_role(int primary_is_ours)
+{
+  return primary_is_ours ? BOUNCE_AWAY_DECIDES : BOUNCE_AWAY_REPORTS;
+}
+
+int bounce_away_barrier_token(char *buf, size_t size, unsigned long serial)
+{
+  int n;
+
+  if (!buf || !size)
+    return 0;
+  n = snprintf(buf, size, "%s%lu", BOUNCE_AWAY_BARRIER_PREFIX, serial);
+  if (n < 0 || (size_t)n >= size) {
+    buf[0] = '\0';
+    return 0;
+  }
+  return 1;
+}
+
+int bounce_away_barrier_match(int pending, const char *token,
+                              const char *expected)
+{
+  size_t plen = sizeof(BOUNCE_AWAY_BARRIER_PREFIX) - 1;
+
+  if (!pending || !token || !expected)
+    return 0;
+  /* An AsLL reply, or anything that is not a barrier token (check_pings'
+   * reply carries our name): never the barrier, whatever was expected. */
+  if (token[0] == '!' || 0 != strncmp(token, BOUNCE_AWAY_BARRIER_PREFIX, plen)
+      || !token[plen])
+    return 0;
+  return 0 == strcmp(token, expected);
+}
+
+enum bounce_away_merge_event bounce_away_merge_decide_event(int from_link,
+                                                            int window_open)
+{
+  return (from_link && window_open) ? BOUNCE_AWAY_MERGE_LINE
+                                    : BOUNCE_AWAY_MERGE_LOCAL;
+}
+
+int bounce_away_merge_window(enum bounce_away_merge_event ev, int open,
+                             int link_aware)
+{
+  switch (ev) {
+  case BOUNCE_AWAY_MERGE_LINK_UP:
+    return link_aware ? 1 : 0;
+  case BOUNCE_AWAY_MERGE_PONG:
+  case BOUNCE_AWAY_MERGE_LINK_GONE:
+    return 0;
+  default:
+    return open ? 1 : 0;
+  }
+}
+
+enum bounce_away_merge_action bounce_away_merge_step(enum bounce_away_merge_event ev,
+                                                     int pending,
+                                                     int pending_here)
+{
+  switch (ev) {
+  case BOUNCE_AWAY_MERGE_LINE:
+    return BOUNCE_AWAY_MERGE_DEFER;
+  case BOUNCE_AWAY_MERGE_LOCAL:
+    return BOUNCE_AWAY_MERGE_DECIDE_NOW;
+  case BOUNCE_AWAY_MERGE_PROMOTE:
+    /* A step of the pending merge itself leaves it to the PONG. */
+    return (pending && !pending_here) ? BOUNCE_AWAY_MERGE_FLUSH_THEN_PROMOTE
+                                      : BOUNCE_AWAY_MERGE_NOTHING;
+  case BOUNCE_AWAY_MERGE_PONG:
+  case BOUNCE_AWAY_MERGE_LINK_GONE:
+    return (pending && pending_here) ? BOUNCE_AWAY_MERGE_DECIDE_PENDING
+                                     : BOUNCE_AWAY_MERGE_NOTHING;
+  case BOUNCE_AWAY_MERGE_LINK_UP:
+  default:
+    return BOUNCE_AWAY_MERGE_NOTHING;
+  }
+}
+
+int nick_writer_route_path(int hops, int hops_ok, int reached_us)
+{
+  /* Every hop must carry BX W and the primary's server must write: an
+   * older fork server forwards an unknown BX subcommand cut to its letter,
+   * a legacy one drops it. */
+  return reached_us && hops > 0 && hops_ok == hops;
+}
+
+enum nick_request_action
+nick_request_action(const struct nick_request_facts *f)
+{
+  if (!f->found)
+    return NICK_REQUEST_DROP;
+  if (!f->is_return) {
+    /* A request: its sender is the device's own server, on the device's
+     * side.  Nobody asks us for a device of ours. */
+    if (f->device_ours || !f->device_dir_is_link
+        || !f->source_is_device_server)
+      return NICK_REQUEST_REJECT;
+    if (f->is_alias) {
+      if (f->primary_ours)
+        return NICK_REQUEST_WRITE_DEVICE;
+      /* The primary is back the way it came: the sender thought
+       * otherwise (a crossed promote).  Bouncing it back would loop. */
+      return f->primary_dir_is_link ? NICK_REQUEST_DROP
+                                    : NICK_REQUEST_FORWARD;
+    }
+    /* Promoted on the way: it is the primary now, on the side the
+     * request came from, and its own server writes. */
+    return NICK_REQUEST_RETURN;
+  }
+  /* Returned: it travels toward the device. */
+  if (f->device_ours) {
+    if (f->is_alias)
+      return NICK_REQUEST_DROP;      /* not promoted here: crossed */
+    /* Not its last request, already answered, superseded by its own
+     * NICK, or too late; or no session names it its primary any more (the
+     * session ended meanwhile): a race, or a guess -- applied never,
+     * alarmed never. */
+    if (!f->session_primary_ours || !f->asked_here)
+      return NICK_REQUEST_DROP;
+    /* Its real, unanswered request, back over a link it never went out
+     * on: the sender forged it. */
+    if (!f->return_link_ok)
+      return NICK_REQUEST_REJECT;
+    return NICK_REQUEST_WRITE_OWN;
+  }
+  if (f->device_dir_is_link)
+    return NICK_REQUEST_REJECT;      /* a return goes toward the device */
+  if (f->is_alias)
+    return NICK_REQUEST_DROP;
+  return NICK_REQUEST_FORWARD;
+}
+
+/** Pick the event of a session echo line (#229): see bouncer_wire.h.
+ * A line without a msgid ("*") has no event, whatever its region. */
+void bounce_bx_event_pick(int region_current, const char *region_msgid,
+                          uint64_t region_time_ms, const char *region_ctags,
+                          const char *line_msgid, uint64_t line_msgid_ms,
+                          struct bounce_bx_event *ev)
+{
+  ev->time_ms = 0;
+  ev->client_tags = NULL;
+  if (!line_msgid || !*line_msgid || strcmp(line_msgid, "*") == 0)
+    return;
+  ev->time_ms = line_msgid_ms;
+  if (!region_current || !region_msgid || !*region_msgid
+      || strcmp(region_msgid, line_msgid) != 0)
+    return;
+  if (region_time_ms)
+    ev->time_ms = region_time_ms;
+  if (region_ctags && *region_ctags)
+    ev->client_tags = region_ctags;
+}
+
+const char *bounce_bxm_start_ctags(const struct bounce_bx_event *ev,
+                                   const char *body_ctags)
+{
+  if (ev && ev->client_tags && *ev->client_tags)
+    return ev->client_tags;
+  if (body_ctags && *body_ctags)
+    return body_ctags;
+  return NULL;
+}
+
+int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits)
+{
+  return ctags_len > 0 && ctags_len <= BX_M_BODY_CTAGS_MAX && line_fits;
 }

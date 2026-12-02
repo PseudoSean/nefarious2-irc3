@@ -24,6 +24,8 @@
 #include "config.h"
 
 #include "parse.h"
+#include "recv_classify.h"
+#include "m_batch.h"
 #include "bouncer_session.h"
 #include "capab.h"
 #include "class.h"
@@ -985,7 +987,7 @@ struct Message msgtab[] = {
     0, MAXPARA, MFLG_SLOW, 0, NULL,
     /* UNREG, CLIENT, SERVER, OPER, SERVICE */
     { m_unregistered, m_search, m_ignore, m_search, m_ignore },
-    "in=<target> [from=<nick>] [text=<words>] [after=<ts>] [before=<ts>] [limit=<n>] - Search message history (soju.im/search)"
+    "in=<target>[;from=<nick>][;text=<words>][;after=<ts>][;before=<ts>][;limit=<n>] - Search message history (soju.im/search)"
   },
   {
     MSG_HISTORY,
@@ -1052,6 +1054,14 @@ struct Message msgtab[] = {
     "<oldchannel> <newchannel> [:<reason>] - Server-to-client relocation notice (no client command)"
   },
   {
+    MSG_TOMBSTONE,
+    TOK_TOMBSTONE,
+    0, MAXPARA, MFLG_SLOW, 0, NULL,
+    /* UNREG, CLIENT, SERVER, OPER, SERVICE */
+    { m_unregistered, m_ignore, ms_tombstone, m_ignore, m_ignore },
+    "S2S-only: a relocation tombstone, announced after its channel's BURST"
+  },
+  {
     MSG_METADATA,
     TOK_METADATA,
     0, MAXPARA, MFLG_SLOW, 0, NULL,
@@ -1091,7 +1101,7 @@ struct Message msgtab[] = {
      * during the SASL-success/pre-CAP-END window so clients can pin
      * an active profile before registration completes. */
     { m_persistence, m_persistence, m_ignore, m_persistence, m_ignore },
-    "STATUS|GET|SET|PROFILE|ATTACH - draft/persistence (profiles, hold, replay)"
+    "STATUS|GET|SET|ATTACH|DETACH|LIST|PROFILE|REPLAY - draft/persistence and its extras"
   },
   {
     MSG_BOUNCER_SESSION,
@@ -1409,17 +1419,117 @@ int unregister_mapping(struct s_map *map)
   return 1;
 }
 
+static int parse_client_line(struct Client *cptr, char *buffer, char *bufend);
+
+/** Take @a len bytes at @a val, a client line's label= value, as the
+ * line's label -- only while labeled-response is in use (labeled-response
+ * and batch both active).  Without batch the tag is ignored and the
+ * command runs: the client is answered as a tag-capable client without
+ * labeled-response that sent a label -- no label, no ACK, no labeled
+ * batch.  Every later reader of cli_label() sees only a label taken here. */
+static void client_take_label(struct Client *cptr, const char *val, size_t len)
+{
+  if (!LabeledResponseInUse(cptr) || !feature_bool(FEAT_CAP_labeled_response))
+    return;
+  if (len >= sizeof(cli_label(cptr)))
+    len = sizeof(cli_label(cptr)) - 1;
+  memcpy(cli_label(cptr), val, len);
+  cli_label(cptr)[len] = '\0';
+}
+
+/** The label of a line recv_clip() cut, read for its ERR_INPUTTOOLONG:
+ * only when its tag region (the @ to the space) is whole, at most 4095
+ * bytes -- the body was the part over its cap.  A cut tag region is not
+ * read: its label may be the part cut.  Nothing but label= is read, and
+ * of several the last wins, as on a line of legal length. */
+static void overlong_line_label(struct Client *cptr, const char *line,
+                                const char *end)
+{
+  const char *tag_end, *scan;
+
+  if (line >= end || *line != '@')
+    return;
+  tag_end = memchr(line, ' ', end - line);
+  if (!tag_end || tag_end - line > 4095)
+    return;
+  for (scan = line + 1; scan < tag_end; ) {
+    const char *next_semi = memchr(scan, ';', tag_end - scan);
+
+    if (!next_semi)
+      next_semi = tag_end;
+    /* No early return: the last label= wins, as in parse_client(). */
+    if (next_semi - scan >= 6 && strncmp(scan, "label=", 6) == 0)
+      client_take_label(cptr, scan + 6, next_semi - (scan + 6));
+    scan = next_semi + 1;
+  }
+}
+
+/** Is the cut line @a line an AUTHENTICATE?  Its tags, when whole, are
+ * stepped over. */
+static int overlong_line_is_authenticate(const char *line, const char *end)
+{
+  static const char cmd[] = "AUTHENTICATE";
+
+  if (line < end && *line == '@' && !(line = memchr(line, ' ', end - line)))
+    return 0;
+  while (line < end && *line == ' ')
+    line++;
+  return end - line > (long)sizeof(cmd) - 1
+      && 0 == ircd_strncmp(line, cmd, sizeof(cmd) - 1)
+      && line[sizeof(cmd) - 1] == ' ';
+}
+
 /** Parse a line of data from a user.
  * NOTE: parse_*() should not be called recursively by any other
  * functions!
+ *
+ * A labeled-response label belongs to the line that carried it: when the
+ * line is done -- its handler has run, its labeled batch is closed and
+ * any ACK sent, or it was refused before reaching one -- the label is
+ * forgotten, so nothing sent to the client later (another client's
+ * event, a numeric relayed from a server, a timer's notice) can carry
+ * it.  A command whose answer comes after it returns keeps the label it
+ * needs itself (a multiline batch's con_ml_label, a forwarded label's
+ * entry, a chathistory request's req->label).
  * @param[in] cptr Client that sent the data.
  * @param[in] buffer Start of input line.
  * @param[in] bufend End of input line.
  * @return 0 on success, -1 on parse error, or CPTR_KILLED if message
  * handler returns it.
  */
-int
-parse_client(struct Client *cptr, char *buffer, char *bufend)
+int parse_client(struct Client *cptr, char *buffer, char *bufend)
+{
+  int result;
+
+  cli_line_seq(cptr)++;   /* a new line: see con_line_seq */
+  result = parse_client_line(cptr, buffer, bufend);
+
+  if (result != CPTR_KILLED) {
+    cli_label(cptr)[0] = '\0';
+    cli_label_responded(cptr) = 0;
+  }
+  return result;
+}
+
+/** Whether the parameters @a params of a BATCH line are "-<ref>" for the
+ * open batch @a ref (spaces around it allowed). */
+static int batch_end_names(const char *params, const char *ref)
+{
+  size_t n = strlen(ref);
+
+  while (*params == ' ')
+    params++;
+  if (*params != '-' || strncmp(params + 1, ref, n) != 0)
+    return 0;
+  params += 1 + n;
+  while (*params == ' ')
+    params++;
+  return *params == '\0';
+}
+
+/** The body of parse_client(): one line from a user. */
+static int
+parse_client_line(struct Client *cptr, char *buffer, char *bufend)
 {
   struct Client*  from = cptr;
   char*           ch;
@@ -1447,6 +1557,45 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
   cli_msg_batch_tag(cptr)[0] = '\0';
   cli_msg_concat(cptr) = 0;
 
+  /* A line recv_clip() cut down: too long to run, and the client stays
+   * (message-tags: tags over the limit get ERR_INPUTTOOLONG; the body cap
+   * is answered the same way).  Of its tags only a label is read, and only
+   * when the tag region is whole (overlong_line_label()): a line cut in
+   * its tags gets an unlabeled 417.  It is charged as a line with a full body, or a client
+   * could have 417s answered at wire speed.  An open multiline batch
+   * fails: the cut line may have been one of its lines, and delivering
+   * the rest would change the message. */
+  if (!IsServer(cptr) && !IsHandshake(cptr)
+      && recv_line_overlong(cptr, buffer, bufend - buffer)) {
+    int is_auth = overlong_line_is_authenticate(buffer, bufend);
+
+    overlong_line_label(cptr, buffer, bufend);
+    if (!is_auth)
+      send_reply(cptr, ERR_INPUTTOOLONG);
+    if (cli_ml_batch_id(cptr)[0])
+      multiline_fail_batch(cptr);
+    if (!IsAnOper(cptr)) {
+      lagmin = get_lag_min(cptr);
+      lagfactor = get_lag_factor(cptr);
+      if (lagmin < 0)
+        lagmin = 2;
+      if (lagfactor < 0)
+        lagfactor = 120;
+      /* As a line with a full body: the parameters a line is charged
+       * for (below) are at most BUFSIZE.  Its cut tags cost nothing more,
+       * as legal tags do not. */
+      if (lagfactor > 0)
+        cli_since(cptr) += fakelag_charge_client(cptr, "",
+                             lagmin + BUFSIZE / lagfactor);
+    }
+    /* An AUTHENTICATE gets SASL's own answer, 905, and its exchange ends
+     * (sasl-3.1), as for one that is too long but fits a line.  Last:
+     * that may exit the client. */
+    if (is_auth && authenticate_too_long(cptr) == CPTR_KILLED)
+      return CPTR_KILLED;
+    return -1;
+  }
+
   para[0] = cli_name(from);
   for (ch = buffer; *ch == ' '; ch++);  /* Eat leading spaces */
 
@@ -1458,7 +1607,7 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
     /* Registered clients must have negotiated *some* tag-using CAP
      * before they may send @-prefixed lines.  Without any such CAP,
      * the tag region would be a non-negotiated bytes channel — pair
-     * the recv-side 4095 byte cap (recv_classify) with a parse-side
+     * the recv-side 4095 byte cap (recv_clip) with a parse-side
      * rejection so the tag region is semantically gated, not just
      * byte-bounded.
      *
@@ -1469,7 +1618,11 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
      *     reference is the spec-required tag for batched delivery,
      *     including multiline).
      *   - labeled-response: clients send `@label=<value>` on commands
-     *     they want correlated.
+     *     they want correlated.  The bare capability counts here: this
+     *     gate is about tag-awareness, which negotiating it shows.  The
+     *     label itself is honoured only while labeled-response is in use
+     *     (with batch, LabeledResponseInUse(); see the label= tag below):
+     *     without batch the tag is ignored and the command runs.
      *   - server-time: strict IRCv3 reads server-time as server→client
      *     only (the server adds `@time=` to messages it generates).
      *     But a client that negotiated server-time has demonstrated
@@ -1525,21 +1678,17 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
 
         /* Check for label= tag */
         if (strncmp(tag_name, "label=", 6) == 0) {
-          /* Extract label value if client has capability */
-          if (CapActive(cptr, CAP_LABELEDRESP) &&
-              feature_bool(FEAT_CAP_labeled_response)) {
-            char *label_val = tag_name + 6;
-            size_t label_len = next_semi - label_val;
-            if (label_len >= sizeof(cli_label(cptr)))
-              label_len = sizeof(cli_label(cptr)) - 1;
-            memcpy(cli_label(cptr), label_val, label_len);
-            cli_label(cptr)[label_len] = '\0';
-          }
+          /* Only while labeled-response is in use (client_take_label). */
+          client_take_label(cptr, tag_name + 6, next_semi - (tag_name + 6));
         }
         /* Check for batch= tag (draft/multiline) */
         else if (strncmp(tag_name, "batch=", 6) == 0) {
-          /* Extract batch ID for multiline message handling */
-          if (CapActive(cptr, CAP_DRAFT_MULTILINE)) {
+          /* Extract batch ID for multiline message handling -- only
+           * while draft/multiline is in use (it and batch active).  A
+           * client holding draft/multiline without batch is one without
+           * it: its batch= and draft/multiline-concat tags are not read,
+           * and each line goes out as the plain message it is. */
+          if (MultilineInUse(cptr)) {
             char *batch_val = tag_name + 6;
             size_t batch_len = next_semi - batch_val;
             if (batch_len >= sizeof(cli_msg_batch_tag(cptr)))
@@ -1550,19 +1699,29 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
         }
         /* Check for draft/multiline-concat tag */
         else if (tag_len == 22 && strncmp(tag_name, "draft/multiline-concat", 22) == 0) {
-          if (CapActive(cptr, CAP_DRAFT_MULTILINE))
+          if (MultilineInUse(cptr))
             cli_msg_concat(cptr) = 1;
         }
         /* Check for client-only tags (prefixed with +) */
         else if (*tag_name == '+') {
+          /* Only from a client that negotiated message-tags itself: one
+           * here for batch, labeled-response or server-time cannot
+           * receive tags, so it does not send them either. */
+          if (!CapOwnHas(cptr, CAP_MSGTAGS))
+            ; /* Not negotiated, silently drop it */
           /* IRCv3 CLIENTTAGDENY: check if this tag is blocked by operator config */
-          if (is_client_tag_denied(tag_name, tag_len))
+          else if (is_client_tag_denied(tag_name, tag_len))
             ; /* Tag is denied, silently drop it */
-          /* Reserved vendor namespace: a client must not squat
-           * `+afternet.org/*`, which the server authors and trusts
-           * (e.g. the `+evilnet.github.io/sid=` PM-history auth marker;
-           * the legacy `+afternet.org/` namespace stays reserved too).
-           * Drop silently, same as a denied tag. */
+          /* Reserved vendor tags: a client must not squat the NAMES
+           * the server itself writes and trusts --
+           * `+evilnet.github.io/{sid,ssid,rsid,chathistory-gap}` (sid
+           * is the PM-history auth marker; forging it would grant
+           * access to another session's PM history) -- or any of the
+           * legacy `+afternet.org/*` namespace.  Everything else
+           * under `+evilnet.github.io/` is an ordinary client-only
+           * tag (Seance, an evilnet project, uses that room for its
+           * own, e.g. `+evilnet.github.io/machine-translated`).
+           * Drop a reserved one silently, same as a denied tag. */
           else if (is_reserved_vendor_tag(tag_name, tag_len))
             ; /* Reserved for the server, silently drop it */
           /* Copy client-only tag to buffer for TAGMSG relay.
@@ -1666,9 +1825,32 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
      * a small flat cli_since charge to keep batches from being a
      * full bypass of general flood accounting.  See
      * .claude/para/projects/multiline-cooldown.md.
+     *
+     * Exempt are only the batch's OWN lines: a PRIVMSG or NOTICE tagged
+     * with the open batch's reference, while draft/multiline is in use.
+     * Every other line sent while a batch is open -- untagged, tagged with
+     * another reference, or a command that does not join the batch
+     * (`@batch=<ref> WHOIS x`) -- is charged as usual: testing only that
+     * a batch was open let a client flood anything for the batch timeout,
+     * renewably.  The batch's own "BATCH -<ref>" stays exempt as on the
+     * tip: closing the batch is charged by the cooldown with the rest.  A
+     * batch left open by a client that then dropped batch (or
+     * draft/multiline) takes no more lines, so nothing is exempt.
      */
-    if (!cli_ml_batch_id(cptr)[0])
-      cli_since(cptr) += fakelag_charge(&cli_lagcredit(cptr), lag);
+    /* The PONG to a server PING an orphan hold sent (s_bsd.c): a line
+     * the server caused, parsed with the held lines at the release --
+     * not charged, within the bounds input_hold_pong_free() keeps. */
+    if (!(MultilineInUse(cptr)
+          && cli_ml_batch_id(cptr)[0]
+          && ((0 == strcmp(cli_msg_batch_tag(cptr), cli_ml_batch_id(cptr))
+               && (0 == strcmp(mptr->cmd, MSG_PRIVATE)
+                   || 0 == strcmp(mptr->cmd, MSG_NOTICE)))
+              || (0 == strcmp(mptr->cmd, MSG_BATCH_CMD) && s
+                  && batch_end_names(s, cli_ml_batch_id(cptr)))))
+        && !(0 == strcmp(mptr->cmd, MSG_PONG) && cli_connect(cptr)
+             && input_hold_pong_free(&con_input_hold(cli_connect(cptr)),
+                                     CurrentTime, s, cli_name(&me))))
+      cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
   }
   /*
    * Allow only 1 msg per 2 seconds
@@ -1740,9 +1922,12 @@ parse_client(struct Client *cptr, char *buffer, char *bufend)
 
   {
     int result = (*handler) (cptr, from, i, para);
-    /* IRCv3 labeled-response: close any batch opened by labeled_batch_start */
-    if (result != CPTR_KILLED && cli_labeled_batch(cptr))
-      labeled_batch_end(cptr);
+    /* End every batch the line's answer left open, innermost first --
+     * the labeled-response batch labeled_batch_start() opened, and any
+     * batch nested in it (send.c: the nesting model) -- so none outlives
+     * its line; an asynchronous owner (LIST) has detached its own. */
+    if (result != CPTR_KILLED)
+      batch_end_line(cptr);
     /* IRCv3 labeled-response: send ACK if command produced no response */
     if (result != CPTR_KILLED)
       send_labeled_ack(cptr);
@@ -1785,7 +1970,9 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
   cli_s2s_client_tags(cptr)[0] = '\0';
   cli_s2s_sessid(cptr)[0] = '\0';
   cli_s2s_ml(cptr)[0] = '\0';
+  cli_s2s_fallback(cptr)[0] = '\0';
   cli_s2s_held(cptr) = '\0';
+  cli_s2s_statusmsg(cptr) = 0;
 
   if (*ch == '@') {
     /* Find the end of tags (first space after @) */
@@ -1840,6 +2027,8 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
            *   S — bouncer session-identity hint
            *   H — bouncer hold mark of the N's client (one of h, p, n)
            *   M — multiline framing, <flag><batchref> (ML lines only)
+           *   F — multiline fallback mark, <msgid> (P/O lines)
+           *   P — status-message PRIVMSG mark, no data (WC/WH/WV lines)
            *   C — client-only tags (literal IRCv3 client-tag string)
            * Unknown markers are silently skipped (forward-compatible
            * for future segments).
@@ -1936,8 +2125,46 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
               }
               break;
             }
+            case 'F': {
+              /* Multiline fallback mark: the line (a PRIVMSG/NOTICE)
+               * is one of the single-line fallback lines an originating
+               * server sent for multiline message <msgid>, which that
+               * server stored whole.  Only the target's own server
+               * stores the line; a server it passes through does not
+               * (server_relay_private_message).  A segment present but
+               * unusable (empty, too long) still marks the line: "?". */
+              size_t data_len = seg_end - seg_data;
+              if (data_len > 0 &&
+                  data_len < sizeof(con_s2s_fallback(cli_connect(cptr)))) {
+                memcpy(cli_s2s_fallback(cptr), seg_data, data_len);
+                cli_s2s_fallback(cptr)[data_len] = '\0';
+              } else {
+                cli_s2s_fallback(cptr)[0] = '?';
+                cli_s2s_fallback(cptr)[1] = '\0';
+              }
+              break;
+            }
+            case 'P': {
+              /* Status message (#226).  Bare ,P: the line, a WALLCHOPS /
+               * WALLHOPS / WALLVOICES whose text starts with the
+               * "<status> " lead, is a PRIVMSG to "<status><chan>"
+               * (server_relay_channel_statusmsg).  ,P<status> (one of
+               * @ % +): the line, a PRIVMSG or NOTICE to a channel, is
+               * addressed to the members with that status
+               * (server_relay_tagged_statusmsg).  Any other data is a
+               * later version's and is skipped. */
+              if (seg_end == seg_data)
+                cli_s2s_statusmsg(cptr) = 1;
+              else if (seg_end - seg_data == 1
+                       && (seg_data[0] == '@' || seg_data[0] == '%'
+                           || seg_data[0] == '+'))
+                cli_s2s_statusmsg(cptr) = seg_data[0];
+              break;
+            }
             default:
-              /* Unknown segment marker — skip silently */
+              /* Unknown segment marker — skip silently.  Rollouts of a
+               * new segment rest on this: an older server ignores it
+               * (and does not relay it), never rejects the line. */
               break;
             }
 
@@ -1967,7 +2194,7 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
             uint64_t ahead = 0;
             uint64_t hlc_max_forward = hlc_max_forward_ms();
 
-            if (hlc_global_receive(&remote_hlc, hlc_max_forward, &ahead))
+            if (hlc_global_receive(&remote_hlc, hlc_max_forward, &ahead)) {
               sendto_opmask_butone_ratelimited(0, SNO_NETWORK, &hlc_refuse_rate,
                                                "Clock of %s is %llu ms ahead of ours "
                                                "(HLC_MAX_FORWARD_MS %llu); its time was "
@@ -1975,6 +2202,12 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
                                                cli_name(cptr),
                                                (unsigned long long)ahead,
                                                (unsigned long long)hlc_max_forward);
+              /* Refused for the HLC, so refused as the line's event time
+               * too: replace it here, once, so every reader of the stash
+               * (history rows, @time, presence, the onward relay) agrees
+               * on one time for this line. */
+              cli_s2s_time_ms(cptr) = hlc_global()->physical_ms;
+            }
           }
         }
       }
@@ -1985,6 +2218,15 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
         ch++;
     }
     /* If no space found, malformed - continue with original parse */
+  }
+
+  /* Tags and nothing after them: an empty line.  Going on would take the
+   * terminator for a missing prefix and step over it, into whatever an
+   * earlier, longer line left in the buffer. */
+  if (*ch == '\0')
+  {
+    ServerStats->is_empt++;
+    return (-1);
   }
 
   para[0] = cli_name(from);
@@ -2026,7 +2268,7 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
        * squit, is an SQUIT itself (the timestamp
        * protects us from being used wrong)
        */
-      if (ch[1] == 'Q')
+      if (*ch && ch[1] == 'Q')
       {
         para[0] = cli_name(cptr);
         from = cptr;
@@ -2065,16 +2307,19 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
       protocol_violation(cptr,"Missing Prefix");
       from = cptr;
     }
-    else if (' ' == ch[1] || ' ' == ch[2])
+    else if (' ' == ch[1] || (ch[1] && ' ' == ch[2]))
       from = FindNServer(numeric_prefix);
     else
       from = findNUser(numeric_prefix);
 
-    do
-    {
-      ++ch;
-    }
-    while (*ch != ' ' && *ch);
+    /* Never past the terminator: ch[2] above, and the tests below, read no
+     * further than the line either. */
+    if (*ch)
+      do
+      {
+        ++ch;
+      }
+      while (*ch != ' ' && *ch);
 
     /*
      * If the client corresponding to the
@@ -2107,8 +2352,8 @@ int parse_server(struct Client *cptr, char *buffer, char *bufend)
        * Things that must be allowed to travel
        * upstream against an squit:
        */
-      if (ch[1] == 'Q' || (*ch == 'D' && ch[1] == ' ') ||
-          (*ch == 'K' && ch[2] == 'L'))
+      if (*ch && (ch[1] == 'Q' || (*ch == 'D' && ch[1] == ' ') ||
+                  (*ch == 'K' && ch[1] && ch[2] == 'L')))
         from = cptr;
       else
         return 0;

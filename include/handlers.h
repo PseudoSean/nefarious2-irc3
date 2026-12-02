@@ -89,10 +89,14 @@
 
 struct Channel;
 struct Client;
+struct Connection;
 struct StatDesc;
 
 extern int m_admin(struct Client*, struct Client*, int, char*[]);
 extern int m_authenticate(struct Client*, struct Client*, int, char*[]);
+extern int authenticate_replay(struct Client *cptr);
+extern int authenticate_too_long(struct Client *cptr);
+extern void authenticate_held_free(struct Connection *con);
 extern int m_away(struct Client*, struct Client*, int, char*[]);
 extern int mu_away(struct Client*, struct Client*, int, char*[]);
 extern int m_cap(struct Client*, struct Client*, int, char*[]);
@@ -300,32 +304,39 @@ extern int m_chathistory(struct Client*, struct Client*, int, char*[]);
 extern int m_search(struct Client*, struct Client*, int, char*[]);
 extern int ms_chathistory(struct Client*, struct Client*, int, char*[]);
 extern int m_history(struct Client*, struct Client*, int, char*[]);
-extern int has_chathistory_advertisement(struct Client*);
-extern int server_retention_days(struct Client*);
-extern int chathistory_retention_advertised(void);
-extern void chathistory_update_retention_isupport(int announce);
-extern void chathistory_coverage_changed(void);
-extern int server_retention_covers(struct Client*, time_t);
-extern void clear_server_ad(struct Client*);
-extern void chathistory_report_ads(struct Client*, const struct StatDesc*, char*);
-extern void chathistory_reflood_ads(struct Client *newpeer);
-extern void forward_history_write(struct Channel*, struct Client*, const char*, const char*, int, const char*);
-extern int send_channel_advertisements(struct Client*);
-extern void broadcast_channel_advertisement(const char*);
-extern void chathistory_init_callbacks(void);
+/* m_chathistory.c's other exports are in chathistory.h. */
 extern int m_redact(struct Client*, struct Client*, int, char*[]);
 extern int ms_redact(struct Client*, struct Client*, int, char*[]);
-/* Apply a channel redaction that reached us from elsewhere the way ms_redact
- * does (placeholder + ONE context row + member fan-out; idempotent).  The
- * _row form takes the stored sender/account explicitly (the redaction
- * catch-up replay keeps the original redacter; NULL = derive from src). */
+/* Apply a channel redaction that reached us from elsewhere: ONE REDACT row,
+ * unless one annotates the message already (rdx_row_decide); beside the
+ * message, or as a tombstone when the message is not here.  The
+ * _remote form is a peer's live REDACT (ms_redact), always shown to the
+ * local members.  The _row form takes the stored sender/account explicitly
+ * (the redaction catch-up keeps the original redacter; NULL = derive from
+ * src), shows it only when applied (a tombstone is stored but not shown)
+ * unless show_always, and returns the
+ * store's decision (an enum rdx_row value, redact_index.h). */
 extern void redact_apply_remote(struct Client *src, const char *target,
                                 const char *msgid, const char *redact_msgid,
                                 uint64_t time_ms, const char *reason);
-extern void redact_apply_row(struct Client *src, const char *target,
-                             const char *msgid, const char *redact_msgid,
-                             uint64_t time_ms, const char *reason,
-                             const char *sender_str, const char *account_str);
+extern int redact_apply_row(struct Client *src, struct Channel *chptr,
+                            const char *msgid, const char *redact_msgid,
+                            uint64_t time_ms, const char *reason,
+                            const char *sender_str, const char *account_str,
+                            int show_always);
+/* Judge one redaction against this server's store: an enum rdx_row value
+ * (redact_index.h; APPLY: the message is here and not redacted; SKIP_ORPHAN:
+ * not here and not tombstoned, the caller stores a tombstone). */
+extern int redact_row_judge(const char *target, const char *msgid);
+/* Show one redaction to @a chptr's local members: arm the REDACT event's
+ * msgid and time, fan out (the redacter's echo included), clear.  Stores
+ * and relays nothing. */
+extern void redact_announce_local(struct Client *src, struct Channel *chptr,
+                                  const char *msgid, const char *redact_msgid,
+                                  uint64_t time_ms, const char *reason);
+/* A repeat REDACT of an already-redacted message: the requester's echo only. */
+extern void redact_echo_requester(struct Client *sptr, const char *target,
+                                  const char *msgid, const char *reason);
 extern int m_register(struct Client*, struct Client*, int, char*[]);
 extern int m_verify(struct Client*, struct Client*, int, char*[]);
 extern int m_markread(struct Client*, struct Client*, int, char*[]);
@@ -334,6 +345,7 @@ extern int ms_presencesync(struct Client*, struct Client*, int, char*[]);
 extern void send_markread_on_join(struct Client*, const char*);
 extern int m_rename(struct Client*, struct Client*, int, char*[]);
 extern int ms_rename(struct Client*, struct Client*, int, char*[]);
+extern int ms_tombstone(struct Client*, struct Client*, int, char*[]);
 extern int m_metadata(struct Client*, struct Client*, int, char*[]);
 extern int ms_metadata(struct Client*, struct Client*, int, char*[]);
 extern int m_webpush(struct Client*, struct Client*, int, char*[]);

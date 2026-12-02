@@ -163,6 +163,24 @@ extern void presence_on_channel_add(struct Client *who, struct Channel *chptr);
  * if FEAT_CHATHISTORY_STRICT_PRESENCE is disabled. */
 extern void presence_on_channel_remove(struct Client *who, struct Channel *chptr);
 
+/** Hook for rename_channel(): @a chptr, until now @a oldname, has its
+ * new name.  Presence is kept by channel NAME, so every member's open
+ * interval is closed under the old name and opened under the new one, at
+ * the rename's time: what is said in the channel from here on is stored
+ * under the new name and checked against the presence recorded there,
+ * and nobody is left "present" under the old name, which may be another
+ * channel's next.  (A relocation needs none of this: its members leave
+ * the old channel and join the new one, through the ordinary hooks.)
+ *
+ * Nothing is moved or copied: a member's closed intervals from before
+ * the rename stay under the old name, as the rows from before it do.
+ * Every server runs this as it executes the rename, at its own clock's
+ * time (the RN line carries none); no PN is sent.  A rename between two
+ * spellings of one name is nothing.  Cheap early-out if
+ * FEAT_CHATHISTORY_STRICT_PRESENCE is disabled. */
+extern void presence_on_channel_rename(struct Channel *chptr,
+                                       const char *oldname);
+
 /** Sweep presence records: prune intervals fully older than the
  * configured chathistory retention; truncate the leading edge of any
  * interval that straddles the retention boundary.  Drops in-memory
@@ -203,10 +221,27 @@ extern int presence_filter_messages(struct Client *requestor,
 /* Strict-presence hardening (2026-08-30 audit wave) */
 extern void presence_touch_last_alive(void);
 extern void presence_backfill_now(void);
+/** Start (or restart) the link-time presence sync to a direct peer at its
+ * END_OF_BURST: every stored account window goes out as PN lines, paced --
+ * FEAT_CHATHISTORY_PRESENCE_SYNC_SLICE lines a second, held while the
+ * link's sendq is over half its limit -- with no line ceiling. */
 extern void presence_burst_sync(struct Client *cptr);
+/** A server is leaving (exit_one_client): drop the sync to it, if any. */
+extern void presence_burst_sync_link_gone(struct Client *link);
 extern void presence_apply_close(const char *anchor, int anchor_is_session,
                                  const char *channel, int64_t start,
                                  int64_t end);
+/** Move @a cptr's open presence from @a old_anchor to @a new_anchor at an
+ *  account-state transition: the old anchor's interval closes now, the new
+ *  one opens -- at the old interval's start when @a carry (a login, a
+ *  rename of the account by services, a logout: the same person stays),
+ *  at now when not (a switch to a different account by re-authentication:
+ *  the new account was not there before). */
+extern void presence_anchor_move(struct Client *cptr,
+                                 const char *old_anchor, int old_is_session,
+                                 const char *new_anchor, int new_is_session,
+                                 int carry);
+/** presence_anchor_move() with the start carried. */
 extern void presence_anchor_transfer(struct Client *cptr,
                                      const char *old_anchor,
                                      int old_is_session,

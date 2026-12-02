@@ -84,6 +84,7 @@
 #include "bouncer_session.h"
 #include "capab.h"
 #include "channel.h"
+#include "chathistory.h"
 #include "chathistory_presence.h"
 #include "sasl_webhook.h"
 #include "client.h"
@@ -120,9 +121,21 @@
 int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Channel *chan, *next_chan;
+  int was_gated;
 
   assert(0 != cptr);
   assert(0 != sptr);
+
+  /* A server's burst ends: from anything else this is nothing to act on
+   * or relay, and nothing to announce. */
+  if (!IsServer(sptr))
+    return protocol_violation(sptr, "END_OF_BURST from non-server %s",
+                              cli_name(sptr));
+
+  /* A direct link still gated now has our burst's tail outstanding: the
+   * release sends it the away barrier PING (server_release_burst_gate),
+   * whether that release happens below or later. */
+  was_gated = MyConnect(sptr) && IsBurstGated(sptr);
 
   sendto_opmask_butone(0, SNO_NETWORK, "Completed net.burst from %C.",
   	sptr);
@@ -133,6 +146,19 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
 
   ClearBurst(sptr);
   SetBurstAck(sptr);
+
+  /* W5 Task 12: every store whose CH A S came while the burst that carries
+   * its state here was still open (its own, or that of any server on the
+   * path to it) and that this EB ends is back now -- its absence closes and
+   * its REDACT catch-up starts.  For every EB, relayed ones included, so
+   * outside the MyConnect block; after ClearBurst, which it reads.  First of
+   * the EOB hooks: it only reads what this EB ends and sends one CH Q * D per
+   * store it settles (a server's EB can settle the stores behind it too),
+   * which each store answers from its redaction index alone -- nothing below
+   * depends on it, nor it on them (the presence sync, the MD re-pull, the
+   * away barrier PING, our own CH A S) -- so the catch-up is on the wire
+   * ahead of their traffic. */
+  chathistory_server_eob(sptr);
 
   /* Convergence-completion event: a gated peer waiting only because
    * this one was IsBurst can release its gate now (subject to the
@@ -178,13 +204,17 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * killed by m_nick.) */
 
     /* Strict-presence #6 step 2: catch the newly-linked peer up on
-     * closed account intervals it could not have observed (netsplit
-     * windows, downtime, brand-new servers) -- their PN broadcasts
-     * were lost while the link was down.  Self-gated on the feature
-     * and storage availability; union application on the receiver
-     * makes repeat syncs across relinks harmless. */
+     * account windows it could not have observed (netsplit windows,
+     * downtime, brand-new servers) -- their PN broadcasts were lost
+     * while the link was down.  This only starts the sync: a timer
+     * sends the whole store in slices of CHATHISTORY_PRESENCE_SYNC_SLICE
+     * lines a second, held while this link's sendq is over half full,
+     * with no line ceiling (W5 Task 7); a relink restarts it.  Self-gated
+     * on the feature and storage availability; union application on the
+     * receiver makes repeat syncs across relinks harmless. */
     /* Legacy peers (X3, vanilla ircu) do not speak PN and logged every
-     * line as a parse error -- up to 20000 of them per relink (audit P4). */
+     * line as a parse error, one per stored window (audit P4); each
+     * slice re-checks IsIRCv3Aware too. */
     if (IsIRCv3Aware(sptr))
       presence_burst_sync(sptr);
 
@@ -198,6 +228,16 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * presence_burst_sync just above. */
     if (IsIRCv3Aware(sptr))
       mdsync_link_eob(sptr);
+    /* Its burst is over: no channel row of it is a TS loser's now. */
+    metadata_burst_mark(cptr, NULL, 0);
+
+    /* W3 Task 16 (fix rounds 2 and 4): the holder's away barrier -- a
+     * PING behind our burst, now that the link's end of burst has come and
+     * our own burst to it is fully out (a gated link: at its release).  At
+     * its PONG, after every line the link made reading our burst, the
+     * holder restates its sessions' away decisions to it. */
+    if (!was_gated)
+      bounce_away_restate_to(sptr);
 
     /* Webhook plan 4: catch the peer up on the Keycloak events applied
      * here while it was away (netsplit, downtime, a new server); it
@@ -211,13 +251,17 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * The retention value tells the remote server how far back our history
      * really goes: the configured retention, or less once oldest-overall
      * eviction left a coverage floor inside it (later changes go out as
-     * CH A R, chathistory_coverage_changed).
+     * CH A R, chathistory_coverage_changed).  A trailing K says we answer
+     * CH Q K, the children request (W5 Task 14), unless the operator turned
+     * CHATHISTORY_FED_CHILDREN off: peers that see it ask us for the
+     * context children of their pages' rows; an older peer ignores it.
      *
      * Gate on IsIRCv3Aware(sptr) — legacy peers (X3, vanilla ircu) don't
      * implement the CH token and log "PARSE ERROR" on receipt. */
     if (feature_bool(FEAT_CHATHISTORY_STORE) && IsIRCv3Aware(sptr)) {
       int retention = history_coverage_days();
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "A S %d", retention);
+      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "A S %d%s", retention,
+                    feature_bool(FEAT_CHATHISTORY_FED_CHILDREN) ? " K" : "");
 
       /* Layer 1: Also send channel advertisements (CH A F) */
       send_channel_advertisements(sptr);
@@ -230,33 +274,9 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
       chathistory_reflood_ads(sptr);
   }
 
-  /* Check if the linking server is the SASL server (for legacy X3 support).
-   * If SASL_DEFAULT_MECHANISMS is set and no dynamic mechanisms have been
-   * received yet, enable SASL with the default mechanisms.
-   * Only send CAP NEW if the advertised state actually changes.
-   */
-  {
-    const char *sasl_server = feature_str(FEAT_SASL_SERVER);
-    int is_sasl_server = (!strcmp(sasl_server, "*") ||
-                          match(sasl_server, cli_name(sptr)) == 0);
-
-    if (is_sasl_server && !get_sasl_mechanisms()) {
-      const char *default_mechs = feature_str(FEAT_SASL_DEFAULT_MECHANISMS);
-      if (default_mechs && *default_mechs) {
-        /* In wildcard mode, SASL was already being advertised (UserStats.servers > 0
-         * is always true due to local server), using these same default mechanisms.
-         * In specific server mode, SASL wasn't advertised before, so send CAP NEW. */
-        int was_already_advertised = !strcmp(sasl_server, "*");
-
-        if (!was_already_advertised) {
-          log_write(LS_SYSTEM, L_INFO, 0,
-                    "SASL server linked (%C), enabling SASL with default mechanisms: %s",
-                    sptr, default_mechs);
-          send_cap_notify("sasl", 1, default_mechs);
-        }
-      }
-    }
-  }
+  /* The services server linking can change what CAP LS says of sasl
+   * (sasl_mechs.c). */
+  sasl_mechanisms_server_linked(sptr);
 
   /* Count through channels... */
   for (chan = GlobalChannelList; chan; chan = next_chan) {
@@ -283,7 +303,8 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
 int ms_end_of_burst_ack(struct Client *cptr, struct Client *sptr, int parc, char **parv)
 {
   if (!IsServer(sptr))
-    return 0;
+    return protocol_violation(sptr, "END_OF_BURST_ACK from non-server %s",
+                              cli_name(sptr));
 
   sendto_opmask_butone(0, SNO_NETWORK, "%C acknowledged end of net.burst.",
 		       sptr);

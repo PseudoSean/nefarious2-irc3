@@ -20,6 +20,8 @@
 #include <kc/kc_jwt.h>
 #include <kc/kc_url.h>
 
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -42,6 +44,13 @@ static struct kc_access_token *g_cached_token = NULL;
 static time_t g_token_expires = 0;
 static int g_token_refreshing = 0;
 
+/* The configuration's generation, bumped by kc_keycloak_shutdown().  A
+ * token refresh carries the generation it was started in; a completion
+ * from an earlier one (its request outlived a shutdown, since requests in
+ * flight are not cancelled) is ignored: it installs no token, answers no
+ * waiter and leaves the current refresh alone. */
+static uintptr_t g_token_gen = 0;
+
 /* Token refresh margin: refresh 60s before expiry */
 #define TOKEN_REFRESH_MARGIN 60
 
@@ -59,10 +68,51 @@ static int g_token_waiter_count = 0;
 
 /* Forward declarations */
 static void token_refresh_done(struct kc_http_response *resp, void *data);
-static void notify_token_waiters(int result, const struct kc_access_token *token);
+static void notify_token_waiters(int result);
 
 static struct kc_realm get_realm(void) {
     return (struct kc_realm){ .base_url = g_config.base_url, .realm = g_config.realm };
+}
+
+/* The per-request limit: the configured one, or 10 s when it is unset. */
+static long request_timeout_ms(void)
+{
+    return g_config.timeout_ms > 0 ? g_config.timeout_ms : 10000;
+}
+
+/* printf into a fresh heap string (free()); NULL when out of memory. */
+static char *str_printf(const char *fmt, ...)
+{
+    va_list ap;
+    char *out;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0 || !(out = malloc((size_t)n + 1)))
+        return NULL;
+    va_start(ap, fmt);
+    vsnprintf(out, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    return out;
+}
+
+/* The client's own credentials as form fields,
+ * "client_id=<id>&client_secret=<secret>", each URL-encoded the way the
+ * username and password are (a secret may hold '&', '%', '+' or a space);
+ * an unset one is sent empty.  Heap (free()); NULL when out of memory. */
+static char *client_form_fields(void)
+{
+    char *id = curl_easy_escape(NULL, g_config.client_id ? g_config.client_id : "", 0);
+    char *secret = curl_easy_escape(NULL, g_config.client_secret ? g_config.client_secret : "", 0);
+    char *out = NULL;
+
+    if (id && secret)
+        out = str_printf("client_id=%s&client_secret=%s", id, secret);
+    curl_free(id);
+    curl_free(secret);
+    return out;
 }
 
 /* ================================================================
@@ -384,16 +434,34 @@ static void userid_cache_clear(void)
  * Token management implementation
  * ================================================================ */
 
-static void notify_token_waiters(int result, const struct kc_access_token *token)
+/*
+ * Answer every queued waiter with result.  On KC_SUCCESS each waiter gets
+ * the token cached when it is called, never a pointer read before the
+ * loop: a waiter's own request can run other transfers' completions before
+ * it returns (kc_http_request() -> check_multi_info()), and one of those
+ * can be another refresh, which replaces -- and frees -- the cached token,
+ * or a callback can shut down.  Waiters still left after a shutdown came
+ * in between are answered as that shutdown answers queued waiters
+ * (KC_UNAVAILABLE).
+ */
+static void notify_token_waiters(int result)
 {
     struct token_waiter *w = g_token_waiters;
+    uintptr_t gen = g_token_gen;
+
     g_token_waiters = NULL;
     g_token_waiter_count = 0;
 
     while (w) {
         struct token_waiter *next = w->next;
-        if (w->callback)
-            w->callback(result, token, w->data);
+        if (w->callback) {
+            if (result != KC_SUCCESS)
+                w->callback(result, NULL, w->data);
+            else if (gen != g_token_gen || !g_cached_token)
+                w->callback(KC_UNAVAILABLE, NULL, w->data);
+            else
+                w->callback(KC_SUCCESS, g_cached_token, w->data);
+        }
         free(w);
         w = next;
     }
@@ -401,14 +469,20 @@ static void notify_token_waiters(int result, const struct kc_access_token *token
 
 static void token_refresh_done(struct kc_http_response *resp, void *data)
 {
-    (void)data;
+    if ((uintptr_t)data != g_token_gen) {
+        /* Started before a kc_keycloak_shutdown(): another configuration's
+         * answer.  Its waiters were answered by that shutdown; whatever
+         * refresh and waiters exist now belong to the current one. */
+        kc_log_debug("kc_keycloak: dropping a token refresh started before a shutdown");
+        return;
+    }
 
     g_token_refreshing = 0;
 
     if (!resp || resp->status_code != 200 || !resp->json) {
         kc_log_error("kc_keycloak: token refresh failed (status=%ld)",
                      resp ? resp->status_code : 0);
-        notify_token_waiters(KC_TOKEN_ERROR, NULL);
+        notify_token_waiters(KC_TOKEN_ERROR);
         return;
     }
 
@@ -416,7 +490,7 @@ static void token_refresh_done(struct kc_http_response *resp, void *data)
     struct kc_access_token *new_token = parse_access_token(resp->json);
     if (!new_token) {
         kc_log_error("kc_keycloak: failed to parse token response");
-        notify_token_waiters(KC_TOKEN_ERROR, NULL);
+        notify_token_waiters(KC_TOKEN_ERROR);
         return;
     }
 
@@ -432,13 +506,14 @@ static void token_refresh_done(struct kc_http_response *resp, void *data)
     kc_log_debug("kc_keycloak: token refreshed, expires_in=%ld", new_token->expires_in);
 
     /* Notify all waiters */
-    notify_token_waiters(KC_SUCCESS, g_cached_token);
+    notify_token_waiters(KC_SUCCESS);
 }
 
 static int start_token_refresh(void)
 {
     char *url;
-    char body[1024];
+    char *creds;
+    char *body;
     struct kc_http_request req;
     struct curl_slist *headers = NULL;
 
@@ -449,9 +524,13 @@ static int start_token_refresh(void)
     if (!url)
         return -1;
 
-    snprintf(body, sizeof(body),
-             "grant_type=client_credentials&client_id=%s&client_secret=%s",
-             g_config.client_id, g_config.client_secret);
+    creds = client_form_fields();
+    body = creds ? str_printf("grant_type=client_credentials&%s", creds) : NULL;
+    free(creds);
+    if (!body) {
+        free(url);
+        return -1;
+    }
 
     headers = curl_slist_append(NULL, "Content-Type: application/x-www-form-urlencoded");
 
@@ -461,14 +540,15 @@ static int start_token_refresh(void)
     req.body = body;
     req.body_len = strlen(body);
     req.headers = headers;
-    req.timeout_ms = 10000;
+    req.timeout_ms = request_timeout_ms();
 
     g_token_refreshing = 1;
 
-    int rc = kc_http_request(&req, token_refresh_done, NULL);
+    int rc = kc_http_request(&req, token_refresh_done, (void *)g_token_gen);
 
     curl_slist_free_all(headers);
     free(url);
+    free(body);
 
     if (rc != 0) {
         g_token_refreshing = 0;
@@ -520,7 +600,7 @@ int kc_token_ensure(kc_token_cb cb, void *data)
              * invoked, so the caller still owns its context".  We just ran
              * the callback (which frees that context), so reporting failure
              * here invites a double free in the caller's error path. */
-            notify_token_waiters(KC_TOKEN_ERROR, NULL);
+            notify_token_waiters(KC_TOKEN_ERROR);
             return 0;
         }
     }
@@ -548,9 +628,12 @@ struct kc_op_ctx {
         kc_user_cb user;
         kc_users_cb users;
         kc_result_cb result;
-        kc_token_cb token;
+        kc_grant_cb grant;
         kc_groups_cb groups;
         kc_introspect_cb introspect;
+        kc_create_cb create;
+        kc_group_cb group;
+        kc_user_repr_cb repr;
     } cb;
     void *cb_data;
 
@@ -574,7 +657,9 @@ struct kc_op_ctx {
         OP_REMOVE_GROUP,
         OP_SEARCH_USERS,
         OP_INTROSPECT,
-        OP_JWKS_REFRESH
+        OP_JWKS_REFRESH,
+        OP_GET_GROUP_BY_PATH,
+        OP_GET_USER_REPR
     } op;
 
     /* Extra context for specific operations */
@@ -702,19 +787,34 @@ static void op_response_handler(struct kc_http_response *resp, void *data)
 
     case OP_CREATE_USER: {
         if (!resp || resp->status_code == 0) {
-            ctx->cb.result(KC_ERROR, ctx->cb_data);
+            ctx->cb.create(KC_ERROR, NULL, ctx->cb_data);
             break;
         }
         if (resp->status_code == 201) {
-            /* Extract user ID from Location header if available */
-            /* TODO: capture Location header from response */
-            ctx->cb.result(KC_SUCCESS, ctx->cb_data);
-        } else if (resp->status_code == 409) {
-            /* username/email already exists — kc_user_create_full and its
-             * thin-wrapper kc_user_create share this dispatch arm. */
-            ctx->cb.result(KC_CONFLICT, ctx->cb_data);
+            /* The new user's id: the 201's Location header names it, at
+             * the users URL the create went to (ctx->url), as a UUID --
+             * anything else is no id (kc_url_location_user_id()).  An
+             * answer without one is still a create. */
+            char id[40];
+            if (kc_url_location_user_id(resp->location, ctx->url, id, sizeof(id))) {
+                if (ctx->username)
+                    userid_cache_put(ctx->username, id);
+                ctx->cb.create(KC_SUCCESS, id, ctx->cb_data);
+            } else {
+                char shown[128];
+                kc_url_log_safe(resp->location, shown, sizeof(shown));
+                kc_log_warning("kc_keycloak: user created, but the answer's "
+                               "Location (%s) names no user at %s",
+                               shown, ctx->url ? ctx->url : "?");
+                ctx->cb.create(KC_SUCCESS, NULL, ctx->cb_data);
+            }
         } else {
-            ctx->cb.result(KC_ERROR, ctx->cb_data);
+            /* Refused: what the status and body say (409: the username or
+             * the email exists; 400: Keycloak refused the username, email
+             * or credential), else KC_ERROR -- kc_user_create_full and its
+             * thin-wrapper kc_user_create share this dispatch arm. */
+            ctx->cb.create(kc_classify_create_error(resp->status_code, resp->json),
+                           NULL, ctx->cb_data);
         }
         break;
     }
@@ -780,26 +880,34 @@ static void op_response_handler(struct kc_http_response *resp, void *data)
 
     case OP_VERIFY_PASSWORD: {
         if (!resp || resp->status_code == 0) {
-            ctx->cb.token(KC_ERROR, NULL, ctx->cb_data);
+            ctx->cb.grant(KC_ERROR, NULL, NULL, ctx->cb_data);
             break;
         }
         if (resp->status_code == 200 && resp->json) {
             struct kc_access_token *tok = parse_access_token(resp->json);
             if (tok) {
-                ctx->cb.token(KC_SUCCESS, tok, ctx->cb_data);
+                ctx->cb.grant(KC_SUCCESS, tok, NULL, ctx->cb_data);
                 kc_access_token_free(tok);
             } else {
-                ctx->cb.token(KC_INVALID_RESPONSE, NULL, ctx->cb_data);
+                ctx->cb.grant(KC_INVALID_RESPONSE, NULL, NULL, ctx->cb_data);
             }
         } else if (resp->status_code == 401 || resp->status_code == 400) {
             /* resp->json is populated for any status code whenever the body
              * parses as JSON (see kc_http.c's completion handler — parsing
              * isn't gated on 2xx), so no local re-parse is needed here.
-             * Distinguish "bad credentials" from "account not fully set up"
-             * (pending a required action) via the error_description body. */
-            ctx->cb.token(kc_classify_grant_error(resp->json), NULL, ctx->cb_data);
+             * The body tells a wrong password, a disabled account, one not
+             * fully set up (a pending required action) and a refusal of our
+             * own client apart (kc_classify_grant_error()); Keycloak's
+             * error_description goes up as the reason.  It lives in
+             * resp->json, which outlives the call. */
+            json_t *desc = json_is_object(resp->json)
+                ? json_object_get(resp->json, "error_description") : NULL;
+            const char *reason = json_is_string(desc) ? json_string_value(desc) : NULL;
+
+            ctx->cb.grant(kc_classify_grant_error(resp->status_code, resp->json),
+                          NULL, reason, ctx->cb_data);
         } else {
-            ctx->cb.token(KC_ERROR, NULL, ctx->cb_data);
+            ctx->cb.grant(KC_ERROR, NULL, NULL, ctx->cb_data);
         }
         break;
     }
@@ -884,6 +992,52 @@ static void op_response_handler(struct kc_http_response *resp, void *data)
         break;
     }
 
+    case OP_GET_GROUP_BY_PATH: {
+        if (!resp || resp->status_code == 0) {
+            ctx->cb.group(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        }
+        if (resp->status_code == 404) {
+            ctx->cb.group(KC_NOT_FOUND, NULL, ctx->cb_data);
+            break;
+        }
+        struct kc_group group;
+        if (resp->status_code != 200
+            || parse_group(resp->json, &group) != 0) {   /* NULL or not an object */
+            ctx->cb.group(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        }
+        if (!group.id) {
+            /* An object without a string "id" is no group a caller can use
+             * (it needs the id at once: group membership goes by id). */
+            kc_group_free(&group);
+            ctx->cb.group(KC_INVALID_RESPONSE, NULL, ctx->cb_data);
+            break;
+        }
+        ctx->cb.group(KC_SUCCESS, &group, ctx->cb_data);
+        kc_group_free(&group);
+        break;
+    }
+
+    case OP_GET_USER_REPR: {
+        if (!resp || resp->status_code == 0) {
+            ctx->cb.repr(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        }
+        if (resp->status_code == 404) {
+            ctx->cb.repr(KC_NOT_FOUND, NULL, ctx->cb_data);
+            break;
+        }
+        if (resp->status_code != 200 || !json_is_object(resp->json)) {
+            ctx->cb.repr(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        }
+        /* Borrowed: resp->json belongs to the HTTP layer, which releases it
+         * after this handler returns; a caller keeps it with json_incref(). */
+        ctx->cb.repr(KC_SUCCESS, resp->json, ctx->cb_data);
+        break;
+    }
+
     } /* switch */
 
     op_ctx_free(ctx);
@@ -902,17 +1056,26 @@ static void op_token_ready(int result, const struct kc_access_token *token, void
         case OP_GET_USER:
             ctx->cb.user(KC_TOKEN_ERROR, NULL, ctx->cb_data);
             break;
+        case OP_CREATE_USER:
+            ctx->cb.create(KC_TOKEN_ERROR, NULL, ctx->cb_data);
+            break;
         case OP_SEARCH_USERS:
             ctx->cb.users(KC_TOKEN_ERROR, NULL, 0, ctx->cb_data);
             break;
         case OP_VERIFY_PASSWORD:
-            ctx->cb.token(KC_TOKEN_ERROR, NULL, ctx->cb_data);
+            ctx->cb.grant(KC_TOKEN_ERROR, NULL, NULL, ctx->cb_data);
             break;
         case OP_GET_GROUPS:
             ctx->cb.groups(KC_TOKEN_ERROR, NULL, 0, ctx->cb_data);
             break;
         case OP_INTROSPECT:
             ctx->cb.introspect(KC_TOKEN_ERROR, NULL, ctx->cb_data);
+            break;
+        case OP_GET_GROUP_BY_PATH:
+            ctx->cb.group(KC_TOKEN_ERROR, NULL, ctx->cb_data);
+            break;
+        case OP_GET_USER_REPR:
+            ctx->cb.repr(KC_TOKEN_ERROR, NULL, ctx->cb_data);
             break;
         default:
             ctx->cb.result(KC_TOKEN_ERROR, ctx->cb_data);
@@ -931,7 +1094,7 @@ static void op_token_ready(int result, const struct kc_access_token *token, void
     req.body_len = ctx->body ? strlen(ctx->body) : 0;
     req.headers = ctx->headers;
     req.bearer_token = token->access_token;
-    req.timeout_ms = 10000;
+    req.timeout_ms = request_timeout_ms();
 
     if (kc_http_request(&req, op_response_handler, ctx) != 0) {
         /* HTTP request failed to submit */
@@ -939,17 +1102,26 @@ static void op_token_ready(int result, const struct kc_access_token *token, void
         case OP_GET_USER:
             ctx->cb.user(KC_ERROR, NULL, ctx->cb_data);
             break;
+        case OP_CREATE_USER:
+            ctx->cb.create(KC_ERROR, NULL, ctx->cb_data);
+            break;
         case OP_SEARCH_USERS:
             ctx->cb.users(KC_ERROR, NULL, 0, ctx->cb_data);
             break;
         case OP_VERIFY_PASSWORD:
-            ctx->cb.token(KC_ERROR, NULL, ctx->cb_data);
+            ctx->cb.grant(KC_ERROR, NULL, NULL, ctx->cb_data);
             break;
         case OP_GET_GROUPS:
             ctx->cb.groups(KC_ERROR, NULL, 0, ctx->cb_data);
             break;
         case OP_INTROSPECT:
             ctx->cb.introspect(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        case OP_GET_GROUP_BY_PATH:
+            ctx->cb.group(KC_ERROR, NULL, ctx->cb_data);
+            break;
+        case OP_GET_USER_REPR:
+            ctx->cb.repr(KC_ERROR, NULL, ctx->cb_data);
             break;
         default:
             ctx->cb.result(KC_ERROR, ctx->cb_data);
@@ -969,7 +1141,13 @@ static int start_op(struct kc_op_ctx *ctx)
         op_ctx_free(ctx);
         return -1;
     }
-    return kc_token_ensure(op_token_ready, ctx);
+    if (kc_token_ensure(op_token_ready, ctx) != 0) {
+        /* Only before op_token_ready could run (out of memory for the
+         * waiter): ctx is still ours. */
+        op_ctx_free(ctx);
+        return -1;
+    }
+    return 0;
 }
 
 /* ================================================================
@@ -990,6 +1168,7 @@ int kc_keycloak_init(const struct kc_config *config)
         g_config.client_id = strdup(config->client_id);
     if (config->client_secret)
         g_config.client_secret = strdup(config->client_secret);
+    g_config.timeout_ms = config->timeout_ms;
 
     memset(&g_kc_stats, 0, sizeof(g_kc_stats));
     g_initialized = 1;
@@ -1006,8 +1185,11 @@ void kc_keycloak_shutdown(void)
     if (!g_initialized)
         return;
 
-    /* Notify pending waiters of shutdown */
-    notify_token_waiters(KC_UNAVAILABLE, NULL);
+    /* A new generation: a token refresh still in flight (requests are not
+     * cancelled) is ignored when it completes (token_refresh_done()). */
+    g_initialized = 0;
+    g_token_gen++;
+    g_token_refreshing = 0;
 
     free((void *)g_config.base_url);
     free((void *)g_config.realm);
@@ -1020,12 +1202,16 @@ void kc_keycloak_shutdown(void)
         g_cached_token = NULL;
     }
     g_token_expires = 0;
-    g_token_refreshing = 0;
 
     userid_cache_clear();
 
-    g_initialized = 0;
     kc_log_info("kc_keycloak: shutdown");
+
+    /* Answer the queued waiters last, once nothing of the dropped
+     * configuration is left: a callback may start again at once
+     * (kc_keycloak_init(), then a new operation, which then queues under
+     * the new generation), and none can queue under the old one. */
+    notify_token_waiters(KC_UNAVAILABLE);
 }
 
 /* ================================================================
@@ -1129,7 +1315,7 @@ int kc_user_search(const char *query, bool exact, kc_users_cb cb, void *data)
 }
 
 int kc_user_create_full(const struct kc_user_create_req *req,
-                        kc_result_cb cb, void *data)
+                        kc_create_cb cb, void *data)
 {
     json_t *user_repr;
     size_t i;
@@ -1204,7 +1390,7 @@ int kc_user_create_full(const struct kc_user_create_req *req,
     }
 
     ctx->op = OP_CREATE_USER;
-    ctx->cb.result = cb;
+    ctx->cb.create = cb;
     ctx->cb_data = data;
     ctx->url = kc_url_users(get_realm());
     ctx->method = "POST";
@@ -1217,7 +1403,7 @@ int kc_user_create_full(const struct kc_user_create_req *req,
 
 int kc_user_create(const char *username, const char *email,
                    const char *cred_data, const char *secret_data,
-                   kc_result_cb cb, void *data)
+                   kc_create_cb cb, void *data)
 {
     struct kc_user_create_req req;
 
@@ -1270,6 +1456,30 @@ int kc_user_update(const char *id, json_t *repr, kc_result_cb cb, void *data)
     ctx->method = "PUT";
     ctx->body = body;
     ctx->headers = curl_slist_append(NULL, "Content-Type: application/json");
+
+    return start_op(ctx);
+}
+
+int kc_user_get_repr(const char *id, kc_user_repr_cb cb, void *data)
+{
+    if (!id || !cb)
+        return -1;
+
+    char *url = kc_url_user(get_realm(), id);
+    if (!url)
+        return -1;
+
+    struct kc_op_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        free(url);
+        return -1;
+    }
+
+    ctx->op = OP_GET_USER_REPR;
+    ctx->cb.repr = cb;
+    ctx->cb_data = data;
+    ctx->url = url;
+    ctx->method = "GET";
 
     return start_op(ctx);
 }
@@ -1332,7 +1542,7 @@ int kc_user_send_verify_email(const char *id, kc_result_cb cb, void *data)
 }
 
 int kc_user_verify_password(const char *username, const char *password,
-                            kc_token_cb cb, void *data)
+                            kc_grant_cb cb, void *data)
 {
     if (!username || !password || !cb)
         return -1;
@@ -1343,27 +1553,22 @@ int kc_user_verify_password(const char *username, const char *password,
         return -1;
 
     char *body = NULL;
-    size_t body_len;
+    char *creds = client_form_fields();
     char *escaped_user = curl_easy_escape(NULL, username, 0);
     char *escaped_pass = curl_easy_escape(NULL, password, 0);
 
-    if (!escaped_user || !escaped_pass) {
-        curl_free(escaped_user);
-        curl_free(escaped_pass);
+    if (creds && escaped_user && escaped_pass)
+        body = str_printf("grant_type=password&scope=openid&%s&username=%s&password=%s",
+                          creds, escaped_user, escaped_pass);
+
+    free(creds);
+    curl_free(escaped_user);
+    curl_free(escaped_pass);
+
+    if (!body) {
         free(url);
         return -1;
     }
-
-    body_len = snprintf(NULL, 0,
-        "grant_type=password&scope=openid&client_id=%s&client_secret=%s&username=%s&password=%s",
-        g_config.client_id, g_config.client_secret, escaped_user, escaped_pass);
-    body = malloc(body_len + 1);
-    snprintf(body, body_len + 1,
-        "grant_type=password&scope=openid&client_id=%s&client_secret=%s&username=%s&password=%s",
-        g_config.client_id, g_config.client_secret, escaped_user, escaped_pass);
-
-    curl_free(escaped_user);
-    curl_free(escaped_pass);
 
     /* This operation doesn't need a bearer token — it IS the token request.
      * Submit directly without going through kc_token_ensure. */
@@ -1375,7 +1580,7 @@ int kc_user_verify_password(const char *username, const char *password,
     }
 
     ctx->op = OP_VERIFY_PASSWORD;
-    ctx->cb.token = cb;
+    ctx->cb.grant = cb;
     ctx->cb_data = data;
 
     struct kc_http_request req;
@@ -1385,7 +1590,7 @@ int kc_user_verify_password(const char *username, const char *password,
     req.body = body;
     req.body_len = strlen(body);
     req.headers = curl_slist_append(NULL, "Content-Type: application/x-www-form-urlencoded");
-    req.timeout_ms = 10000;
+    req.timeout_ms = request_timeout_ms();
 
     int rc = kc_http_request(&req, op_response_handler, ctx);
 
@@ -1461,6 +1666,30 @@ int kc_user_remove_group(const char *user_id, const char *group_id,
     return start_op(ctx);
 }
 
+int kc_group_get_by_path(const char *path, kc_group_cb cb, void *data)
+{
+    if (!path || path[0] != '/' || !cb)
+        return -1;
+
+    char *url = kc_url_group_by_path(get_realm(), path);
+    if (!url)
+        return -1;
+
+    struct kc_op_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        free(url);
+        return -1;
+    }
+
+    ctx->op = OP_GET_GROUP_BY_PATH;
+    ctx->cb.group = cb;
+    ctx->cb_data = data;
+    ctx->url = url;
+    ctx->method = "GET";
+
+    return start_op(ctx);
+}
+
 /* ================================================================
  * Public API: Token introspection
  * ================================================================ */
@@ -1475,21 +1704,20 @@ int kc_token_introspect(const char *token, kc_introspect_cb cb, void *data)
         return -1;
 
     /* Introspect uses client credentials in POST body, not bearer token */
+    char *body = NULL;
+    char *creds = client_form_fields();
     char *escaped_token = curl_easy_escape(NULL, token, 0);
-    if (!escaped_token) {
+
+    if (creds && escaped_token)
+        body = str_printf("token=%s&%s", escaped_token, creds);
+
+    free(creds);
+    curl_free(escaped_token);
+
+    if (!body) {
         free(url);
         return -1;
     }
-
-    size_t body_len = snprintf(NULL, 0,
-        "token=%s&client_id=%s&client_secret=%s",
-        escaped_token, g_config.client_id, g_config.client_secret);
-    char *body = malloc(body_len + 1);
-    snprintf(body, body_len + 1,
-        "token=%s&client_id=%s&client_secret=%s",
-        escaped_token, g_config.client_id, g_config.client_secret);
-
-    curl_free(escaped_token);
 
     struct kc_op_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) {
@@ -1510,7 +1738,7 @@ int kc_token_introspect(const char *token, kc_introspect_cb cb, void *data)
     req.body = body;
     req.body_len = strlen(body);
     req.headers = curl_slist_append(NULL, "Content-Type: application/x-www-form-urlencoded");
-    req.timeout_ms = 10000;
+    req.timeout_ms = request_timeout_ms();
 
     int rc = kc_http_request(&req, op_response_handler, ctx);
 
@@ -1550,7 +1778,7 @@ int kc_jwks_refresh(kc_result_cb cb, void *data)
     memset(&req, 0, sizeof(req));
     req.url = ctx->url;
     req.method = "GET";
-    req.timeout_ms = 10000;
+    req.timeout_ms = request_timeout_ms();
 
     int rc = kc_http_request(&req, op_response_handler, ctx);
     if (rc != 0) {

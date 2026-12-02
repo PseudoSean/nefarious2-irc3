@@ -56,7 +56,22 @@
 
 int log_inassert = 0;
 
+/** Is descriptor 2 the process's stderr or debug log still?  A daemon
+ * closes it (close_connections) and the number goes to whatever opens
+ * next -- a client, a listener, a store's file. */
+static int log_stderr_ours;
+
+/** Set on a thread whose log lines are dropped (log_thread_mute). */
+#ifdef HAVE_PTHREAD
+static __thread int log_muted;
+#else
+static int log_muted;
+#endif
+
 #define LOG_BUFSIZE 2048 /**< Maximum length for a log message. */
+#if LOG_ASYNC_MAX_ENTRY < LOG_BUFSIZE + 64
+#error "LOG_ASYNC_MAX_ENTRY must hold the line log_vwrite() queues"
+#endif
 
 /** Select default log level cutoff. */
 #ifdef DEBUGMODE
@@ -186,7 +201,8 @@ static struct {
   int		  facility; /**< default facility */
   const char	 *procname; /**< process's name */
   struct LogFile *dbfile;   /**< debug file */
-} logInfo = { 0, 0, LOG_USER, "ircd", 0 };
+  int             shut;     /**< closed for good (log_shutdown()) */
+} logInfo = { 0, 0, LOG_USER, "ircd", 0, 0 };
 
 /** Helper routine to open a log file if needed.
  * If the log file is already open, do nothing.
@@ -195,8 +211,9 @@ static struct {
 static void
 log_open(struct LogFile *lf)
 {
-  /* only open the file if we haven't already */
-  if (lf && lf->fd < 0) {
+  /* only open the file if we haven't already, and never after
+   * log_shutdown() */
+  if (lf && lf->fd < 0 && !logInfo.shut) {
     lf->fd = open(lf->file, O_WRONLY | O_CREAT | O_APPEND,
 		  S_IRUSR | S_IWUSR);
   }
@@ -208,7 +225,7 @@ log_open(struct LogFile *lf)
 static void
 log_debug_reopen(void)
 {
-  if (!logInfo.dbfile) /* no open debugging file */
+  if (!logInfo.dbfile || logInfo.shut) /* no debugging file, or shut */
     return;
 
   if (!logInfo.dbfile->file) { /* using terminal output */
@@ -216,7 +233,10 @@ log_debug_reopen(void)
     return;
   }
 
-  /* Ok, it's a real file; close it if necessary and use log_open to open it */
+  /* Ok, it's a real file; close it if necessary and use log_open to open it.
+   * Its number -- and 2, which it is moved onto -- may have lines queued
+   * for the async writer: drain them first. */
+  log_async_flush();
   if (logInfo.dbfile->fd >= 0) {
     close(logInfo.dbfile->fd);
     logInfo.dbfile->fd = -1; /* mark that it's closed for log_open */
@@ -298,15 +318,20 @@ log_init(const char *process_name)
   if (!EmptyString(process_name))
     logInfo.procname = process_name;
 
-  /* ok, open syslog; default facility: LOG_USER */
-  openlog(logInfo.procname, LOG_PID | LOG_NDELAY, logInfo.facility);
+  /* ok, open syslog; default facility: LOG_USER.  Not after
+   * log_shutdown() (a configuration check): nothing is syslogged. */
+  if (!logInfo.shut)
+    openlog(logInfo.procname, LOG_PID | LOG_NDELAY, logInfo.facility);
 }
 
-/** Reopen log files (so admins can do things like rotate log files). */
+/** Reopen log files (so admins can do things like rotate log files).
+ * After log_shutdown() it only closes: see log_resume(). */
 void
 log_reopen(void)
 {
   log_close(); /* close everything...we reopen on demand */
+  if (logInfo.shut)
+    return;
 
 #ifdef DEBUGMODE
   log_debug_reopen(); /* reopen debugging log if necessary */
@@ -316,12 +341,21 @@ log_reopen(void)
   openlog(logInfo.procname, LOG_PID | LOG_NDELAY, logInfo.facility);
 }
 
-/** Close all log files. */
+/** Close all log files.
+ *
+ * The async writer (ASYNC_LOGGING) writes each queued line to the
+ * descriptor NUMBER it was queued with, so the queue is drained first:
+ * a line still queued, or being written, after the close would land in
+ * whatever file opened next and got the number (every REHASH and log
+ * rotation comes through here).  The same goes for every other close of a
+ * log descriptor below.
+ */
 void
 log_close(void)
 {
   struct LogFile *ptr;
 
+  log_async_flush();
   closelog(); /* close syslog */
 
   for (ptr = logInfo.filelist; ptr; ptr = ptr->next) {
@@ -337,6 +371,94 @@ log_close(void)
 
     logInfo.dbfile->fd = -1;
   }
+}
+
+/** Close the logs for good: the process is going away.
+ *
+ * server_die() and server_restart() call this just before
+ * close_connections() closes every descriptor by number, and after
+ * server_die() the rest of the dying event batch still runs.  A log line
+ * there used to reopen its file on the lowest free number -- 0, 1 and 2
+ * first, then numbers that clients not yet torn down still hold -- and
+ * Debug output (fd 2) or such a client's teardown then wrote into the log.
+ * From here on a log line goes nowhere but to server notices: nothing is
+ * written to a log file (nor to the tty debug log's fd 2, which DIE has
+ * closed), no file is opened, syslog is not reconnected, and log_reopen()
+ * (a REHASH in the same batch) only closes.
+ */
+void
+log_shutdown(void)
+{
+  log_close();
+  logInfo.shut = 1;
+  log_stderr_ours = 0;
+}
+
+/** Undo log_shutdown() and reopen the logs: server_restart() when its
+ * execv() failed, to log why. */
+void
+log_resume(void)
+{
+  logInfo.shut = 0;
+  log_reopen();
+}
+
+/** Mute or unmute logging on the calling thread.
+ * @param[in] on Nonzero to drop this thread's log lines from now on.
+ */
+void
+log_thread_mute(int on)
+{
+  log_muted = on ? 1 : 0;
+}
+
+/** Is logging muted on the calling thread?
+ * @return Nonzero when log_thread_mute(1) was the thread's last call.
+ */
+int
+log_thread_muted(void)
+{
+  return log_muted;
+}
+
+void
+log_stderr_is_ours(int ours)
+{
+  log_stderr_ours = ours ? 1 : 0;
+}
+
+/** Say @a text as the process dies; any thread, muted or not.
+ *
+ * For the line that must not be lost and cannot go through log_vwrite():
+ * a failed assert() or a failed allocation on a thread pool worker,
+ * whose log lines are dropped because log_vwrite() is the main thread's
+ * (log_thread_mute).  This uses none of that: one write() to descriptor
+ * 2 while it is ours, and syslog(), which locks for itself and has its
+ * own socket.  After log_shutdown() neither: descriptor 2 is closed or
+ * about to be, and syslog is not reconnected.  (A thread that gets here
+ * while the main thread is inside log_shutdown() may still write once to
+ * a descriptor 2 that is closing; no number is reused before
+ * close_connections() returns.)
+ */
+void
+log_dying_line(const char *text)
+{
+  char line[LOG_BUFSIZE + 8];
+  int n;
+
+  if (logInfo.shut)
+    return;
+  if (log_stderr_ours) {
+    n = snprintf(line, sizeof(line), "ircd: %s\n", text);
+    if (n >= (int)sizeof(line)) {
+      n = sizeof(line) - 1;
+      line[n - 1] = '\n';
+    }
+    if (n > 0 && write(2, line, (size_t)n) < 0) {
+      /* nowhere left to say it */
+    }
+  }
+  syslog(LOG_CRIT, "%s", text);
 }
 
 /** Write a logging entry.
@@ -401,6 +523,23 @@ log_vwrite(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   assert(0 == (flags & ~LOG_NOMASK));
   assert(0 != fmt);
 
+  /* A muted thread (a thread pool worker) never gets further: everything
+   * below belongs to the main thread (log_thread_mute).  One line is not
+   * dropped with the rest: the one assert() writes before it aborts
+   * (ircd_log.h sets log_inassert first).  A worker that failed an
+   * assertion would otherwise leave a core and no word of which one. */
+  if (log_muted) {
+    if (log_inassert && severity == L_CRIT) {
+      va_list ap;
+
+      va_copy(ap, vl);
+      ircd_vsnprintf(0, buf, sizeof(buf), fmt, ap);
+      va_end(ap);
+      log_dying_line(buf);
+    }
+    return;
+  }
+
   /* find the log data and the severity data */
   desc = &logDesc[subsys];
   ldata = &levelData[severity];
@@ -413,14 +552,16 @@ log_vwrite(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   if (severity > desc->level)
     return;
 
-  /* figure out where all we need to log */
-  if (!(flags & LOG_NOFILELOG) && desc->file) {
+  /* figure out where all we need to log; after log_shutdown() nowhere but
+   * server notices (the tty debug log's fd 2 may be closed by now too) */
+  if (!(flags & LOG_NOFILELOG) && desc->file && !logInfo.shut) {
     log_open(desc->file);
     if (desc->file->fd >= 0) /* don't log to file if we can't open the file */
       flags |= LOG_DOFILELOG;
   }
 
-  if (!(flags & LOG_NOSYSLOG) && desc->facility >= 0)
+  /* (syslog() would reconnect the socket log_shutdown() closed) */
+  if (!(flags & LOG_NOSYSLOG) && desc->facility >= 0 && !logInfo.shut)
     flags |= LOG_DOSYSLOG; /* will syslog */
 
   if (!(flags & LOG_NOSNOTICE) && (desc->snomask != 0 || ldata->snomask != 0))
@@ -459,8 +600,9 @@ log_vwrite(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
     vector[2].iov_base = (void*) "\n"; /* terminate lines with a \n */
     vector[2].iov_len = 1;
 
-    /* Try async logging if available and enabled */
-    if (log_async_available() && feature_bool(FEAT_ASYNC_LOGGING)) {
+    /* Try async logging while the writer runs (it starts at startup, when
+     * ASYNC_LOGGING is on, and runs until shutdown). */
+    if (log_async_available()) {
       /* Build combined log entry for async write */
       char async_buf[LOG_BUFSIZE + 64];
       int async_len;
@@ -470,11 +612,12 @@ log_vwrite(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                                                      "%s%s\n", timebuf, buf),
                                        sizeof(async_buf));
 
-      /* Use async write - if it fails or falls back, that's OK */
+      /* 0: queued; -1: not queued, written below. */
       if (log_async_write(desc->file->fd,
                           (flags & LOG_DOSYSLOG) ? (ldata->syslog | desc->facility) : 0,
-                          async_buf, async_len) == 0) {
-        /* Successfully queued async - skip sync write and syslog */
+                          async_buf, async_len,
+                          (int)vector[0].iov_len) >= 0) {
+        /* Written or queued - skip sync write and syslog */
         flags &= ~(LOG_DOFILELOG | LOG_DOSYSLOG);
       }
     }
@@ -568,8 +711,10 @@ log_file_destroy(struct LogFile *lf)
     *lf->prev_p = lf->next;
 
     lf->prev_p = 0; /* we won't use it for the free list */
-    if (lf->fd >= 0)
+    if (lf->fd >= 0) {
+      log_async_flush(); /* nothing queued for the number outlives it */
       close(lf->fd);
+    }
     lf->fd = -1;
     MyFree(lf->file); /* free the file name */
 
@@ -962,14 +1107,16 @@ log_feature_unmark(void)
 }
 
 /** Reset unmodified fields in all log subsystems to their defaults.
- * @param[in] flag If non-zero, clear default syslog facility.
+ * @param[in] flag Non-zero if the configuration just read set the LOG
+ *   feature's default syslog facility (feature_log_set() marks it); the
+ *   facility is reset only when it did not.
  */
 int
 log_feature_mark(int flag)
 {
   int i;
 
-  if (flag)
+  if (!flag)
     log_set_default(0);
 
   for (i = 0; i < LS_LAST_SYSTEM; i++) {

@@ -117,7 +117,11 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   unsigned int flags = 0;
   char *p = 0;
   char *name;
+  char *part_comment;   /* the PART's comment, as the client sent it */
+  char *comment;        /* the one a channel's PART carries */
   struct Client *alias_source = NULL;
+  int lb = 0;
+  int ret;
 
   /* Alias PART means the user is leaving — rewrite to primary so
    * joinbuf removes the primary (triggering bounce_sync_alias_part to
@@ -131,28 +135,38 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   ClrFlag(sptr, FLAG_TS8);
 
+  /* Every answer goes to cptr, the connection that sent the PART: for a
+   * bouncer device that is not sptr (now its session primary), and the
+   * PART's label is cptr's.  The PART lines themselves reach it through
+   * joinbuf_join(), as jb_connect. */
+
   /* check number of arguments */
   if (parc < 2 || parv[1][0] == '\0')
-    return need_more_params(sptr, "PART");
+    return need_more_params(cptr, "PART");
 
   /* UTF8ONLY enforcement on part message */
   if (parc > 2 && !EmptyString(parv[parc - 1]) &&
       feature_bool(FEAT_UTF8ONLY) && !string_is_valid_utf8(parv[parc - 1])) {
     if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-      send_fail(sptr, "PART", "INVALID_UTF8", NULL,
+      send_fail(cptr, "PART", "INVALID_UTF8", NULL,
                 "Part message contains invalid UTF-8 and was rejected");
       return 0;
     }
     /* Warn mode: sanitize the part message */
     string_sanitize_utf8(parv[parc - 1]);
-    send_warn(sptr, "PART", "INVALID_UTF8", NULL,
+    send_warn(cptr, "PART", "INVALID_UTF8", NULL,
               "Part message contained invalid UTF-8 and was sanitized");
   }
 
+  /* A PART of two or more channels answers with a line per channel (its
+   * PART, or the error for it): a labeled one gets them in a
+   * labeled-response batch.  A PART of one channel is answered by one
+   * line, which carries the label itself; of none ("PART ,"), by ACK. */
+  lb = labeled_batch_start_list(cptr, parv[1]);
+
   /* init join/part buffer */
-  joinbuf_init(&parts, sptr, cptr, JOINBUF_TYPE_PART,
-	       (parc > 2 && !EmptyString(parv[parc - 1])) ? parv[parc - 1] : 0,
-	       0);
+  part_comment = (parc > 2 && !EmptyString(parv[parc - 1])) ? parv[parc - 1] : 0;
+  joinbuf_init(&parts, sptr, cptr, JOINBUF_TYPE_PART, part_comment, 0);
   if (alias_source && !MyConnect(sptr))
     parts.jb_alias_source = alias_source;
 
@@ -163,37 +177,61 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     chptr = get_channel(sptr, name, CGT_NO_CREATE); /* look up channel */
 
     if (!chptr) { /* complain if there isn't such a channel */
-      send_reply(sptr, ERR_NOSUCHCHANNEL, name);
+      send_reply(cptr, ERR_NOSUCHCHANNEL, name);
       continue;
     }
 
     if (!(member = find_member_link(chptr, sptr))) { /* complain if not on */
-      send_reply(sptr, ERR_NOTONCHANNEL, chptr->chname);
+      send_reply(cptr, ERR_NOTONCHANNEL, chptr->chname);
       continue;
     }
 
     assert(!IsZombie(member)); /* Local users should never zombie */
 
-    if (!member_can_send_to_channel(member, 0))
+    /* What this channel's PART carries is this channel's alone: its flags
+     * and its comment start afresh for each channel of the list, as in
+     * ms_part().  Carried over, one channel's +D made every later one's
+     * PART hidden from its local members, one channel's ban or +Q took
+     * the comment off every later one. */
+    flags = 0;
+    comment = part_comment;
+
+    /* The comment is speech: a device's is judged as the device's speech
+     * (client_can_send_to_channel(): by its primary's face and
+     * membership, a remote primary's included, and +Z by the device's
+     * own connection), not as the primary's -- member here is the
+     * primary's, and a remote primary is never judged by this server. */
+    if (!(alias_source ? client_can_send_to_channel(alias_source, chptr, 0)
+                       : member_can_send_to_channel(member, 0)))
     {
       flags |= CHFL_BANNED;
       /* Remote clients don't want to see a comment either. */
-      parts.jb_comment = 0;
+      comment = 0;
     }
 
     /* Strip PART message if required */
     if (chptr->mode.exmode & EXMODE_NOQUITPARTS)
-      parts.jb_comment = 0;
+      comment = 0;
 
     /* Strip PART message if color blocked and has color */
-    if ((chptr->mode.exmode & EXMODE_NOCOLOR) && parts.jb_comment && HasColor(parts.jb_comment))
-      parts.jb_comment = 0;
+    if ((chptr->mode.exmode & EXMODE_NOCOLOR) && comment && HasColor(comment))
+      comment = 0;
 
     /* Strip color from PART message */
-    if ((chptr->mode.exmode & EXMODE_STRIPCOLOR) && (parts.jb_comment != 0)) {
-      parts.jb_comment = (char*)StripColor(parts.jb_comment);
-      if (EmptyString(parts.jb_comment))
-        parts.jb_comment = 0;
+    if ((chptr->mode.exmode & EXMODE_STRIPCOLOR) && (comment != 0)) {
+      comment = (char*)StripColor(comment);
+      if (EmptyString(comment))
+        comment = 0;
+    }
+
+    /* The channels queued for the servers share one PART line and its
+     * comment: send them before this channel's comment differs. */
+    if (!(comment == parts.jb_comment
+          || (comment && parts.jb_comment && !strcmp(comment, parts.jb_comment)))) {
+      if (parts.jb_count)
+        joinbuf_flush(&parts);
+      parts.jb_comment = comment;
+      parts.jb_strlen = STARTJOINLEN + (comment ? strlen(comment) + 2 : 0);
     }
 
     if (IsDelayedJoin(member))
@@ -314,7 +352,10 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
   }
 
-  return joinbuf_flush(&parts); /* flush channel parts */
+  ret = joinbuf_flush(&parts); /* flush channel parts */
+  if (lb)
+    labeled_batch_end(cptr);
+  return ret;
 }
 
 /*

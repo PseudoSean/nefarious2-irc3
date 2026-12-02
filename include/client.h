@@ -35,6 +35,9 @@
 #ifndef INCLUDED_dbuf_h
 #include "dbuf.h"
 #endif
+#ifndef INCLUDED_input_hold_h
+#include "input_hold.h"      /* struct InputHold */
+#endif
 #ifndef INCLUDED_msgq_h
 #include "msgq.h"
 #endif
@@ -73,6 +76,7 @@ struct Privs;
 struct AuthRequest;
 struct MetadataEntry;
 struct MetadataSub;
+struct MetadataPrereg;
 struct SASLSession;
 
 /*
@@ -229,6 +233,25 @@ enum Flag
                                          announcement, so our trust in the
                                          marks arriving over this link asks
                                          it too (bounce_hold_marks_trusted). */
+    FLAG_NICKWRITER,                /**< server is the one writer of its
+                                         session users' nicks: a bouncer
+                                         device elsewhere asks it (BX W)
+                                         instead of renaming the user
+                                         itself.  Advertised via 'N' in
+                                         SERVER flags, unconditionally; a
+                                         route is trusted only when every
+                                         server on it announced it
+                                         (nick_writer_route()). */
+    FLAG_STATUSMSG_AWARE,           /**< server relays a status message
+                                         (PRIVMSG/NOTICE to "@#chan",
+                                         "%#chan", "+#chan") as the
+                                         PRIVMSG/NOTICE it is, marked with
+                                         the compact-tag ,P<status>
+                                         segment, and stores it as one.
+                                         Advertised via 'S' in SERVER
+                                         flags.  A link without it gets the
+                                         WALLCHOPS / WALLHOPS / WALLVOICES
+                                         line it always did. */
     FLAG_GOTID,                     /**< successful ident lookup achieved */
     FLAG_DOID,                      /**< I-lines say must use ident return */
     FLAG_NONL,                      /**< No \n in buffer */
@@ -237,11 +260,17 @@ enum Flag
     FLAG_JUNCTION,                  /**< Junction causing the net.burst. */
     FLAG_BURST,                     /**< Server is receiving a net.burst */
     FLAG_BURST_ACK,                 /**< Server is waiting for eob ack */
-    FLAG_BURST_GATED,               /**< Outbound burst is gated on peer's
-                                         BX F (reconcile-end) for bouncer
-                                         active-vs-active resolution.
-                                         Cleared on BX F arrival; the deferred
-                                         server_finish_burst then runs. */
+    FLAG_BURST_GATED,               /**< Our burst tail to this link is held
+                                         while bouncer convergence is in
+                                         flight (server_estab).  Meanwhile
+                                         sendcmdto_serv_butone and
+                                         sendcmdto_flag_serv_butone send it
+                                         only what
+                                         bounce_burst_gate_passes() lets
+                                         through; the IRCv3-only and
+                                         legacy-only senders send it
+                                         nothing.  Cleared by
+                                         server_release_burst_gate(). */
     FLAG_IPCHECK,                   /**< Added or updated IPregistry data */
     FLAG_LOCOP,                     /**< Local operator -- SRB */
     FLAG_SERVNOTICE,                /**< server notices such as kill */
@@ -341,6 +370,24 @@ enum Flag
                                      *   race-proof). Never set/cleared directly elsewhere. */
     FLAG_COUNTED_INV,              /**< This client currently contributes +1 to UserStats.inv_clients.
                                      *   Same discipline as FLAG_COUNTED_OPER. */
+    FLAG_REGLOGIN,                  /**< The SASL-complete flag was set by a REGISTER login
+                                     *   (draft/account-registration), not by a SASL exchange:
+                                     *   an exchange in flight has not completed
+                                     *   (IsSASLExchangeDone()) */
+    FLAG_SASLREAUTH,                /**< The SASL exchange in flight was started by a
+                                     *   client holding a login -- a logged-in client
+                                     *   (sasl_logged_in()), or before registration one
+                                     *   with a 903, a REGISTER login or an account:
+                                     *   that login stands until the exchange succeeds,
+                                     *   and the exchange has not completed
+                                     *   (IsSASLExchangeDone()) */
+    FLAG_SASLREAUTHTOKEN,           /**< That re-authentication began with a token
+                                     *   mechanism (OAUTHBEARER): what SASL_REAUTH
+                                     *   refresh allows, read again when it completes */
+    FLAG_WEBIRC_BADPASS,            /**< A WEBIRC from this connection failed the
+                                     *   WebIRC block's password and was handed to
+                                     *   IAuth (m_webirc.c): no later WEBIRC is
+                                     *   checked */
 
     FLAG_LAST_FLAG,                 /**< number of flags */
     FLAG_LOCAL_UMODES = FLAG_LOCOP, /**< First local mode flag */
@@ -353,10 +400,11 @@ DECLARE_FLAGSET(Privs, PRIV_LAST_PRIV);
 DECLARE_FLAGSET(Flags, FLAG_LAST_FLAG);
 
 #include "capab.h" /* client capabilities */
+#include "fwd_match.h" /* FWD_SUBJECT_MAX */
 #include "webpush_keyring.h" /* WEBPUSH_KEY_ID_LEN */
 
 /** Maximum number of concurrent forwarded label entries per connection. */
-#define MAX_FORWARDED_LABELS 4
+#define MAX_FORWARDED_LABELS 8
 
 /** State of a forwarded label entry in the FIFO queue. */
 enum ForwardedLabelState {
@@ -366,13 +414,34 @@ enum ForwardedLabelState {
   FWD_LABEL_DRAINING      /**< Terminal seen, draining trailing messages */
 };
 
-/** Tracks a labeled command forwarded to a remote server via hunt_server_cmd.
- * Stored in a per-connection FIFO array on the Connection struct.
+/** Tracks a command forwarded to a remote server via hunt_server_cmd(),
+ * for a client using labeled-response.  Stored in a per-connection FIFO
+ * array on the Connection struct.
+ *
+ * Replies that echo fl_msgid (from fork servers) are matched by it;
+ * replies without a msgid (a legacy server answered) by the command's
+ * family and subject, over the link it went out on (fwd_match.h).  An
+ * unlabeled command is tracked too (fl_plain: no label, no batch), so
+ * that its replies are never taken for a labeled one's -- and, for a
+ * bouncer session with more than one connection, so that its reply goes
+ * to the connection that sent it (do_numeric()), whether or not any of
+ * them uses labeled-response.
  */
 struct ForwardedLabel {
-  char                     fl_label[64];   /**< Saved client label */
+  char                     fl_label[64];   /**< Saved client label ("" for fl_plain) */
   char                     fl_batch_id[16]; /**< Batch ID for labeled-response batch */
   char                     fl_msgid[16];   /**< Compact tag msgid for correlation */
+  char                     fl_subject[FWD_SUBJECT_MAX]; /**< What it asked about (fwd_match.h) */
+  char                     fl_dest[4];     /**< Numeric of the server it was sent to */
+  char                     fl_link[4];     /**< Numeric of our link it went out on */
+  char                     fl_asker[6];    /**< "" = this connection sent the command;
+                                                else the numeric of the bouncer device
+                                                on another server it was sent on for
+                                                (the entry is its primary's, fl_plain) */
+  unsigned long            fl_seq;         /**< Send order (oldest answered first) */
+  unsigned char            fl_family;      /**< enum FwdFamily */
+  unsigned char            fl_plain;       /**< No label to answer: tracked to keep its replies apart */
+  unsigned char            fl_remaining;   /**< NAMES: channels whose 366 is still to come */
   unsigned short           fl_terminal;    /**< Primary terminal numeric */
   unsigned short           fl_terminal2;   /**< Alternate terminal (0 = none) */
   time_t                   fl_created;     /**< For timeout cleanup */
@@ -388,6 +457,27 @@ struct ForwardedLabel {
  * This contains a lot of stuff irrelevant to server connections, but
  * those are so rare as to not be worth special-casing.
  */
+/** Batches nested on one connection's answer: at most this many open at
+ * once (labeled-response > metadata or authtoken or persistence > one more
+ * level); a start past it opens nothing (send_batch_start()). */
+#define BATCH_NEST_MAX 4
+/** One open batch: its reference and the batch its own BATCH +/- lines are
+ * tagged with ("" = top level).  An id of "" is a frame with nothing on
+ * the wire (the client does not hold batch). */
+struct BatchFrame {
+  char id[16];
+  char parent[16];
+};
+/** A labeled-response batch whose BATCH + line waits until the answer is
+ * known to need it (send.c, labeled_batch_defer()). */
+struct BatchHold;
+/** A connection's open batches set aside (batch_save()/batch_restore()). */
+struct BatchSave {
+  struct BatchFrame frames[BATCH_NEST_MAX];
+  unsigned char depth, over, labeled, adopted;
+  struct BatchHold *hold;   /**< a deferred labeled batch's held lines, set aside */
+};
+
 struct Connection
 {
   unsigned long       con_magic;     /**< magic number */
@@ -400,6 +490,12 @@ struct Connection
   int                 con_sentalong; /**< sentalong marker for connection */
   unsigned int        con_snomask;   /**< mask for server messages */
   time_t              con_nextnick;  /**< Next time a nick change is allowed */
+  time_t              con_nickask_ts; /**< TS of this bouncer device's last
+                                          nick request (BX W), 0 if none */
+  char                con_nickask[NICKLEN + 1]; /**< the nick it asked for */
+  char                con_nickask_link[4]; /**< numeric of the server link
+                                          the request went out on: a
+                                          return is taken only over it */
   time_t              con_nexttarget;/**< Next time a target change is allowed */
   time_t              con_nextaway;  /**< Next time an AWAY change is allowed */
   time_t              con_lasttime;  /**< Last time data read from socket */
@@ -407,6 +503,12 @@ struct Connection
   int                 con_lagcredit; /**< Fake-lag seconds still to be
                                         absorbed before con_since is
                                         charged (post-registration grace) */
+  time_t              con_lagborrow_until; /**< Last second the pool
+                                        allowance is live */
+  struct InputHold    con_input_hold; /**< The orphan hold of this
+                                        connection's input (a bouncer
+                                        device of ours with no primary:
+                                        s_bsd.c input_held()) */
   struct MsgQ         con_sendQ;     /**< Outgoing message queue */
   struct DBuf         con_recvQ;     /**< Incoming data yet to be parsed */
   unsigned int        con_sendM;     /**< Stats: protocol messages sent */
@@ -453,6 +555,10 @@ struct Connection
   struct Timer        con_proc;      /**< process latent messages from
                                       client */
   struct Timer        con_sasltimeout; /**< timeout timer for SASL */
+  struct SLink*       con_saslheld;  /**< AUTHENTICATE lines held while a
+                                          WEBIRC check is out (value.cp,
+                                          in arrival order;
+                                          m_authenticate.c) */
   struct CapSet       con_capab;     /**< Client capabilities (from us) */
   struct CapSet       con_active;    /**< Active capabilities (to us) — for bouncer
                                         sessions this becomes the union of all
@@ -462,11 +568,31 @@ struct Connection
                                         For bouncer primaries, tracks only this connection's
                                         own CAP REQ/ACK state (not the session union). */
   unsigned short      con_capab_version; /**< CAP version (0, 301, 302) */
+  unsigned short      con_sasl_failures; /**< SASL exchanges that failed on this
+                                              connection since its last login
+                                              (SASL_MAX_FAILURES) */
+  unsigned char       con_sasl_limited;  /**< SASL_MAX_FAILURES reached: final
+                                              for the connection (closed before
+                                              registration, refused after) */
+  unsigned char       con_sasl_xflags;   /**< the SASL exchange in flight, for
+                                              SASL_MAX_FAILURES (SASLX_*) */
+  unsigned char       con_sasl_unanswered; /**< lines of the exchange in flight
+                                              passed to services or IAuth and
+                                              not yet answered by a challenge
+                                              (sasl_turn.h) */
   struct AuthRequest* con_auth;      /**< Auth request for client */
   struct LOCInfo*     con_loc;       /**< Login-on-connect information */
   char                con_label[64]; /**< Current command label for labeled-response */
   unsigned char       con_label_responded; /**< Whether a response was sent for current label */
-  char                con_batch_id[16]; /**< Current batch reference ID */
+  /** The batches open on this connection's current answer, outermost
+   * first (send.c, send_batch_start(): the nesting model). */
+  struct BatchFrame   con_batch[BATCH_NEST_MAX];
+  unsigned char       con_batch_depth; /**< Frames in use in con_batch */
+  unsigned char       con_batch_over;  /**< Starts past BATCH_NEST_MAX, each still to be ended */
+  struct BatchHold   *con_batch_hold;  /**< A deferred labeled batch's held lines, or NULL (send.c) */
+  unsigned int        con_line_seq;    /**< Lines from this client parsed so far (parse_client()):
+                                            an asynchronous answer tells the line that asked
+                                            from a later one by it (sasl_auth.c) */
   unsigned int        con_batch_seq;  /**< Batch sequence number for generating IDs */
   unsigned int        con_token_auth; /**< draft/authtoken: service slots this connection's PASS may validate */
   char                con_client_tags[4096]; /**< Client-only tags (+tag=value) for TAGMSG relay (IRCv3: 4094 max) */
@@ -484,7 +610,9 @@ struct Connection
   char                con_s2s_sessid[S2S_SESSID_BUFSIZE]; /**< S2S compact-tag ,S<sessid> segment from incoming message — bouncer session identity hint per redesign A.2 */
 #define S2S_ML_BUFSIZE 32  /**< ML framing: one flag byte + a multiline batch reference (senders use <=15) + NUL */
   char                con_s2s_ml[S2S_ML_BUFSIZE]; /**< S2S compact-tag ,M<flag><batchref> segment (multiline framing, audit 0.1); empty when absent */
+  char                con_s2s_fallback[S2S_MSGID_BUFSIZE]; /**< S2S compact-tag ,F<msgid> segment: the line is a multiline fallback line rendering message <msgid> (only its target's server stores it); empty when absent */
   char                con_s2s_held;  /**< S2S compact-tag ,H<x> segment: the bouncer hold mark of the N's client (BOUNCE_HOLD_MARK_*), 0 when absent or invalid */
+  char                con_s2s_statusmsg; /**< S2S compact-tag ,P segment (#226): 1 for the bare ,P (the line, a WALLCHOPS/WALLHOPS/WALLVOICES, is a PRIVMSG to a status target, delivered here in the PRIVMSG form); '@', '%' or '+' for ,P<status> (the line, a PRIVMSG/NOTICE to a channel, is addressed to that status); 0 when absent */
   struct Client*      con_burst_stamp_link; /**< Local client: the server link our last burst N for it went to with a hold mark (compared only, never dereferenced) */
   char                con_burst_stamp; /**< Local client: the hold mark (BOUNCE_HOLD_MARK_*) that N carried, 0 when none */
   unsigned long       con_burst_stamp_serial; /**< Local client: that link's link_serial when the N went (struct Server) */
@@ -492,6 +620,8 @@ struct Connection
   char                con_s2s_batch_type[16]; /**< Active S2S batch type (netjoin, netsplit) */
   unsigned char       con_pre_away;   /**< Pre-registration away state: 0=none, 1=away, 2=away-star */
   char                con_pre_away_msg[AWAYLEN + 1]; /**< Pre-registration away message */
+  uint64_t            con_pre_away_ms; /**< When this connection last set its own away state (the event's HLC time, epoch ms); 0 never (W3 Task 16) */
+  char                con_pre_away_msgid[S2S_MSGID_BUFSIZE]; /**< That event's msgid; "" none */
   /* draft/persistence active profile (Phase 4 / M2).
    * Set via PERSISTENCE ATTACH pre-CAP-END or implicitly to
    * "default" at registration if not specified.  Per-connection
@@ -521,8 +651,11 @@ struct Connection
   /* Current message @batch tag for PRIVMSG interception */
   char                con_msg_batch_tag[65]; /**< @batch tag from current message (IRCv3 allows up to 64 chars) */
   unsigned char       con_msg_concat; /**< draft/multiline-concat tag present */
-  unsigned char       con_labeled_batch; /**< 1 if labeled_batch_start opened a batch */
+  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */
+  unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
   struct ForwardedLabel con_fwd_labels[MAX_FORWARDED_LABELS]; /**< Forwarded label FIFO */
+  unsigned int        con_fwd_untracked; /**< Families (1 << enum FwdFamily) of a forwarded command left untracked, since con_fwd_untracked_at */
+  time_t              con_fwd_untracked_at; /**< When the last of them went out */
   /* WebSocket state for RFC 6455 compliance */
   unsigned char       con_ws_frame_buf[WS_MAX_FRAME]; /**< Partial WebSocket frame buffer (holds one max-size frame) */
   int                 con_ws_frame_len;   /**< Length of data in frame buffer */
@@ -611,16 +744,23 @@ struct Client {
   unsigned char cli_saslkcidlive; /**< 1 when Keycloak itself confirmed that id during this login
                                    *   (a grant, a user lookup, introspection) -- not a cached answer
                                    *   or a token checked locally, which a deleted user can still hold */
+  char cli_saslnamed[ACCOUNTLEN + 1]; /**< The account the services' or IAuth's L named for the
+                                   *   exchange in flight, applied at its success; kept apart from
+                                   *   the login identity, which a REGISTER login may write meanwhile */
+  time_t cli_saslnamedts;           /**< Its timestamp (X3's), 0 for none */
   unsigned int cli_saslcookie;      /**< SASL session cookie */
   time_t cli_saslstart;             /**< When SASL authentication started (for stale response detection) */
   struct SASLSession* cli_saslsession; /**< Local SASL session state (NULL if not using local path) */
 
   /* IRCv3 draft/account-registration */
+  unsigned int cli_opercookie;      /**< Nonzero while an async OPER check is out; its refind key (m_oper.c) */
+  unsigned int cli_checkcookie;     /**< Nonzero while an async WEBIRC (unregistered) or SETHOST (registered) password check is out; its refind key */
   unsigned int cli_regcookie;       /**< Nonzero exactly while a REGISTER async chain is outstanding on this connection; doubles as that chain's client-refind key and as the one-in-flight guard. Deliberately NOT cli_saslcookie, which SASL zeroes on its own failure paths. See m_register.c */
 
   /* IRCv3 Metadata */
   struct MetadataEntry* cli_metadata;    /**< Client metadata key-value pairs */
   struct MetadataSub*   cli_metadatasub; /**< Client metadata subscriptions */
+  struct MetadataPrereg* cli_metadata_prereg; /**< Before-connect writes to itself, until registration ends (metadata.h) */
   time_t                cli_metadata_lastcmd;  /**< Time of last metadata command */
   int                   cli_metadata_cmdcnt;   /**< Metadata commands this second */
 
@@ -683,6 +823,8 @@ struct Client {
 #define cli_since(cli)		con_since(cli_connect(cli))
 /** Get the client's unspent fake-lag credit. */
 #define cli_lagcredit(cli)	con_lagcredit(cli_connect(cli))
+/** Get the last second the client's fake-lag pool allowance is live. */
+#define cli_lagborrow_until(cli)	con_lagborrow_until(cli_connect(cli))
 /** Get time client was created. */
 #define cli_firsttime(cli)	((cli)->cli_firsttime)
 /** Get time client last changed nickname. */
@@ -709,12 +851,16 @@ struct Client {
 #define cli_active_own(cli)	con_active_own(cli_connect(cli))
 /** Get CAP version for client (0, 301, 302) */
 #define cli_capab_version(cli)	con_capab_version(cli_connect(cli))
+/** Get the number of failed SASL exchanges since the client's last login. */
+#define cli_sasl_failures(cli)	con_sasl_failures(cli_connect(cli))
 /** Get current command label for labeled-response */
 #define cli_label(cli)		con_label(cli_connect(cli))
 /** Check if labeled response was sent for this command */
 #define cli_label_responded(cli)	con_label_responded(cli_connect(cli))
-/** Get current batch reference ID */
-#define cli_batch_id(cli)	con_batch_id(cli_connect(cli))
+/** The innermost batch open on the client's current answer ("" = none):
+ * the batch its lines are tagged with.  Read-only; batches are opened and
+ * ended only by send_batch_start()/send_batch_end() (send.c). */
+#define cli_batch_id(cli)	batch_current_id(cli)
 /** Get batch sequence number */
 #define cli_batch_seq(cli)	con_batch_seq(cli_connect(cli))
 #define cli_token_auth(cli)	con_token_auth(cli_connect(cli))
@@ -734,6 +880,9 @@ struct Client {
 #define cli_s2s_ml(cli)          con_s2s_ml(cli_connect(cli))
 /** Get the bouncer hold mark from compact-tag ,H segment of incoming S2S message (0 = none) */
 #define cli_s2s_held(cli)        con_s2s_held(cli_connect(cli))
+/** Get the multiline-fallback mark (,F<msgid>) of the incoming S2S message ("" = none) */
+#define cli_s2s_fallback(cli)    con_s2s_fallback(cli_connect(cli))
+#define cli_s2s_statusmsg(cli)   con_s2s_statusmsg(cli_connect(cli))
 /** Get the link our last burst N for a local client carried a hold mark to */
 #define cli_burst_stamp_link(cli) con_burst_stamp_link(cli_connect(cli))
 /** Get the hold mark that burst N carried (0 = none) */
@@ -777,8 +926,10 @@ struct Client {
 #define cli_msg_batch_tag(cli)	con_msg_batch_tag(cli_connect(cli))
 /** Get current message concat flag. */
 #define cli_msg_concat(cli)	con_msg_concat(cli_connect(cli))
-/** Get labeled batch flag (1 if labeled_batch_start opened a batch). */
+/** Depth of the labeled-response batch labeled_batch_start() opened (0 = none). */
 #define cli_labeled_batch(cli)	con_labeled_batch(cli_connect(cli))
+/** Get the depth of the labeled batch a forwarded label took over. */
+#define cli_fwd_adopted(cli)	con_fwd_adopted(cli_connect(cli))
 /** Get forwarded label FIFO array. */
 #define cli_fwd_labels(cli)	con_fwd_labels(cli_connect(cli))
 /** Get WebSocket partial frame buffer. */
@@ -848,20 +999,35 @@ struct Client {
 /** Get SASL authenticated Keycloak user id (compact). */
 #define cli_saslkcid(cli)       ((cli)->cli_saslkcid)
 #define cli_saslkcidlive(cli)   ((cli)->cli_saslkcidlive)
+#define cli_saslnamed(cli)      ((cli)->cli_saslnamed)
+#define cli_saslnamedts(cli)    ((cli)->cli_saslnamedts)
 /** Get SASL session cookie. */
 #define cli_saslcookie(cli)     ((cli)->cli_saslcookie)
 /** Get SASL start timestamp. */
 #define cli_saslstart(cli)      ((cli)->cli_saslstart)
 /** Get Timer for SASL timeout. */
 #define cli_sasltimeout(cli)     con_sasltimeout(cli_connect(cli))
+/** AUTHENTICATE lines held while a WEBIRC check is out (m_authenticate.c). */
+#define cli_saslheld(cli)        con_saslheld(cli_connect(cli))
 /** Get local SASL session (may be NULL). */
 #define cli_saslsession(cli)     ((cli)->cli_saslsession)
 /** Get the REGISTER in-flight cookie (nonzero => a chain is outstanding). */
 #define cli_regcookie(cli)       ((cli)->cli_regcookie)
+/** Nonzero exactly while an asynchronous OPER password check is out for
+ * this client: the check's refind key (m_oper.c).  alloc_client() zeroes
+ * it, so a connection that only reused the fd never matches. */
+#define cli_opercookie(cli)      ((cli)->cli_opercookie)
+/** Nonzero exactly while an asynchronous WEBIRC password check (before
+ * registration) or SETHOST password check (after) is out for this
+ * client: the check's refind key (m_webirc.c, m_sethost.c).  Zero in a
+ * new client, so a connection that only reused the fd never matches. */
+#define cli_checkcookie(cli)     ((cli)->cli_checkcookie)
 /** Get client metadata list. */
 #define cli_metadata(cli)        ((cli)->cli_metadata)
 /** Get client metadata subscriptions. */
 #define cli_metadatasub(cli)     ((cli)->cli_metadatasub)
+/** Get the client's before-connect METADATA writes (registration only). */
+#define cli_metadata_prereg(cli) ((cli)->cli_metadata_prereg)
 /** Get time of last metadata command. */
 #define cli_metadata_lastcmd(cli) ((cli)->cli_metadata_lastcmd)
 /** Get metadata command count for current second. */
@@ -885,6 +1051,9 @@ struct Client {
 #define cli_snomask(cli)	con_snomask(cli_connect(cli))
 /** Get next time a nick change is allowed for the client. */
 #define cli_nextnick(cli)	con_nextnick(cli_connect(cli))
+#define cli_nickask_ts(cli)	con_nickask_ts(cli_connect(cli))
+#define cli_nickask(cli)	con_nickask(cli_connect(cli))
+#define cli_nickask_link(cli)	con_nickask_link(cli_connect(cli))
 /** Get next time a target change is allowed for the client. */
 #define cli_nexttarget(cli)	con_nexttarget(cli_connect(cli))
 /** Get next time an AWAY change is allowed for the client. */
@@ -976,6 +1145,9 @@ struct Client {
 #define con_snomask(con)	((con)->con_snomask)
 /** Get next nick change time for connection. */
 #define con_nextnick(con)	((con)->con_nextnick)
+#define con_nickask_ts(con)	((con)->con_nickask_ts)
+#define con_nickask(con)	((con)->con_nickask)
+#define con_nickask_link(con)	((con)->con_nickask_link)
 /** Get next new target time for connection. */
 #define con_nexttarget(con)	((con)->con_nexttarget)
 /** Get next AWAY change time for connection. */
@@ -986,6 +1158,10 @@ struct Client {
 #define con_since(con)          ((con)->con_since)
 /** Get the connection's unspent fake-lag credit. */
 #define con_lagcredit(con)      ((con)->con_lagcredit)
+/** Get the last second the connection's fake-lag pool allowance is live. */
+#define con_lagborrow_until(con) ((con)->con_lagborrow_until)
+/** Get the connection's orphan hold (input_hold.h). */
+#define con_input_hold(con)     ((con)->con_input_hold)
 /** Get SendQ for connection. */
 #define con_sendQ(con)		((con)->con_sendQ)
 /** Get RecvQ for connection. */
@@ -1042,6 +1218,8 @@ struct Client {
 #define con_proc(con)		((con)->con_proc)
 /** Get the SASL timeout timer for the connection. */
 #define con_sasltimeout(con)	((con)->con_sasltimeout)
+/** Get the AUTHENTICATE lines held for a WEBIRC check. */
+#define con_saslheld(con)	((con)->con_saslheld)
 /** Get the peer's capabilities for the connection. */
 #define con_capab(con)          (&(con)->con_capab)
 /** Get the active capabilities for the connection (union for bouncer sessions). */
@@ -1050,6 +1228,22 @@ struct Client {
 #define con_active_own(con)     (&(con)->con_active_own)
 /** Get the CAP version for the connection (0, 301, 302). */
 #define con_capab_version(con)  ((con)->con_capab_version)
+/** Get the number of failed SASL exchanges since the connection's last login. */
+#define con_sasl_failures(con)  ((con)->con_sasl_failures)
+/** Get whether SASL_MAX_FAILURES was reached (final for the connection). */
+#define con_sasl_limited(con)   ((con)->con_sasl_limited)
+/** Get the number of the exchange's lines services or IAuth have not
+ * answered yet (sasl_turn.h). */
+#define con_sasl_unanswered(con) ((con)->con_sasl_unanswered)
+/** Get the SASLX_* marks of the connection's SASL exchange in flight. */
+#define con_sasl_xflags(con)    ((con)->con_sasl_xflags)
+/** The exchange's request has gone out to a backend (the client's
+ * credentials reached Keycloak, services or IAuth). */
+#define SASLX_SENT        0x01
+/** The exchange is counted already (SASL_MAX_FAILURES counts it once). */
+#define SASLX_COUNTED     0x02
+/** The backend answered with a challenge: the client's turn. */
+#define SASLX_CLIENTTURN  0x04
 /** Get the auth request for the connection. */
 #define con_auth(con)		((con)->con_auth)
 /** Get the current command label for labeled-response. */
@@ -1057,9 +1251,14 @@ struct Client {
 /** Check if labeled response was sent for this command. */
 #define con_label_responded(con)	((con)->con_label_responded)
 /** Get the current batch reference ID. */
-#define con_batch_id(con)	((con)->con_batch_id)
 /** Get the batch sequence number. */
 #define con_batch_seq(con)	((con)->con_batch_seq)
+/** Get the held lines of a connection's deferred labeled batch. */
+#define con_batch_hold(con)	((con)->con_batch_hold)
+/** Get the number of lines parsed from a connection's client. */
+#define con_line_seq(con)	((con)->con_line_seq)
+/** Get the number of lines parsed from a client. */
+#define cli_line_seq(cli)	con_line_seq(cli_connect(cli))
 #define con_token_auth(con)	((con)->con_token_auth)
 /** Get the client-only tags buffer for TAGMSG relay. */
 #define con_client_tags(con)	((con)->con_client_tags)
@@ -1077,6 +1276,9 @@ struct Client {
 #define con_s2s_ml(con)          ((con)->con_s2s_ml)
 /** Get the bouncer hold mark from compact-tag ,H segment of incoming S2S message. */
 #define con_s2s_held(con)        ((con)->con_s2s_held)
+/** Get the multiline-fallback mark from compact-tag ,F segment of incoming S2S message. */
+#define con_s2s_fallback(con)    ((con)->con_s2s_fallback)
+#define con_s2s_statusmsg(con)   ((con)->con_s2s_statusmsg)
 /** Get the link our last burst N for this local client carried a hold mark to. */
 #define con_burst_stamp_link(con) ((con)->con_burst_stamp_link)
 /** Get the hold mark that burst N carried. */
@@ -1091,6 +1293,10 @@ struct Client {
 #define con_pre_away(con)	((con)->con_pre_away)
 /** Get the pre-registration away message. */
 #define con_pre_away_msg(con)	((con)->con_pre_away_msg)
+/** Get the time of the connection's last own-away event. */
+#define con_pre_away_ms(con)	((con)->con_pre_away_ms)
+/** Get the msgid of the connection's last own-away event. */
+#define con_pre_away_msgid(con)	((con)->con_pre_away_msgid)
 /** Get the active draft/persistence profile name (per-connection). */
 #define con_active_profile(con)	((con)->con_active_profile)
 #define cli_active_profile(cli)	con_active_profile(cli_connect(cli))
@@ -1127,6 +1333,8 @@ struct Client {
 #define con_msg_concat(con)	((con)->con_msg_concat)
 /** Get the labeled batch flag (1 if labeled_batch_start opened a batch). */
 #define con_labeled_batch(con)	((con)->con_labeled_batch)
+/** Get the depth of the labeled batch a forwarded label took over. */
+#define con_fwd_adopted(con)	((con)->con_fwd_adopted)
 /** Get the forwarded label FIFO array. */
 #define con_fwd_labels(con)	((con)->con_fwd_labels)
 /** Get WebSocket partial frame buffer. */
@@ -1305,6 +1513,8 @@ struct Client {
 #define IsOperPending(x)        HasFlag(x, FLAG_OPER_PENDING)
 /** Return non-zero if the client has pending async WEBIRC verification. */
 #define IsWebIRCPending(x)      HasFlag(x, FLAG_WEBIRC_PENDING)
+/** Return non-zero if a WEBIRC from the client failed a block's password. */
+#define IsWebIRCBadPass(x)      HasFlag(x, FLAG_WEBIRC_BADPASS)
 /** Return non-zero if the client has pending async SETHOST verification. */
 #define IsSetHostPending(x)     HasFlag(x, FLAG_SETHOST_PENDING)
 /** Return non-zero if the client has an active UDP ping request. */
@@ -1345,6 +1555,10 @@ struct Client {
 #define IsHoldMark(x)           HasFlag(x, FLAG_HOLDMARK)
 /** Return non-zero if our SERVER line to this link announced 'H'. */
 #define IsHoldMarkSent(x)       HasFlag(x, FLAG_HOLDMARK_SENT)
+#define IsNickWriter(x)         HasFlag(x, FLAG_NICKWRITER)
+/** Return non-zero if the server relays status messages as tagged
+ * PRIVMSG/NOTICE ('S'). */
+#define IsStatusMsgAware(x)     HasFlag(x, FLAG_STATUSMSG_AWARE)
 /** Return non-zero if the client has an account stamp. */
 #define IsAccount(x)            HasFlag(x, FLAG_ACCOUNT)
 /** Return non-zero if the client has set mode +x (hidden host). */
@@ -1413,6 +1627,32 @@ struct Client {
 #define IsNotIPCheckExempt(x)   HasFlag(x, FLAG_IPCNOTEXEMPT)
 /** Return non-zero if the client has completed SASL authentication. */
 #define IsSASLComplete(x)       HasFlag(x, FLAG_SASLCOMPLETE)
+/** Has the SASL exchange the connection's cookie belongs to completed?
+ * The SASL-complete flag says the connection holds a completed login; a
+ * REGISTER login (draft/account-registration) sets it too, possibly while
+ * a SASL exchange is still in flight (FLAG_REGLOGIN), and a client that
+ * starts another exchange beside its login -- after registration or
+ * before it -- keeps it while that exchange runs (FLAG_SASLREAUTH):
+ * either way that exchange has not completed, stays
+ * abortable and times out.  (Every completion drops its cookie; an IAuth
+ * success sets the flag as an exchange does.) */
+#define IsSASLExchangeDone(x)   (IsSASLComplete(x) && !HasFlag(x, FLAG_REGLOGIN) \
+                                 && !IsSASLReauth(x))
+/** Return non-zero if the client's SASL exchange was started beside a login
+ * it holds (a logged-in client's re-authentication, or a second exchange
+ * before registration). */
+#define IsSASLReauth(x)         HasFlag(x, FLAG_SASLREAUTH)
+/** End the connection side of a SASL exchange, whatever ends it (a login,
+ * a refusal, a failure, an abort, a timeout, an agent's split, a hold):
+ * no cookie (a late answer for it reaches nobody), no start time, no
+ * account named for it, no re-authentication mark.  Every place that
+ * drops a cookie goes through this, so none of them leaves the mark
+ * behind.  The timer, the agent and a local session are the caller's. */
+#define EndSASLExchange(x)      do { cli_saslcookie(x) = 0; cli_saslstart(x) = 0; \
+                                     cli_saslnamed(x)[0] = '\0'; \
+                                     cli_saslnamedts(x) = 0; \
+                                     ClearSASLReauth(x); \
+                                     ClrFlag(x, FLAG_SASLREAUTHTOKEN); } while (0)
 /** Return non-zero if the client has been marked. */
 #define IsMarked(x)             HasFlag(x, FLAG_MARKED)
 /** Return non-zero if the client cannot join channels. */
@@ -1472,6 +1712,8 @@ struct Client {
 #define SetOperPending(x)       SetFlag(x, FLAG_OPER_PENDING)
 /** Mark a client as having pending async WEBIRC verification. */
 #define SetWebIRCPending(x)     SetFlag(x, FLAG_WEBIRC_PENDING)
+/** Mark a client whose WEBIRC failed a block's password (handed to IAuth). */
+#define SetWebIRCBadPass(x)     SetFlag(x, FLAG_WEBIRC_BADPASS)
 /** Mark a client as having pending async SETHOST verification. */
 #define SetSetHostPending(x)    SetFlag(x, FLAG_SETHOST_PENDING)
 /** Mark a client as having a pending UDP ping. */
@@ -1501,6 +1743,9 @@ struct Client {
 #define SetHoldMark(x)          SetFlag(x, FLAG_HOLDMARK)
 /** Record that our SERVER line to this link announced 'H'. */
 #define SetHoldMarkSent(x)      SetFlag(x, FLAG_HOLDMARK_SENT)
+#define SetNickWriter(x)        SetFlag(x, FLAG_NICKWRITER)
+/** Mark a server as relaying status messages as tagged PRIVMSG/NOTICE. */
+#define SetStatusMsgAware(x)    SetFlag(x, FLAG_STATUSMSG_AWARE)
 /** Mark a client as having an account stamp. */
 #define SetAccount(x)           SetFlag(x, FLAG_ACCOUNT)
 /** Mark a client as having mode +x (hidden host). */
@@ -1569,6 +1814,8 @@ struct Client {
 #define SetNotIPCheckExempt(x)  SetFlag(x, FLAG_IPCNOTEXEMPT)
 /** Mark a client as having completed SASL authentication. */
 #define SetSASLComplete(x)      SetFlag(x, FLAG_SASLCOMPLETE)
+/** Mark the client's SASL exchange as a logged-in client's re-authentication. */
+#define SetSASLReauth(x)        SetFlag(x, FLAG_SASLREAUTH)
 /** Mark a client as having been marked.. */
 #define SetMarked(x)            SetFlag(x, FLAG_MARKED)
 /** Mark a client as not being allowed to join channels. */
@@ -1625,6 +1872,8 @@ struct Client {
 #define ClearWebIRCPending(x)   ClrFlag(x, FLAG_WEBIRC_PENDING)
 /** Clear the client's pending async SETHOST verification flag. */
 #define ClearSetHostPending(x)  ClrFlag(x, FLAG_SETHOST_PENDING)
+/** Clear the native DNSBL whitelist exemption. */
+#define ClearDNSBLExempt(x)     ClrFlag(x, FLAG_DNSBL_EXEMPT)
 /** Clear the client's pending UDP ping flag. */
 #define ClearUPing(x)           ClrFlag(x, FLAG_UPING)
 /** Remove mode +w (wallops) from the client. */
@@ -1718,6 +1967,8 @@ struct Client {
 #define ClearAccount(x)         ClrFlag(x, FLAG_ACCOUNT)
 /** Clear the client's SASL authentication complete flag. */
 #define ClearSASLComplete(x)    ClrFlag(x, FLAG_SASLCOMPLETE)
+/** Clear the client's re-authentication mark. */
+#define ClearSASLReauth(x)      ClrFlag(x, FLAG_SASLREAUTH)
 
 /* free flags */
 #define FREEFLAG_SOCKET	0x0001	/**< socket needs to be freed */
@@ -1790,6 +2041,45 @@ struct Client {
 /** Test whether this specific connection has the capability (not the session union) */
 #define CapOwnHas(cli, cap) CapHas(cli_active_own(cli), (cap))
 
+/* Capabilities that depend on `batch`.  labeled-response, draft/multiline
+ * and draft/event-playback each say: "This specification depends on the
+ * batch capability which MUST be negotiated to use <it>.  The order of
+ * capability negotiation is not significant and MUST NOT be enforced."
+ * So the CAP REQ is ACKed whatever the state of `batch`, and the
+ * capability is a no-op until `batch` is active too: it goes live the
+ * moment both are active on the connection, in either order, and inert
+ * again when the client drops `batch`.  While inert, the client is
+ * treated exactly as a client that never requested the capability -- for
+ * labeled-response: its label tag is ignored and the command runs, as for
+ * a client with message-tags that sends a label without labeled-response
+ * (the bare capability still lets it send tagged lines, parse.c).  The
+ * decision is this connection's own (each bouncer device's), never the
+ * session's.  Every test of one of these capabilities on a client goes
+ * through its predicate below, not the bare capability bit -- with these
+ * deliberate exceptions: parse.c's "may this client send tagged lines at
+ * all" gate counts bare labeled-response (tag-awareness; the label itself
+ * is gated); cap_dependents_drop() (send.c) compares the sets before and
+ * after a CAP change; msgq.c's tag table strips a label= tag only a
+ * predicate-gated sender could have written.  (The CAP LS value is
+ * advertisement, and the BX U caps bits carry the raw bits; their readers
+ * test multiline and batch together.) */
+
+/** labeled-response and batch both in the capability set @a cs. */
+#define CapSetLabeledResponseInUse(cs) \
+  (CapHas((cs), CAP_LABELEDRESP) && CapHas((cs), CAP_BATCH))
+/** labeled-response is in use on this connection: a label is accepted
+ * from it and answered (labeled-response requires batch). */
+#define LabeledResponseInUse(cli) CapSetLabeledResponseInUse(cli_active_own(cli))
+/** draft/multiline is in use on this connection: it may send multiline
+ * batches and is sent them (draft/multiline requires batch). */
+#define MultilineInUse(cli) \
+  (CapOwnHas((cli), CAP_DRAFT_MULTILINE) && CapOwnHas((cli), CAP_BATCH))
+/** draft/event-playback is in use on this connection: its history
+ * batches carry the stored events (JOIN, PART, ...); draft/event-playback
+ * requires batch. */
+#define EventPlaybackInUse(cli) \
+  (CapOwnHas((cli), CAP_DRAFT_EVENTPLAYBACK) && CapOwnHas((cli), CAP_BATCH))
+
 /** Test whether a client has no-implicit-names (ratified or legacy draft form).
  * IRCv3 spec ratified 2026-03-18 (#590); legacy draft/ form kept for
  * backward compat with clients that haven't updated yet. */
@@ -1800,6 +2090,8 @@ struct Client {
 #define SHOW_IP 1 /**< Show ident and IP address in get_client_name() */
 
 extern const char* get_client_name(const struct Client* sptr, int showip);
+/* The innermost batch open on @a cli's current answer, "" if none (send.c). */
+extern const char *batch_current_id(struct Client *cli);
 extern const char* client_get_default_umode(const struct Client* sptr);
 extern int client_get_hidehostcomponents(const struct Client* sptr);
 extern int client_get_ping(const struct Client* local_client);

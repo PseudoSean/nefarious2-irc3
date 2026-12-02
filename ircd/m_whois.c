@@ -143,14 +143,19 @@ void client_whois_marks(struct Client *client, struct Client *replyto, const cha
   memset(&markbufp, 0, BUFSIZE);
 
   for (dp = cli_marks(client); dp; dp = dp->next) {
-    if (strlen(markbufp) + strlen(dp->value.cp) + 4 > 70) {
+    size_t used;
+
+    if (markbufp[0] && strlen(markbufp) + strlen(dp->value.cp) + 4 > 70) {
       send_reply(replyto, RPL_WHOISMARKS, name, markbufp);
       memset(&markbufp, 0, BUFSIZE);
     }
 
-    if (markbufp[0])
-      strcat(markbufp, ", ");
-    strcat(markbufp, dp->value.cp);
+    /* Bounded: a mark comes from the configuration (a DNSBL mark), IAuth
+     * or another server; one longer than the line is cut, never written
+     * past the buffer. */
+    used = strlen(markbufp);
+    ircd_snprintf(0, markbufp + used, BUFSIZE - used, "%s%s",
+                  used ? ", " : "", dp->value.cp);
   }
 
   if (markbufp[0]) {
@@ -252,7 +257,7 @@ static void do_whois(struct Client* sptr, struct Client *acptr, int parc)
       send_reply(sptr, RPL_WHOISACCOUNT, name, user->account);
 
     /* IRCv3 draft/metadata-2: send metadata in WHOIS */
-    if (CapActive(sptr, CAP_DRAFT_METADATA2)) {
+    if (MetadataAware(sptr)) {
       struct MetadataEntry *md = metadata_list_client(acptr);
       while (md) {
         if (can_view_metadata(sptr, acptr, md))

@@ -23,6 +23,7 @@
  *
  * Client Protocol (ISO 8601 timestamps per IRCv3 spec):
  *   MARKREAD <target> [timestamp=YYYY-MM-DDThh:mm:ss.sssZ]
+ *   (from the server: MARKREAD <target> timestamp=... or MARKREAD <target> *)
  *
  * Nefarious is authoritative for read markers. Storage is in the metadata
  * LMDB environment (available on all servers), synchronized via P10 MR token.
@@ -51,6 +52,7 @@
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
+#include "markread_wire.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -103,9 +105,12 @@ static unsigned int sm_hash(const char *session_id, const char *target)
   h *= 16777619u;
   /* Fold with the ircd casemapping: sm_find compares with ircd_strcmp,
    * under which rfc1459's []\~ equal {}|^ -- an ASCII-only fold hashed
-   * such spellings to different buckets (case-fold audit 2026-09-02). */
+   * such spellings to different buckets (case-fold audit 2026-09-02).
+   * ToLower() indexes its table by (c) - CHAR_MIN, so it takes the plain
+   * char: an unsigned char >= 0x80 indexes past the end where char is
+   * signed. */
   for (p = target; *p; p++) {
-    h ^= (unsigned char)ToLower((unsigned char)*p);
+    h ^= (unsigned char)ToLower(*p);
     h *= 16777619u;
   }
   return h & SESSION_MR_HASH_MASK;
@@ -208,9 +213,11 @@ static int parse_timestamp_param(const char *arg, char *unix_ts, size_t tslen)
   if (eq[10] != 'T')
     return 0;
 
-  /* Copy ISO timestamp */
-  ircd_strncpy(iso_ts, eq, sizeof(iso_ts) - 1);
-  iso_ts[sizeof(iso_ts) - 1] = '\0';
+  /* Copy ISO timestamp.  One too long for the copy is refused: cut, it
+   * could lose an offset or junk history_iso_to_unix() would refuse. */
+  if (strlen(eq) >= sizeof(iso_ts))
+    return 0;
+  ircd_strncpy(iso_ts, eq, sizeof(iso_ts));
 
   /* Convert to Unix timestamp for internal use */
   if (history_iso_to_unix(iso_ts, unix_ts, tslen) != 0)
@@ -237,30 +244,42 @@ static int parse_timestamp_param(const char *arg, char *unix_ts, size_t tslen)
  * @param[in] to Client to send to.
  * @param[in] target Channel or nick.
  * @param[in] unix_ts Unix timestamp (or "*" if unknown).
+ * @param[in] respond Non-zero when the line answers \a to's own MARKREAD:
+ *   it carries that command's label (sendcmdto_one_event()).  A JOIN's
+ *   MARKREAD goes through send_join_markread() instead.
  */
-static void send_markread(struct Client *to, const char *target, const char *unix_ts)
+static void send_markread(struct Client *to, const char *target, const char *unix_ts,
+                          int respond)
 {
   char iso_ts[32];
+  const char *ts;
 
-  /* Format: MARKREAD <target> timestamp=<ts>
-   * The timestamp can be "*" if unknown.
-   */
-  if (!unix_ts || !*unix_ts || *unix_ts == '*') {
-    sendrawto_one(to, ":%s MARKREAD %s timestamp=*", cli_name(&me), target);
-  } else if (history_unix_to_iso(unix_ts, iso_ts, sizeof(iso_ts)) == 0) {
-    sendrawto_one(to, ":%s MARKREAD %s timestamp=%s", cli_name(&me), target, iso_ts);
-  } else {
-    /* Conversion failed - send as-is (might already be ISO or invalid) */
-    sendrawto_one(to, ":%s MARKREAD %s timestamp=%s", cli_name(&me), target, unix_ts);
+  /* Format: MARKREAD <target> timestamp=<ts>, or MARKREAD <target> *
+   * when no timestamp is known: "If there is no known last message read
+   * timestamp, the timestamp parameter is a literal `*`" (never
+   * "timestamp=*"). */
+  if (markread_ts_unknown(unix_ts)) {
+    sendcmdto_one_event(&me, CMD_MARKREAD, to, respond, "%s *", target);
+    return;
   }
+  if (history_unix_to_iso(unix_ts, iso_ts, sizeof(iso_ts)) == 0)
+    ts = iso_ts;
+  else
+    ts = unix_ts;   /* Conversion failed - send as-is (might already be ISO or invalid) */
+
+  sendcmdto_one_event(&me, CMD_MARKREAD, to, respond, "%s timestamp=%s",
+                      target, ts);
 }
 
 /** Notify all local clients with matching account about a read marker update.
  * @param[in] account Account name.
  * @param[in] target Channel or nick.
  * @param[in] unix_ts Unix timestamp (will be converted to ISO for clients).
+ * @param[in] asker The connection whose MARKREAD set the marker, or NULL:
+ *   its copy answers that command; the others' are notifications.
  */
-static void notify_local_clients(const char *account, const char *target, const char *timestamp)
+static void notify_local_clients(const char *account, const char *target, const char *timestamp,
+                                 struct Client *asker)
 {
   struct Client *acptr;
 
@@ -280,7 +299,7 @@ static void notify_local_clients(const char *account, const char *target, const 
       continue;
     if (cli_session_id(acptr)[0]
         && 0 == strcmp(cli_session_id(acptr), account)) {
-      send_markread(acptr, target, timestamp);
+      send_markread(acptr, target, timestamp, acptr == asker);
       continue;
     }
     if (!cli_user(acptr) || !cli_user(acptr)->account[0])
@@ -288,11 +307,31 @@ static void notify_local_clients(const char *account, const char *target, const 
     if (ircd_strcmp(cli_user(acptr)->account, account) != 0)
       continue;
 
-    send_markread(acptr, target, timestamp);
+    send_markread(acptr, target, timestamp, acptr == asker);
   }
 }
 
 /* X3 dependency removed - Nefarious is authoritative for read markers */
+
+/** The key a client's read markers are kept under: its account when it
+ * has one (persistent, shared by its connections and relayed S2S), else
+ * its session id (ephemeral, this connection only).
+ * @param[in] sptr A local user.
+ * @param[out] is_session Set to 1 for a session id, 0 for an account.
+ * @return The key, or NULL when the client has neither.
+ */
+static const char *markread_anchor(struct Client *sptr, int *is_session)
+{
+  if (cli_user(sptr) && cli_user(sptr)->account[0]) {
+    *is_session = 0;
+    return cli_user(sptr)->account;
+  }
+  if (cli_session_id(sptr)[0]) {
+    *is_session = 1;
+    return cli_session_id(sptr);
+  }
+  return NULL;
+}
 
 /** m_markread - Handle MARKREAD command from local client.
  *
@@ -327,13 +366,7 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * markers use the persistent metadata-LMDB path with MR broadcast.
    * is_session toggles between the two paths in the SET/GET blocks
    * below. */
-  if (cli_user(sptr) && cli_user(sptr)->account[0]) {
-    account = cli_user(sptr)->account;
-    is_session = 0;
-  } else if (cli_session_id(sptr)[0]) {
-    account = cli_session_id(sptr);
-    is_session = 1;
-  } else {
+  if (!(account = markread_anchor(sptr, &is_session))) {
     send_fail(sptr, "MARKREAD", "ACCOUNT_REQUIRED", NULL,
               "MARKREAD requires either an authenticated account or "
               "a session ID");
@@ -349,12 +382,32 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   target = parv[1];
 
+  /* No target -- channel or nick -- is longer than CHANNELLEN.  The
+   * session store keeps a CHANNELLEN copy and compares the full
+   * parameter against it, so an over-long target would never match its
+   * own entry: every SET would add another and every GET would miss. */
+  if (strlen(target) > CHANNELLEN) {
+    send_fail(sptr, "MARKREAD", "INVALID_PARAMS", target,
+              "Target is too long");
+    return 0;
+  }
+
+  /* A second parameter that is not "timestamp=..." -- the literal `*`
+   * included, which a client set command "MUST NOT" use -- is invalid,
+   * not a get. */
+  if (markread_arg_kind(parc, parc >= 3 ? parv[2] : NULL)
+      == MARKREAD_ARG_INVALID) {
+    send_fail(sptr, "MARKREAD", "INVALID_PARAMS", markread_fail_context(parv[2]),
+              "Invalid timestamp (expected timestamp=YYYY-MM-DDThh:mm:ss.sssZ)");
+    return 0;
+  }
+
   /* Check if timestamp parameter is present */
-  if (parc >= 3 && parv[2] && ircd_strncmp(parv[2], "timestamp=", 10) == 0) {
+  if (markread_arg_kind(parc, parc >= 3 ? parv[2] : NULL) == MARKREAD_ARG_SET) {
     /* Timestamp parameter provided - must be valid format for SET operation */
     if (!parse_timestamp_param(parv[2], timestamp, sizeof(timestamp))) {
       /* Invalid timestamp format */
-      send_fail(sptr, "MARKREAD", "INVALID_PARAMS", parv[2],
+      send_fail(sptr, "MARKREAD", "INVALID_PARAMS", markread_fail_context(parv[2]),
                 "Invalid timestamp format (expected ISO 8601)");
       return 0;
     }
@@ -371,13 +424,13 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
          * local client matching the account; for session anchors the
          * "account" key is the session_id and no other Client shares
          * it, so the notify naturally hits just sptr. */
-        notify_local_clients(account, target, timestamp);
+        notify_local_clients(account, target, timestamp, sptr);
       } else if (rc == 1) {
         /* Not newer — echo current stored value. */
         if (session_markread_get(account, target, stored_ts) == 0)
-          send_markread(sptr, target, stored_ts);
+          send_markread(sptr, target, stored_ts, 1);
         else
-          send_markread(sptr, target, timestamp);
+          send_markread(sptr, target, timestamp, 1);
       }
     } else {
       if (!metadata_lmdb_is_available()) {
@@ -389,7 +442,7 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       rc = metadata_readmarker_set(account, target, timestamp);
       if (rc == 0) {
         /* Successfully updated - notify local clients and broadcast */
-        notify_local_clients(account, target, timestamp);
+        notify_local_clients(account, target, timestamp, sptr);
 
         /* Relay to the account's webpush subscriptions so other devices
          * can close their notifications (draft/webpush). */
@@ -402,9 +455,9 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         /* Timestamp was not newer - respond with current stored value */
         rc = metadata_readmarker_get(account, target, stored_ts);
         if (rc == 0) {
-          send_markread(sptr, target, stored_ts);
+          send_markread(sptr, target, stored_ts, 1);
         } else {
-          send_markread(sptr, target, timestamp);
+          send_markread(sptr, target, timestamp, 1);
         }
       } else {
         /* Error storing */
@@ -417,9 +470,9 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     if (is_session) {
       rc = session_markread_get(account, target, stored_ts);
       if (rc == 0)
-        send_markread(sptr, target, stored_ts);
+        send_markread(sptr, target, stored_ts, 1);
       else
-        send_markread(sptr, target, "*");
+        send_markread(sptr, target, "*", 1);
     } else {
       if (!metadata_lmdb_is_available()) {
         send_fail(sptr, "MARKREAD", "TEMPORARILY_UNAVAILABLE", target,
@@ -429,10 +482,10 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
       rc = metadata_readmarker_get(account, target, stored_ts);
       if (rc == 0) {
-        send_markread(sptr, target, stored_ts);
+        send_markread(sptr, target, stored_ts, 1);
       } else if (rc == 1) {
         /* Not found - send "*" */
-        send_markread(sptr, target, "*");
+        send_markread(sptr, target, "*", 1);
       } else {
         send_fail(sptr, "MARKREAD", "INTERNAL_ERROR", target,
                   "Could not retrieve read marker");
@@ -502,6 +555,14 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   target = parv[2];
   timestamp = parv[3];
 
+  /* No server sends an account or target past these bounds (m_markread
+   * refuses such a target).  One that does is neither stored nor
+   * relayed: the store would refuse the key, and the "storage error"
+   * branch below would carry it to every server and log it on each. */
+  if (strlen(account) > ACCOUNTLEN || strlen(target) > CHANNELLEN)
+    return protocol_violation(cptr, "MARKREAD with an over-long account or "
+                              "target from %C", sptr);
+
   /* metadata_readmarker_set's own return already carries the LWW
    * decision: 0 taken (newer), 1 kept (this timestamp was not newer than
    * what's already stored), -1 error.  With no storage configured, this
@@ -517,7 +578,7 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   if (rc == 0) {
     /* Taken: notify local clients, this server's push subscriptions, and
      * relay to other v3 peers (not back to where it came from). */
-    notify_local_clients(account, target, timestamp);
+    notify_local_clients(account, target, timestamp, NULL);
     webpush_notify_read(account, target, timestamp);
     sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
                           account, target, timestamp);
@@ -538,6 +599,30 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   return 0;
 }
 
+/** Send the MARKREAD that is one of a JOIN's replies.  It is tagged as
+ * the TOPIC and NAMES around it are (send_reply_line(), reply_tags()):
+ * with the batch open on \a to -- the JOIN's labeled batch, or the
+ * draft/persistence batch of a session's replay, which
+ * sendcmdto_one_event() would leave it out of -- else with the label of
+ * \a to's own JOIN; and with @time when \a to has server-time.
+ * @param[in] to Client to send to.
+ * @param[in] target Channel name.
+ * @param[in] unix_ts Unix timestamp, or "*" when none is known.
+ */
+static void send_join_markread(struct Client *to, const char *target,
+                               const char *unix_ts)
+{
+  char iso_ts[32];
+
+  if (markread_ts_unknown(unix_ts))
+    send_reply_line(to, ":%s MARKREAD %s *", cli_name(&me), target);
+  else
+    send_reply_line(to, ":%s MARKREAD %s timestamp=%s", cli_name(&me),
+                    target,
+                    history_unix_to_iso(unix_ts, iso_ts, sizeof(iso_ts)) == 0
+                    ? iso_ts : unix_ts);
+}
+
 /** Send MARKREAD for a target to a client after JOIN.
  * Called from m_join.c after sending JOIN but before RPL_ENDOFNAMES.
  * @param[in] sptr Client to send to.
@@ -547,27 +632,31 @@ void send_markread_on_join(struct Client *sptr, const char *target)
 {
   const char *account;
   char stored_ts[MARKREAD_TS_LEN];
-  int rc;
+  int is_session;
 
   /* Only for clients with draft/read-marker capability */
   if (!CapActive(sptr, CAP_DRAFT_READMARKER))
     return;
 
-  /* Must be logged in */
-  if (!cli_user(sptr) || !cli_user(sptr)->account[0])
-    return;
-
-  /* Check if readmarker storage is available (metadata LMDB) */
-  if (!metadata_lmdb_is_available())
-    return;
-
-  account = cli_user(sptr)->account;
-
-  rc = metadata_readmarker_get(account, target, stored_ts);
-  if (rc == 0) {
-    send_markread(sptr, target, stored_ts);
-  } else {
-    /* No stored marker - send "*" */
-    send_markread(sptr, target, "*");
-  }
+  /* "after the server sends a server JOIN command to the client for a
+   * corresponding channel, the server MUST send a MARKREAD command for
+   * that channel": every client with the cap gets one, `*` when no
+   * timestamp is known.  A client without an account keeps its markers
+   * under its session id (m_markread()), so its join reports those;
+   * this used to send nothing at all to such a client.
+   *
+   * It is one of the JOIN's replies, so it is tagged as the TOPIC and
+   * NAMES around it are (send_join_markread()). */
+  account = markread_anchor(sptr, &is_session);
+  if (!account)
+    send_join_markread(sptr, target, "*");
+  else if (is_session)
+    send_join_markread(sptr, target,
+                       session_markread_get(account, target, stored_ts) == 0
+                       ? stored_ts : "*");
+  else if (metadata_lmdb_is_available()
+           && metadata_readmarker_get(account, target, stored_ts) == 0)
+    send_join_markread(sptr, target, stored_ts);
+  else
+    send_join_markread(sptr, target, "*");
 }

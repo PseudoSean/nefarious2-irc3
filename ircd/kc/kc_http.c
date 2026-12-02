@@ -7,9 +7,11 @@
 
 #include <kc/kc_http.h>
 #include <kc/kc.h>
+#include <kc/kc_url.h>
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 /* --- Internal state --- */
 
@@ -49,6 +51,10 @@ struct kc_request_ctx {
     size_t response_buf_alloc;
     unsigned long start_time;
     struct curl_slist *owned_headers;  /* Headers owned by this request */
+    struct kc_location_capture location; /* The response's Location header */
+    int (*connect_check)(const struct sockaddr *addr, size_t addrlen,
+                         void *data);   /* kc_http_request.connect_check */
+    void *connect_check_data;
 };
 
 /* --- Forward declarations --- */
@@ -61,7 +67,10 @@ static void timer_fired_cb(void *data);
 static void check_multi_info(void);
 static void process_pending_cleanup(void);
 static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata);
+static size_t header_callback(char *ptr, size_t size, size_t nmemb, void *userdata);
 static void request_ctx_free(struct kc_request_ctx *ctx);
+static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
+                                    struct curl_sockaddr *address);
 
 /* --- Timer handle --- */
 static void *g_timer_handle = NULL;
@@ -77,6 +86,30 @@ int kc_http_init(const struct kc_event_ops *ops, const struct kc_log_ops *log)
     g_log = log;
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    /* Warn when name resolution can stall the caller's event loop: a
+     * libcurl without the threaded resolver resolves in the caller, and
+     * without CURLOPT_QUICK_EXIT (7.87.0, both at build and at run time)
+     * a timed-out request joins a stalled resolver thread.  The caller
+     * decides whether to run anyway. */
+    if (log) {
+        const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+
+        if (vi && !(vi->features & CURL_VERSION_ASYNCHDNS))
+            log->log(KC_LOG_WARNING,
+                     "kc_http: libcurl %s has no asynchronous resolver; "
+                     "every request resolves its host name in the caller's "
+                     "event loop and will block it",
+                     vi->version ? vi->version : "?");
+        if (vi && (vi->version_num < 0x075700
+                   || LIBCURL_VERSION_NUM < 0x075700))
+            log->log(KC_LOG_WARNING,
+                     "kc_http: libcurl %s (built against %s) is older than "
+                     "7.87.0 (no CURLOPT_QUICK_EXIT); a request that times "
+                     "out during a stalled DNS lookup will block the "
+                     "caller's event loop until the lookup gives up",
+                     vi->version ? vi->version : "?", LIBCURL_VERSION);
+    }
 
     g_multi = curl_multi_init();
     if (!g_multi) {
@@ -219,9 +252,20 @@ int kc_http_request(const struct kc_http_request *req,
     if (req->timeout_ms > 0)
         curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, req->timeout_ms);
 
+#if LIBCURL_VERSION_NUM >= 0x075700
+    /* A transfer that times out while the threaded resolver is still in
+     * getaddrinfo() otherwise joins that thread, in the caller's event
+     * loop, until the lookup gives up.  QUICK_EXIT leaves it detached. */
+    curl_easy_setopt(easy, CURLOPT_QUICK_EXIT, 1L);
+#endif
+
     /* Response buffer */
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, ctx);
+
+    /* Response headers: only Location is kept (header_callback) */
+    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_callback);
+    curl_easy_setopt(easy, CURLOPT_HEADERDATA, ctx);
 
     /* Store context for retrieval in check_multi_info */
     curl_easy_setopt(easy, CURLOPT_PRIVATE, ctx);
@@ -229,6 +273,36 @@ int kc_http_request(const struct kc_http_request *req,
     /* SSL: verify by default */
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    /* The caller's say on every address connected to (open_socket_cb),
+     * and nothing that would connect the request past it. */
+    if (req->connect_check) {
+        ctx->connect_check = req->connect_check;
+        ctx->connect_check_data = req->connect_check_data;
+        curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, open_socket_cb);
+        curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, ctx);
+        /* libcurl opens no socket for a pooled connection, so the check
+         * would not be asked: the request takes none (another request's,
+         * or one made before the name changed) and leaves its own for no
+         * other request. */
+        curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+        /* Through a proxy the socket checked would be the proxy's, and the
+         * proxy would connect to the host unchecked: none, whatever the
+         * environment (https_proxy, ALL_PROXY, ...) names. */
+        curl_easy_setopt(easy, CURLOPT_PROXY, "");
+        curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
+        /* https only, and no redirect followed (libcurl's default, set
+         * here so that it stays so; a hop would be limited to https). */
+        curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+        curl_easy_setopt(easy, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+        curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+    }
 
     /* Add to multi handle */
     rc = curl_multi_add_handle(g_multi, easy);
@@ -428,6 +502,7 @@ static void check_multi_info(void)
             ctx->response.status_code = status_code;
             ctx->response.body = ctx->response_buf;
             ctx->response.body_len = ctx->response_buf_len;
+            ctx->response.location = ctx->location.value;
 
             if (msg->data.result != CURLE_OK) {
                 ctx->response.status_code = 0;
@@ -525,6 +600,43 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
 }
 
 /*
+ * curl header callback: libcurl hands over every header line, status lines,
+ * the empty line and trailers included; the final response's Location is
+ * kept (kc_location_capture_line(), kc_url.c: one per block, never from a
+ * trailer).
+ */
+static size_t header_callback(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    struct kc_request_ctx *ctx = (struct kc_request_ctx *)userdata;
+    size_t total = size * nmemb;
+
+    kc_location_capture_line(&ctx->location, ptr, total);
+    return total;
+}
+
+/*
+ * CURLOPT_OPENSOCKETFUNCTION for a request with a connect_check: libcurl
+ * calls it for every address it is about to connect to, after the name
+ * was resolved.  An address the check refuses gets no socket.
+ */
+static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
+                                    struct curl_sockaddr *address)
+{
+    struct kc_request_ctx *ctx = (struct kc_request_ctx *)clientp;
+    int type = address->socktype;
+
+    (void)purpose;
+    if (ctx->connect_check
+        && !ctx->connect_check(&address->addr, (size_t)address->addrlen,
+                               ctx->connect_check_data))
+        return CURL_SOCKET_BAD;
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
+#endif
+    return socket(address->family, type, address->protocol);
+}
+
+/*
  * Free a request context and its curl handle.
  */
 static void request_ctx_free(struct kc_request_ctx *ctx)
@@ -535,6 +647,7 @@ static void request_ctx_free(struct kc_request_ctx *ctx)
         curl_easy_cleanup(ctx->easy);
     if (ctx->owned_headers)
         curl_slist_free_all(ctx->owned_headers);
+    kc_location_capture_free(&ctx->location);
     free(ctx->response_buf);
     free(ctx);
 }

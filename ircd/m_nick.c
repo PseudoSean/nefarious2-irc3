@@ -93,6 +93,9 @@
 #include "account_id.h"
 #include "ircd_string.h"
 #include "msg.h"
+#include "nick_delay.h"
+#include "nick_request.h"
+#include "nick_route.h"
 #include "numeric.h"
 #include "numnicks.h"
 #include "s_conf.h"
@@ -141,6 +144,58 @@ int do_nick_name(char* nick)
   *ch = '\0';
 
   return (ch - nick);
+}
+
+/** Whether a device's nick request is refused at once while the link
+ * toward its primary's server is burst-gated (our lines to it are held,
+ * and the request could be lost silently).  1 (the owner's default):
+ * refused with 438.  0: sent anyway. */
+#define NICK_REQUEST_GATED_REFUSE 1
+
+/** A bouncer device of ours asks for its session user's rename, the user
+ * being on another server that is the one writer of its nick
+ * (nick_writer_route()).  Nothing is renamed here: the request goes to
+ * that server as BX W, which relays an accepted rename to every link (we
+ * apply it then, and the device pass tells the device once) or sends the
+ * device the refusal numeric.  Here only what a local NICK is refused for
+ * at once: the nick held here by a registered client or a server (433;
+ * our unregistered connection holding it is met when the rename comes
+ * back), a gated link (438), and the device's own NICKDELAY (on its own
+ * Connection, never the primary's: that is its link's here).
+ * @param[in] device The device, ours.
+ * @param[in] primary Its primary, another server's.
+ * @param[in] nick The nick asked for, checked valid and not juped.
+ * @return Zero.
+ */
+static int nick_device_ask(struct Client *device, struct Client *primary,
+                           const char *nick)
+{
+  struct Client *acptr = SeekClient(nick);
+
+  if (acptr == primary) {
+    if (0 == strcmp(cli_name(primary), nick))
+      return 0;                     /* already so named: nothing to ask */
+  } else if (acptr && !(IsUnknown(acptr) && MyConnect(acptr)))
+    return send_reply(device, ERR_NICKNAMEINUSE, nick);
+  if (NICK_REQUEST_GATED_REFUSE && IsBurstGated(cli_from(primary)))
+    return send_reply(device, ERR_NICKTOOFAST, nick, 5);
+  if (nick_delay_refuses(&cli_nextnick(device), CurrentTime,
+                         feature_int(FEAT_NICKDELAY))) {
+    send_reply(device, ERR_NICKTOOFAST, nick,
+               (int)(cli_nextnick(device) - CurrentTime));
+    sendcmdto_one(device, CMD_NICK, device, "%s", cli_name(device));
+    return 0;
+  }
+  /* Kept on the device's own Connection: if the device is promoted while
+   * the request is in flight, the request comes back to us (marked R),
+   * and only a request this device really made may be applied then. */
+  cli_nickask_ts(device) = TStime();
+  ircd_strncpy(cli_nickask(device), nick, sizeof(cli_nickask(device)));
+  ircd_strncpy(cli_nickask_link(device), cli_yxx(cli_from(primary)),
+               sizeof(cli_nickask_link(device)));
+  sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, cli_from(primary), "W %s%s %s %Tu",
+                cli_yxx(&me), cli_yxx(device), nick, cli_nickask_ts(device));
+  return 0;
 }
 
 /*
@@ -226,6 +281,9 @@ int m_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (IsBouncerAlias(sptr) && cli_alias_primary(sptr)) {
     struct Client *alias_source = sptr;
     sptr = cli_alias_primary(sptr);
+    /* Single writer: the primary's server renames, we only ask. */
+    if (!MyUser(sptr) && nick_writer_route(cli_user(sptr)->server))
+      return nick_device_ask(alias_source, sptr, nick);
     /* Synthesize parv[2] timestamp so set_nick_name's
      * cli_lastnick(sptr) = (sptr == cptr) ? TStime() : atoi(parv[2])
      * path produces a sane lastnick when sptr is the (possibly remote)
@@ -354,6 +412,73 @@ int m_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 }
 
 
+/** A rename or an introduction from a server meets our unregistered
+ * connection holding the nick: it gives way (the "dormant nick"), or waits
+ * for its SASL or its registration's drain and is answered later.
+ * @param[in] link The server link the line came over.
+ * @param[in] cptr What set_nick_name_device() takes as the source link
+ *   (&me for a BX W request: its rename goes to every link).
+ * @param[in] sptr The client being named (a server for an introduction).
+ * @param[in] acptr Our unregistered connection holding @a nick.
+ * @param[in] device The bouncer device that asked, or NULL.
+ */
+static int nick_meets_unregistered(struct Client *link, struct Client *cptr,
+                                   struct Client *sptr, struct Client *acptr,
+                                   struct Client *device, const char *nick,
+                                   int parc, char *parv[])
+{
+  /* Mid-SASL bouncer-class client?  Defer rather than kill —
+   * remote N may turn out to be the same account we're SASLing
+   * into, in which case the bouncer alias path takes over after
+   * SASL completes.  Otherwise check_auth_finished sends late 433. */
+  if (cli_auth(acptr) && bounce_enabled_for(acptr)) {
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "Bouncer: deferring mid-auth %C on incoming "
+                         "%s from %C (nick %s, awaiting SASL)",
+                         acptr, parv[parc - 2], link, nick);
+    auth_defer_nick(cli_auth(acptr), nick);
+    if (cli_name(acptr)[0]) {
+      hRemClient(acptr);
+      cli_name(acptr)[0] = '\0';
+    }
+    return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+  }
+  /* Post-SASL but pre-register_user: bounce_defer_registration
+   * queued this client because a peer link was mid-burst at SASL
+   * completion.  cli_auth has been destroyed but registration
+   * hasn't run yet — the client is still IsUnknown.  An incoming
+   * peer N reaching us before the EOB drain must NOT override-kill
+   * this client; let the deferred registration settle and the
+   * standard bouncer alias-attach path handle the same-account
+   * collision when register_user runs. */
+  if (bounce_is_pending_registration(acptr)) {
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "Bouncer: deferring incoming %s from %C "
+                         "while %C waits for burst-settle drain "
+                         "(nick %s)",
+                         parv[parc - 2], link, acptr, nick);
+    if (cli_name(acptr)[0]) {
+      /* Its queue entry keeps the nick: the drain resolves it, as
+       * check_auth_finished() resolves a deferred nick (W3 12c-2b fix
+       * round 3, I-2). */
+      bounce_pending_registration_nick_taken(acptr);
+      hRemClient(acptr);
+      cli_name(acptr)[0] = '\0';
+    }
+    return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+  }
+  ServerStats->is_ref++;
+  /* Whether the accept counted it is IsIPChecked(), not an except
+   * looked up now: the block may have gone in a REHASH (or a WEBIRC or
+   * IAuth address may match another), and IPcheck_connect_fail()
+   * asserts the flag (upstream 57aad727 fixed the same in the exit and
+   * registration paths). */
+  if (IsIPChecked(acptr))
+    IPcheck_connect_fail(acptr, 0);
+  exit_client(link, acptr, &me, "Overridden by other sign on");
+  return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+}
+
 /*
  * ms_nick - server message handler for nicks
  * parv[0] = sender prefix
@@ -376,9 +501,11 @@ int m_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Client *acptr;
+  struct Client *device = NULL;   /* the bouncer device that asked */
   char nick[NICKLEN + 2];
   time_t lastnick = 0;
   int differ = 1;
+  int same_lastnick;
   const char *type;
 
   assert(0 != cptr);
@@ -398,10 +525,13 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
     /* SetRemoteNumNick() and findNUser() index client_list[] from the
      * numnick, and the collision paths below decode the IP into a stack
-     * irc_in_addr: refuse a malformed one before anything uses it. */
-    if (!ValidUserNumNick(parv[parc - 2]))
-      return protocol_violation(cptr, "Malformed numnick %s for %s",
-                                parv[parc - 2], parv[1]);
+     * irc_in_addr: refuse a malformed one before anything uses it.  The
+     * numnick must also be one of sptr's (its numeric, at its width):
+     * the user is filed under sptr by the client part alone and relayed
+     * as sptr's numnick and that part, so any other would desync. */
+    if (!ValidUserNumNickFor(sptr, parv[parc - 2]))
+      return protocol_violation(cptr, "Malformed numnick %s for %s from %s",
+                                parv[parc - 2], parv[1], cli_name(sptr));
     if (base64toip(parv[parc - 3], &ip))
     {
       protocol_violation(cptr, "Malformed IP %s for %s (%s)",
@@ -435,9 +565,16 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * server (it may be local or remote, both paths handle correctly),
    * broadcasts NICK + (when primary is local-MyUser) BX N for sibling
    * alias sync. Local aliases are renamed in set_nick_name's local-alias
-   * pass. */
-  if (!IsServer(sptr) && IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+   * pass.  When the primary is ours, this server decides the rename and
+   * answers the device's side (set_nick_name_device()). */
+  if (!IsServer(sptr) && IsBouncerAlias(sptr) && cli_alias_primary(sptr)) {
+    device = sptr;
     sptr = cli_alias_primary(sptr);
+    /* Our own user: a device's server that renamed already (no BX W on
+     * its route, or an older build).  Judged here, as a BX W is. */
+    if (MyUser(sptr))
+      return nick_device_request(cptr, sptr, device, parv[1], parv[2], 0);
+  }
 
   /*
    * If do_nick_name() returns a null name OR if the server sent a nick
@@ -479,7 +616,7 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   /* Check against nick name collisions. */
   if ((acptr = SeekClient(nick)) == NULL)
     /* No collisions, all clear... */
-    return set_nick_name(cptr, sptr, nick, parc, parv, 0);
+    return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
 
   /*
    * If acptr == sptr, then we have a client doing a nick
@@ -491,7 +628,7 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   {
     if (strcmp(cli_name(acptr), nick) != 0)
       /* Allows change of case in his/her nick */
-      return set_nick_name(cptr, sptr, nick, parc, parv, 0);
+      return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
     else
       /* Setting their nick to what it already is? Ignore it. */
       return 0;
@@ -637,7 +774,10 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    *    merge below); our held ghost, which has no socket to keep, yields
    *    instead: it leaves, and its session's live connections follow the
    *    incoming primary under its session id.
-   *  - classic: the collision rules below.
+   *  - classic: the collision rules below -- among them every meeting of
+   *    our live client with one whose state is unknown (no trusted mark:
+   *    tags off on the path, or a peer that stamps none) at a differing
+   *    nick TS, on both sides (user, 2026-11-06).
    *
    * Legacy peer gate: the symmetric contract only holds if the
    * introducing peer also runs this.  Against a legacy peer (no `v`
@@ -852,58 +992,20 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * "dormant nick" way of generating collisions...
    */
   if (IsUnknown(acptr) && MyConnect(acptr))
-  {
-    /* Mid-SASL bouncer-class client?  Defer rather than kill —
-     * remote N may turn out to be the same account we're SASLing
-     * into, in which case the bouncer alias path takes over after
-     * SASL completes.  Otherwise check_auth_finished sends late 433. */
-    if (cli_auth(acptr) && bounce_enabled_for(acptr)) {
-      sendto_opmask_butone(0, SNO_OLDSNO,
-                           "Bouncer: deferring mid-auth %C on incoming "
-                           "%s from %C (nick %s, awaiting SASL)",
-                           acptr, parv[parc - 2], cptr, nick);
-      auth_defer_nick(cli_auth(acptr), nick);
-      if (cli_name(acptr)[0]) {
-        hRemClient(acptr);
-        cli_name(acptr)[0] = '\0';
-      }
-      return set_nick_name(cptr, sptr, nick, parc, parv, 0);
-    }
-    /* Post-SASL but pre-register_user: bounce_defer_registration
-     * queued this client because a peer link was mid-burst at SASL
-     * completion.  cli_auth has been destroyed but registration
-     * hasn't run yet — the client is still IsUnknown.  An incoming
-     * peer N reaching us before the EOB drain must NOT override-kill
-     * this client; let the deferred registration settle and the
-     * standard bouncer alias-attach path handle the same-account
-     * collision when register_user runs. */
-    if (bounce_is_pending_registration(acptr)) {
-      sendto_opmask_butone(0, SNO_OLDSNO,
-                           "Bouncer: deferring incoming %s from %C "
-                           "while %C waits for burst-settle drain "
-                           "(nick %s)",
-                           parv[parc - 2], cptr, acptr, nick);
-      if (cli_name(acptr)[0]) {
-        /* Its queue entry keeps the nick: the drain resolves it, as
-         * check_auth_finished() resolves a deferred nick (W3 12c-2b fix
-         * round 3, I-2). */
-        bounce_pending_registration_nick_taken(acptr);
-        hRemClient(acptr);
-        cli_name(acptr)[0] = '\0';
-      }
-      return set_nick_name(cptr, sptr, nick, parc, parv, 0);
-    }
-    ServerStats->is_ref++;
-    /* Whether the accept counted it is IsIPChecked(), not an except
-     * looked up now: the block may have gone in a REHASH (or a WEBIRC or
-     * IAuth address may match another), and IPcheck_connect_fail()
-     * asserts the flag (upstream 57aad727 fixed the same in the exit and
-     * registration paths). */
-    if (IsIPChecked(acptr))
-      IPcheck_connect_fail(acptr, 0);
-    exit_client(cptr, acptr, &me, "Overridden by other sign on");
-    return set_nick_name(cptr, sptr, nick, parc, parv, 0);
-  }
+    return nick_meets_unregistered(cptr, cptr, sptr, acptr, device, nick,
+                                   parc, parv);
+  /* A bouncer device on another server asked for its session user's
+   * rename, the user is ours, and someone else holds the nick here (taken
+   * an instant before the request reached us, so the device's server had
+   * not heard): we are the authority for our user's nick, so the request
+   * is refused as a ban or NICKDELAY refuses it, and the device's server
+   * is answered.  The classic rules below would KILL our own user and
+   * end its session (#6) -- with asserts on, assert(!MyConnect(sptr))
+   * aborts the server first.  The holder is untouched. */
+  if (!IsServer(sptr)
+      && nick_change_meets(MyUser(sptr), 0) == NICK_MEET_REFUSE)
+    return set_nick_name_refused(cptr, sptr, device, ERR_NICKNAMEINUSE,
+                                 nick);
   /*
    * Decide, we really have a nick collision and deal with it
    */
@@ -1120,11 +1222,85 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   sendcmdto_serv_butone(&me, CMD_KILL, NULL, "%C :%s (%s)",
                         acptr, feature_str(FEAT_HIS_SERVERNAME),
                         type);
+  /* Read acptr before exit_client_msg() frees it. */
+  same_lastnick = (lastnick == cli_lastnick(acptr));
   exit_client_msg(cptr, acptr, &me, "Killed (%s (%s))",
                   feature_str(FEAT_HIS_SERVERNAME), type);
-  if (lastnick == cli_lastnick(acptr))
+  if (same_lastnick)
     return 0;
   if (sptr == NULL)
     return 0;
-  return set_nick_name(cptr, sptr, nick, parc, parv, 0);
+  return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+}
+
+/** See include/s_user.h.
+ *
+ * The primary's server is the one writer of its session user's nick.  It
+ * judges a device's request by its own rules: a nick invalid or juped here
+ * (432/433), held here by someone else (433, never the classic collision:
+ * it would KILL our own user), our unregistered connection holding it
+ * (it gives way, as for any rename), then set_nick_name()'s bans and the
+ * user's NICKDELAY.  A refusal goes to the device; an accepted rename is
+ * stamped here (the TS, and the event's msgid and time, minted here).
+ */
+int nick_device_request(struct Client *link, struct Client *sptr,
+                        struct Client *device, const char *asked,
+                        const char *ts, int from_bxw)
+{
+  struct Client *cptr = from_bxw ? &me : link;
+  struct Client *acptr;
+  char nick[NICKLEN + 2];
+  char ts_buf[20];
+  char *parv[4];
+  int parc = 3;
+
+  assert(MyUser(sptr));
+  ircd_strncpy(nick, asked, NICKLEN + 1);
+  nick[NICKLEN] = '\0';
+  if (!do_nick_name(nick) || strcmp(nick, asked))
+    return set_nick_name_refused(cptr, sptr, device, ERR_ERRONEUSNICKNAME,
+                                 asked);
+  /* What a local NICK of the user would be refused for here, whatever
+   * the device's server checked: our own NICKLEN (432; a local NICK is
+   * cut to it, a request is not ours to change), a juped nick and the
+   * CTCP versioning nick (433). */
+  if (strlen(nick) > (size_t)feature_int(FEAT_NICKLEN))
+    return set_nick_name_refused(cptr, sptr, device, ERR_ERRONEUSNICKNAME,
+                                 nick);
+  if (isNickJuped(nick)
+      || (!EmptyString(feature_str(FEAT_CTCP_VERSIONING_NICK))
+          && !ircd_strcmp(nick, feature_str(FEAT_CTCP_VERSIONING_NICK))))
+    return set_nick_name_refused(cptr, sptr, device, ERR_NICKNAMEINUSE, nick);
+
+  /* A BX W request's TS is the writer's: stamped now.  An alias-numeric
+   * N keeps the TS its server already applied. */
+  if (from_bxw || !ts)
+    ircd_snprintf(0, ts_buf, sizeof(ts_buf), "%Tu", TStime());
+  else
+    ircd_strncpy(ts_buf, ts, sizeof(ts_buf));
+  parv[0] = cli_name(sptr);
+  parv[1] = nick;
+  parv[2] = ts_buf;
+  parv[3] = NULL;
+
+  if (!(acptr = SeekClient(nick)))
+    return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+  if (acptr == sptr) {
+    if (strcmp(cli_name(acptr), nick))   /* a change of case */
+      return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
+    return 0;                             /* already so named */
+  }
+  /* A login whose registration the bouncer deferred keeps its nick
+   * against a local NICK (433, I-4); so it does against a request. */
+  if (IsUnknown(acptr) && MyConnect(acptr)
+      && bounce_is_pending_registration(acptr))
+    return set_nick_name_refused(cptr, sptr, device, ERR_NICKNAMEINUSE, nick);
+  if (IsUnknown(acptr) && MyConnect(acptr))
+    return nick_meets_unregistered(link, cptr, sptr, acptr, device, nick,
+                                   parc, parv);
+  /* Held here by someone else: a user here or elsewhere, a held ghost of
+   * another session, a client on its way out. */
+  if (nick_change_meets(MyUser(sptr), 0) == NICK_MEET_REFUSE)
+    return set_nick_name_refused(cptr, sptr, device, ERR_NICKNAMEINUSE, nick);
+  return 0;
 }

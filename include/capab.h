@@ -101,11 +101,11 @@ enum Capab {
   _CAP(DRAFT_ACCOUNTREG, 0, "draft/account-registration", 0),
   _CAP(DRAFT_READMARKER, 0, "draft/read-marker", 0),
   _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", 0),
-  _CAP(EVILNET_RELOCATE, 0, "evilnet/channel-relocate", 0),
+  _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", 0),
   _CAP(DRAFT_METADATA2, 0, "draft/metadata-2", 0),
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", 0),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", 0),
-  _CAP(DRAFT_BOUNCER, 0, "draft/bouncer", 0),
+  _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", 0),
   _CAP(DRAFT_PERSISTENCE, 0, "draft/persistence", 0),
   _CAP(DRAFT_OPERTAG, 0, "draft/oper-tag", 0),
 #ifdef USE_SSL
@@ -131,8 +131,79 @@ DECLARE_FLAGSET(CapSet, _CAP_LAST_CAP);
       (dst)->bits[_i] |= (src)->bits[_i]; \
   } while (0)
 
+/** The CAP version from which a connection gets CAP 302's features: cap
+ * values, cap-notify implied, SASL 3.2 (AUTHENTICATE after registration). */
+#define CAP_VERSION_302 302
+
+/** Whether CAP LS offers a capability to a client now.  \a flags are its
+ * CAPFL_* flags, \a feature_on whether its feature switch is on (or it has
+ * none), \a available whether what it needs is up (sasl: a SASL server;
+ * draft/authtoken: a service; 1 for the others), \a min_version the CAP
+ * version it needs (sts: 302; 0 for the others) and \a version the
+ * client's.  A hidden capability is never offered. */
+static inline int cap_offered(unsigned long flags, int feature_on,
+                              int available, unsigned short min_version,
+                              unsigned short version)
+{
+  return !(flags & CAPFL_HIDDEN) && feature_on && available
+         && version >= min_version;
+}
+
+/** Whether CAP REQ refuses one entry of its list (and so NAKs the whole
+ * request): adding a capability that is prohibited or not offered now
+ * (cap_offered()), or removing one that is sticky.  \a neg is set for a
+ * removal ("-cap"), which is never refused for not being offered, so a
+ * client can always drop a capability the server stopped offering. */
+static inline int cap_req_refused(unsigned long flags, int neg, int offered)
+{
+  if (neg)
+    return (flags & CAPFL_STICKY) != 0;
+  return (flags & CAPFL_PROHIBIT) || !offered;
+}
+
+/** A connection's CAP version once it has sent "CAP LS [<version>]" with
+ * \a arg as its version (NULL or "": none), when it was \a current: the
+ * highest version it ever sent.  The capability-negotiation spec presumes a
+ * client that sent CAP LS 302 supports 302's features for the life of the
+ * connection, so a later CAP LS with no version, a lower one or one that is
+ * not a positive number leaves it as it was.  The number is read as atoi()
+ * reads it (an optional '+', then digits; what follows them is ignored),
+ * and one past the field's range is its highest value, never one that
+ * wrapped around. */
+static inline unsigned short cap_version_after_ls(unsigned short current,
+                                                  const char *arg)
+{
+  unsigned long v = 0;
+
+  if (!arg)
+    return current;
+  if (*arg == '+')
+    arg++;
+  for (; *arg >= '0' && *arg <= '9'; arg++)
+    if ((v = v * 10 + (unsigned long)(*arg - '0')) > 65535)
+      v = 65535;
+  return v > current ? (unsigned short)v : current;
+}
+
+/** Whether a connection at CAP \a version may not turn \a cap off: the
+ * capability-negotiation spec enables cap-notify implicitly for a client
+ * that sent CAP LS 302, and that client cannot disable it.  CAP REQ
+ * :-cap-notify is refused (NAK), and CAP CLEAR leaves it, as for a sticky
+ * capability. */
+static inline int cap_kept_on(int cap, unsigned short version)
+{
+  return cap == CAP_CAPNOTIFY && version >= CAP_VERSION_302;
+}
+
 extern void client_check_caps(struct Client *client, struct Client *replyto);
 extern int cap_lookup(const char **caplist_p, int *neg_p, int *cap_out, unsigned long *flags_out);
+
+/* The sasl capability's current value (mechanism list), or NULL: what CAP
+ * LS advertises, and what RPL_SASLMECHS (908) lists. */
+extern const char *cap_sasl_mechanisms(void);
+
+/* Whether CAP LS offers the sasl capability. */
+extern int cap_sasl_offered(void);
 
 /* IRCv3 cap-notify: send CAP NEW/DEL notifications to clients */
 extern void send_cap_notify(const char *capname, int available, const char *value);
@@ -145,6 +216,12 @@ extern void cap_set_value(enum Capab cap, const char *value);
  * draft/account-registration CAP value from FEAT_REGISTER_VERIFY_EMAIL.
  * Defined in m_register.c. */
 extern void feature_notify_accountreg_capvalue(void);
+
+/* Feature-notify hook (ircd_features.c table) and boot call: rebuilds the
+ * draft/metadata-2 CAP value from METADATA_MAX_SUBS, METADATA_MAX_KEYS
+ * (as metadata_max_keys_total() counts it) and METADATA_MAX_VALUE_BYTES.
+ * Defined in m_metadata.c. */
+extern void feature_notify_metadata_capvalue(void);
 extern void feature_notify_cap_accountreg(void);
 
 /* CAP notify batching for rehash - aggregates multiple CAP NEW/DEL into single messages */

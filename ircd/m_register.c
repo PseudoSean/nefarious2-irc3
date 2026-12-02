@@ -43,10 +43,8 @@
  */
 #include "config.h"
 
-#include "bouncer_session.h"
+#include "account_id.h"
 #include "capab.h"
-#include "channel.h"
-#include "chathistory_presence.h"
 #include "client.h"
 #include "hash.h"
 #include "ircd.h"
@@ -57,7 +55,6 @@
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
-#include "metadata.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -66,13 +63,13 @@
 #include "s_auth.h"
 #include "s_conf.h"
 #include "s_debug.h"
-#include "s_user.h"
 #include "sasl_auth.h"
 #include "send.h"
 
 #ifdef USE_LIBKC
 #include <kc/kc_cred_derive.h>
 #include <kc/kc_keycloak.h>
+#include <kc/kc_url.h>
 #endif
 
 #include <stdlib.h>
@@ -151,14 +148,70 @@ extern struct Client* LocalClientArray[];
 struct reg_ctx {
   int fd;                          /**< Connection fd at REGISTER time. */
   unsigned int cookie;             /**< cli_regcookie() at REGISTER time. */
-  int stage;                       /**< 0=search, 1=create, 2=verify-email. */
+  int stage;                       /**< 0=search, 1=create, 2=verify-email,
+                                        3=the new user's id. */
   int verify_email;                /**< Policy snapshot at REGISTER time. */
   char account[ACCOUNTLEN + 1];    /**< Account being created. */
   char email[201];                 /**< E-mail, or "" for none. */
   char *cred_data;                 /**< Keycloak credentialData JSON. */
   char *secret_data;               /**< Keycloak secretData JSON. */
   struct scram_sha256_creds scram; /**< SCRAM-SHA-256 attribute material. */
+  char label[64];                  /**< The REGISTER line's labeled-response
+                                        label ("" none): the answer's own */
 };
+
+/** The labeled-response state of whatever line the connection is on, kept
+ * aside while an answer to an earlier REGISTER goes out under that
+ * REGISTER's label (reg_answer_begin()). */
+struct reg_label_state {
+  char label[64];
+  unsigned char responded;
+  struct BatchSave batches;        /**< the connection's open batches, set aside */
+  int batch;                       /**< a batch was opened for the answer */
+};
+
+/** Start sending the answer to \a ctx's REGISTER to \a acptr.  An answer
+ * comes later than its line (a Keycloak answer), by which time the
+ * connection's label is a later line's, or one already answered: the
+ * answer goes out under the REGISTER's own label, or none, and an answer
+ * of more than one line (a login: REGISTER SUCCESS, 900, ...) in a
+ * labeled-response batch, as a command's multi-line reply is
+ * (labeled_batch_start()).  reg_answer_end() puts the line's state back.
+ * @param[in] acptr The client that sent the REGISTER.
+ * @param[in] ctx Its registration context.
+ * @param[out] st Where the connection's own state is kept meanwhile.
+ * @param[in] lines Non-zero when the answer may be more than one line. */
+static void reg_answer_begin(struct Client *acptr, const struct reg_ctx *ctx,
+                             struct reg_label_state *st, int lines)
+{
+  memcpy(st->label, cli_label(acptr), sizeof(st->label));
+  st->responded = cli_label_responded(acptr);
+  batch_save(acptr, &st->batches);   /* this answer is not the current line's */
+  ircd_strncpy(cli_label(acptr), ctx->label, sizeof(st->label));
+  cli_label_responded(acptr) = 0;
+  st->batch = (lines && ctx->label[0]) ? labeled_batch_start(acptr) : 0;
+}
+
+/** End an answer reg_answer_begin() started. */
+static void reg_answer_end(struct Client *acptr, struct reg_label_state *st)
+{
+  if (st->batch)
+    labeled_batch_end(acptr);
+  batch_restore(acptr, &st->batches);   /* ends anything the answer left open */
+  memcpy(cli_label(acptr), st->label, sizeof(st->label));
+  cli_label_responded(acptr) = st->responded;
+}
+
+/** An asynchronous FAIL REGISTER, under the REGISTER's label. */
+static void reg_answer_fail(struct reg_ctx *ctx, struct Client *acptr,
+                            const char *code, const char *text)
+{
+  struct reg_label_state st;
+
+  reg_answer_begin(acptr, ctx, &st, 0);
+  send_fail(acptr, "REGISTER", code, ctx->account, text);
+  reg_answer_end(acptr, &st);
+}
 
 /** Re-find the client that issued the REGISTER, if it is still there.
  *
@@ -168,6 +221,9 @@ struct reg_ctx {
  * become unfindable -- losing its REGISTER reply and stranding the in-flight
  * guard set, which locks REGISTER out on that connection until it reconnects.
  * A dedicated cookie is owned solely by this file and cannot be clobbered.
+ * A bouncer revive that moves the socket onto a held session's ghost before
+ * the answer moves the cookie with it (bounce_revive()), so the answer
+ * reaches the connection that asked.
  *
  * @param[in] ctx Registration context.
  * @return The client, or NULL if it disconnected or the fd was reused.
@@ -213,75 +269,79 @@ static void reg_ctx_free(struct reg_ctx *ctx)
   MyFree(ctx);
 }
 
-/** Attach the freshly created account to the client and tell it so.
+/** Log the client in to the account its REGISTER created, and tell it so.
  *
- * Two shapes, matching the two moments a REGISTER can complete:
- *  - the client already finished registration (post-connect REGISTER), so
- *    the account is stamped directly and announced to account-notify peers;
- *  - the client is still pre-registration (before-connect REGISTER), so the
- *    account is parked in cli_saslaccount() and auth_complete_sasl() applies
- *    it when NICK/USER finish.
+ * draft/account-registration: after REGISTER SUCCESS the client "is
+ * assumed to be authenticated to the <account> as if it used SASL".  So it
+ * is a SASL login's completion, shared (sasl_register_login(),
+ * sasl_auth.c): before connection registration the identity registration
+ * applies, after it the account set and announced; 900, the hidden host,
+ * the account's metadata and modes, account-notify, the AC, the bouncer
+ * aliases -- with REGISTER SUCCESS where a SASL login sends 903.
+ *
+ * The login carries the account's Keycloak id, as Keycloak gave it in this
+ * registration (the create's answer, or the lookup after it), confirmed as
+ * a grant's is; without one -- the lookup failed, or the id is not a UUID,
+ * as for a grant whose ID token names none -- it goes ahead without, and
+ * the account is no less created.  No timestamp, as for every local
+ * Keycloak login.
+ *
+ * A login that finished while the REGISTER was in flight (REGISTER and SASL
+ * may overlap) is not undone:
+ *  - a login to this very account (the create landed, and a SASL login of
+ *    it was answered first): REGISTER SUCCESS is true as it stands -- the
+ *    client is authenticated to the account -- and is all that is sent;
+ *  - after connection registration, a login to another account: that login
+ *    stays.  REGISTER SUCCESS would say the client is now authenticated to
+ *    the new account, which it is not, and a FAIL would say the REGISTER
+ *    failed, while the account was created.  The reply is the spec's code
+ *    for the reason, ALREADY_AUTHENTICATED ("the client is already
+ *    authenticated"), as a WARN: standard replies' type for a command that
+ *    was processed with something the client should know, and no new code.
+ *    The text says the account exists and how to use it;
+ *  - before connection registration the later answer still replaces a
+ *    completed login (the overlaps as pinned in sasl_handler_cmocka).
+ *
+ * Every line goes out under the REGISTER's own label (reg_answer_begin()).
  *
  * @param[in] acptr Client to log in.
- * @param[in] account Account name that was created.
+ * @param[in] ctx Its registration context (the account, the label).
+ * @param[in] id The new user's Keycloak id (a UUID), or NULL.
  */
-static void register_complete_success(struct Client *acptr, const char *account)
+static void register_complete_success(struct Client *acptr,
+                                      struct reg_ctx *ctx, const char *id)
 {
-  if (IsRegistered(acptr)) {
-    if (!IsAccount(acptr) && cli_user(acptr)) {
-      /* ircd_strncpy() is strlcpy-shaped: the third argument is the buffer
-       * SIZE, not a max character count.  The pre-rewrite ms_regreply()
-       * passed sizeof-1 here, which silently truncated a full-length
-       * (ACCOUNTLEN) account name to ACCOUNTLEN-1 -- and would now diverge
-       * from the name actually created in Keycloak. */
-      ircd_strncpy(cli_user(acptr)->account, account,
-                   sizeof(cli_user(acptr)->account));
-      SetAccount(acptr);
-      /* Chathistory gate: post-registration REGISTER is a FLAG_ACCOUNT
-       * flip mid-membership -- count it, or this client's eventual PART
-       * decrements a count it never added (authusers drift class). */
-      channel_account_adjust(acptr, +1);
-      /* Strict-presence anchor transfer: session -> new account. */
-      presence_anchor_transfer(acptr, cli_session_id(acptr), 1,
-                               cli_user(acptr)->account, 0);
-      /* P1 A3 residue: a post-registration REGISTER attaches an account to
-       * an already-registered client outside the register_user chokepoint
-       * (that ran at initial registration) -- load metadata here. */
-      metadata_load_account(acptr, cli_user(acptr)->account);
+  const char *account = ctx->account;
+  char kcid[ACCOUNT_ID_LEN + 1] = "";
+  const char *held = IsAccount(acptr) ? cli_user(acptr)->account
+                   : IsSASLComplete(acptr) ? cli_saslaccount(acptr) : "";
+  struct reg_label_state st;
 
-      /* The create response carries no Keycloak id or X3-style timestamp;
-       * a later SASL login adopts one (sasl_auth.c's step 4b).  From here,
-       * mirror SASL step 7's order: acc_create/kc_id, the alias update,
-       * the account-notify tell, the AC broadcast, then hide_hostmask. */
-      cli_user(acptr)->acc_create = 0;
-      cli_user(acptr)->kc_id[0] = '\0';
-
-      bounce_emit_alias_update(acptr, "account", account);
-
-      sendrawto_one(acptr, "REGISTER SUCCESS %s :Account registered", account);
-      sendcmdto_common_channels_capab_butone(acptr, CMD_ACCOUNT, acptr,
-                                             CAP_ACCNOTIFY, CAP_NONE,
-                                             "%s", account);
-
-      sasl_broadcast_account(acptr, 'R');
-
-      if (((feature_int(FEAT_HOST_HIDING_STYLE) == 1) ||
-           (feature_int(FEAT_HOST_HIDING_STYLE) == 3)) &&
-          IsHiddenHost(acptr))
-        hide_hostmask(acptr);
-
-      /* The account's modes, echoed with their M lines, after the AC
-       * above (push-2 final fix wave, I-1).  A new account has none
-       * unless it was written to before (a name reused). */
-      metadata_mode_sync_restore(acptr, 1);
-    }
-  } else {
-    ircd_strncpy(cli_saslaccount(acptr), account, ACCOUNTLEN + 1);
-    SetSASLComplete(acptr);
-    if (cli_auth(acptr))
-      auth_set_account(cli_auth(acptr), account);
-    sendrawto_one(acptr, "REGISTER SUCCESS %s :Account registered", account);
+  if (held[0] && 0 == ircd_strcmp(held, account)) {
+    reg_answer_begin(acptr, ctx, &st, 0);
+    sendrawto_one_tags(acptr, ":%s REGISTER SUCCESS %s :Account registered",
+                       cli_name(&me), account);
+    reg_answer_end(acptr, &st);
+    return;
   }
+  if (IsAccount(acptr)) {
+    char text[200];
+
+    /* A logged-in client's login cannot change account (#223): the new
+     * account is for another connection. */
+    ircd_snprintf(0, text, sizeof(text), "Account %s was created, but you are "
+                  "already logged in as %s; log in to %s on a new connection "
+                  "to use it", account, held, account);
+    reg_answer_begin(acptr, ctx, &st, 0);
+    send_warn(acptr, "REGISTER", "ALREADY_AUTHENTICATED", account, text);
+    reg_answer_end(acptr, &st);
+    return;
+  }
+  if (id && !account_id_from_uuid(id, kcid))
+    kcid[0] = '\0';                     /* the callers pass UUIDs only */
+  reg_answer_begin(acptr, ctx, &st, 1);
+  sasl_register_login(acptr, account, kcid[0] ? kcid : NULL);
+  reg_answer_end(acptr, &st);
 }
 
 /** Stage 2 result: the verification mail was (or was not) triggered.
@@ -304,12 +364,28 @@ static void reg_email_cb(int result, void *data)
               "account state is correct; verification completable out-of-band",
               ctx->account, result);
 
-  if (acptr)
-    sendrawto_one(acptr, "REGISTER VERIFICATION_REQUIRED %s :Account created - "
-                  "check your email for a verification link, then log in "
-                  "normally (SASL)", ctx->account);
+  if (acptr) {
+    struct reg_label_state st;
+
+    reg_answer_begin(acptr, ctx, &st, 0);
+    sendrawto_one_tags(acptr, ":%s REGISTER VERIFICATION_REQUIRED %s "
+                       ":Account created - check your email for a verification "
+                       "link, then log in normally (SASL)", cli_name(&me),
+                       ctx->account);
+    reg_answer_end(acptr, &st);
+  }
 
   reg_ctx_free(ctx);
+}
+
+/** A Keycloak user id from an answer, if it is a UUID (8-4-4-4-12 hex):
+ * the only form put into a request's URL path, logged, or carried by a
+ * login.  Anything else from the wire is no id.
+ * @param[in] id The id as Keycloak's answer gives it, or NULL.
+ * @return \a id, or NULL. */
+static const char *reg_uuid_or_null(const char *id)
+{
+  return (id && kc_url_is_uuid(id, strlen(id))) ? id : NULL;
 }
 
 /** Stage 2 lookup: fetch the new account's Keycloak id for send-verify-email.
@@ -322,7 +398,11 @@ static void reg_verify_lookup_cb(int result, const struct kc_user *user,
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
 
-  if (result != KC_SUCCESS || !user || !user->id) {
+  if (result != KC_SUCCESS || !user || !reg_uuid_or_null(user->id)) {
+    if (result == KC_SUCCESS && user)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "REGISTER: the lookup of %s answered an id that is not a "
+                "UUID; no verification mail is asked for", ctx->account);
     reg_email_cb(KC_ERROR, ctx);        /* non-fatal; frees ctx */
     return;
   }
@@ -331,39 +411,130 @@ static void reg_verify_lookup_cb(int result, const struct kc_user *user,
     reg_email_cb(KC_ERROR, ctx);        /* non-fatal; frees ctx */
 }
 
-/** Stage 1 result: the account create either landed or did not.
- * @param[in] result KC_SUCCESS, KC_CONFLICT, or another kc_error code.
+/** Stage 3 result: the new account's Keycloak id, asked for because the
+ * create's answer named none.  The account exists whatever this says: a
+ * lookup that fails logs the client in without an id, and never turns the
+ * registration into a failure.
+ * @param[in] result KC_SUCCESS or a kc_error code.
+ * @param[in] user The user record (borrowed), or NULL.
  * @param[in] data The struct reg_ctx.
  */
-static void reg_create_cb(int result, void *data)
+static void reg_id_lookup_cb(int result, const struct kc_user *user,
+                             void *data)
+{
+  struct reg_ctx *ctx = (struct reg_ctx *)data;
+  struct Client *acptr = reg_ctx_client(ctx);
+  const char *id = NULL;
+
+  if (result != KC_SUCCESS || !user)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "REGISTER: %s was created, but looking up its Keycloak id "
+              "failed (result %d); logged in without one", ctx->account,
+              result);
+  else if (!user->username || 0 != ircd_strcmp(user->username, ctx->account))
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "REGISTER: %s was created, but the lookup for its Keycloak id "
+              "answered another user's record; logged in without one",
+              ctx->account);
+  else if (!(id = reg_uuid_or_null(user->id)))
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "REGISTER: %s was created, but the id the lookup answered is "
+              "not a UUID; logged in without one", ctx->account);
+
+  if (acptr)
+    register_complete_success(acptr, ctx, id);
+  reg_ctx_free(ctx);
+}
+
+/** Stage 1 result: the account create either landed or did not.
+ * @param[in] result KC_SUCCESS, or why Keycloak refused the create
+ *   (kc_classify_create_error()), or another kc_error code.
+ * @param[in] id The new user's Keycloak id as the answer names it, or NULL.
+ * @param[in] data The struct reg_ctx.
+ */
+static void reg_create_cb(int result, const char *id, void *data)
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
   struct Client *acptr = reg_ctx_client(ctx);
 
   if (result != KC_SUCCESS) {
+    /* A refusal of what was sent is the client's to fix, and says what:
+     * the draft/account-registration code for it where one fits, and
+     * INVALID_PARAMS for a refusal Keycloak gave no reason we can name.
+     * Only a failure to reach or use Keycloak (5xx, a timeout, a token
+     * that would not come) is TEMPORARILY_UNAVAILABLE. */
     if (acptr) {
-      if (result == KC_CONFLICT)
-        send_fail(acptr, "REGISTER", "ACCOUNT_EXISTS", ctx->account,
+      switch (result) {
+      case KC_CONFLICT:
+        reg_answer_fail(ctx, acptr, "ACCOUNT_EXISTS",
                   "Account already exists");
-      else
-        send_fail(acptr, "REGISTER", "TEMPORARILY_UNAVAILABLE", ctx->account,
+        break;
+      case KC_CONFLICT_EMAIL:
+        reg_answer_fail(ctx, acptr, "UNACCEPTABLE_EMAIL",
+                  "That email address is already used by another account");
+        break;
+      case KC_BAD_USERNAME:
+        reg_answer_fail(ctx, acptr, "BAD_ACCOUNT_NAME",
+                  "The account server does not accept this account name");
+        break;
+      case KC_BAD_EMAIL:
+        reg_answer_fail(ctx, acptr, "INVALID_EMAIL",
+                  "The account server does not accept this email address");
+        break;
+      case KC_BAD_PASSWORD:
+        reg_answer_fail(ctx, acptr, "WEAK_PASSWORD",
+                  "The account server does not accept this password");
+        break;
+      case KC_REJECTED:
+        reg_answer_fail(ctx, acptr, "INVALID_PARAMS",
+                  "The account server refused this registration");
+        break;
+      default:
+        reg_answer_fail(ctx, acptr, "TEMPORARILY_UNAVAILABLE",
                   "Registration is temporarily unavailable");
+        break;
+      }
     }
     reg_ctx_free(ctx);
     return;
   }
 
+  id = reg_uuid_or_null(id);           /* libkc gives UUIDs only; still */
+
   if (ctx->verify_email) {
-    /* send-verify-email is addressed by user id, which the create response
-     * does not give us -- look the account up by its (exact) username. */
+    /* send-verify-email is addressed by user id: the one the create's
+     * answer names, else the one a lookup by the (exact) username finds.
+     * Sent whether or not the client is still here: the mail is the
+     * account's. */
     ctx->stage = 2;
-    if (kc_user_get(ctx->account, reg_verify_lookup_cb, ctx) != 0)
+    if (id) {
+      if (kc_user_send_verify_email(id, reg_email_cb, ctx) != 0)
+        reg_email_cb(KC_ERROR, ctx);    /* non-fatal; frees ctx */
+    } else if (kc_user_get(ctx->account, reg_verify_lookup_cb, ctx) != 0)
       reg_email_cb(KC_ERROR, ctx);      /* non-fatal; frees ctx */
     return;
   }
 
-  if (acptr)
-    register_complete_success(acptr, ctx->account);
+  if (!acptr) {                         /* gone: no one to log in */
+    reg_ctx_free(ctx);
+    return;
+  }
+
+  if (!id) {
+    /* The answer named no user (Keycloak names it in the 201's Location;
+     * something on the way dropped it): ask once, by the exact name.
+     * REGISTER SUCCESS waits for that answer, bounded by libkc's request
+     * timeout, so that the login -- the 900, the N or AC its peers get --
+     * is made once and whole, never announced and then changed. */
+    ctx->stage = 3;
+    if (kc_user_get(ctx->account, reg_id_lookup_cb, ctx) == 0)
+      return;
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "REGISTER: %s was created, but its Keycloak id could not be "
+              "looked up; logged in without one", ctx->account);
+  }
+
+  register_complete_success(acptr, ctx, id);
   reg_ctx_free(ctx);
 }
 
@@ -386,14 +557,14 @@ static void reg_search_cb(int result, const struct kc_user *user, void *data)
 
   if (result == KC_SUCCESS && user) {           /* name taken */
     if (acptr)
-      send_fail(acptr, "REGISTER", "ACCOUNT_EXISTS", ctx->account,
+      reg_answer_fail(ctx, acptr, "ACCOUNT_EXISTS",
                 "Account already exists");
     reg_ctx_free(ctx);
     return;
   }
   if (result != KC_NOT_FOUND) {                 /* connectivity trouble */
     if (acptr)
-      send_fail(acptr, "REGISTER", "TEMPORARILY_UNAVAILABLE", ctx->account,
+      reg_answer_fail(ctx, acptr, "TEMPORARILY_UNAVAILABLE",
                 "Registration is temporarily unavailable");
     reg_ctx_free(ctx);
     return;
@@ -418,13 +589,47 @@ static void reg_search_cb(int result, const struct kc_user *user, void *data)
   ctx->stage = 1;
   if (kc_user_create_full(&req, reg_create_cb, ctx) != 0) {
     if (acptr)
-      send_fail(acptr, "REGISTER", "TEMPORARILY_UNAVAILABLE", ctx->account,
+      reg_answer_fail(ctx, acptr, "TEMPORARILY_UNAVAILABLE",
                 "Registration is temporarily unavailable");
     reg_ctx_free(ctx);
   }
 }
 
 #endif /* USE_LIBKC */
+
+/** The nick characters (the only ones an account name can hold) the ircd's
+ * casemapping folds together with another character that is not the same
+ * ASCII letter in the other case: under rfc1459 "[\\]^" and "{|}~".  Read
+ * from the casemapping table itself (ToLower()), never written out by
+ * hand.
+ * @return Their set, NUL-terminated, built once. */
+static const char *reg_folding_chars(void)
+{
+  static char set[257];
+  static int built;
+  int b, d, n = 0;
+
+  if (built)
+    return set;
+  for (b = 1; b < 256; b++)
+    for (d = 1; d < 256 && IsNickChar((char)b); d++) {
+      int letters = ((b | 0x20) >= 'a' && (b | 0x20) <= 'z'
+                     && (b | 0x20) == (d | 0x20));
+      if (d != b && !letters && ToLower((char)b) == ToLower((char)d)) {
+        set[n++] = (char)b;
+        break;
+      }
+    }
+  set[n] = '\0';
+  built = 1;
+  return set;
+}
+
+/** Is \a c one of reg_folding_chars()? */
+static int reg_folds_apart(char c)
+{
+  return c && strchr(reg_folding_chars(), c) != NULL;
+}
 
 /** m_register - Handle REGISTER command from local client.
  *
@@ -467,8 +672,15 @@ int m_register(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   email = parv[2];
   password = parv[3];
 
-  /* Check if already authenticated */
-  if (IsAccount(sptr)) {
+  /* Check if already authenticated: logged in, or, before registration,
+   * holding a completed SASL login (or an earlier REGISTER) that
+   * registration has yet to apply (auth_complete_sasl() reads the same
+   * two fields).  Otherwise the new account's name would be parked over
+   * that login while the login's Keycloak id stays, and the client would
+   * register under the new name with the old login's id. */
+  if (IsAccount(sptr)
+      || (!IsRegistered(sptr) && IsSASLComplete(sptr)
+          && cli_saslaccount(sptr)[0])) {
     send_fail(sptr, "REGISTER", "ALREADY_AUTHENTICATED", account,
               "You are already authenticated");
     return 0;
@@ -502,6 +714,24 @@ int m_register(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     if (!IsNickChar(*p)) {
       send_fail(sptr, "REGISTER", "BAD_ACCOUNT_NAME", account,
                 "Account name contains invalid characters");
+      return 0;
+    }
+  }
+
+  /* ... and one the ircd tells apart from every other account name as
+   * Keycloak does: no character the casemapping folds together with
+   * another character that is not its own letter case (reg_folds_apart()).
+   * Keycloak's "is the name taken?" folds letter case only, so "victim{"
+   * would be created beside an existing "victim[", and the ircd -- which
+   * compares account names under its casemapping -- would hold the two as
+   * one account: sessions, history and metadata keys. */
+  for (p = account; *p; p++) {
+    if (reg_folds_apart(*p)) {
+      char text[128];
+      ircd_snprintf(0, text, sizeof(text), "Account names may not contain "
+                    "any of %s: the server does not tell them apart",
+                    reg_folding_chars());
+      send_fail(sptr, "REGISTER", "BAD_ACCOUNT_NAME", account, text);
       return 0;
     }
   }
@@ -602,8 +832,18 @@ int m_register(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
+  /* labeled-response: the answer comes from Keycloak, after this line;
+   * it goes out under this line's label (reg_answer_begin()), and this line
+   * is not answered with an ACK meanwhile.  Taken here, where nothing
+   * before the request has answered. */
+  if (cli_label(cptr)[0]) {
+    ircd_strncpy(ctx->label, cli_label(cptr), sizeof(ctx->label));
+    cli_label_responded(cptr) = 1;
+  }
+
   ctx->stage = 0;
   if (kc_user_get(ctx->account, reg_search_cb, ctx) != 0) {
+    cli_label_responded(cptr) = 0;   /* the answer is this line's after all */
     send_fail(sptr, "REGISTER", "TEMPORARILY_UNAVAILABLE", account,
               "Registration is temporarily unavailable");
     reg_ctx_free(ctx);

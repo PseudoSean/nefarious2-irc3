@@ -27,12 +27,14 @@
 #include "config.h"
 
 #include "replay.h"
+#include "chathistory.h"
 #include "bouncer_session.h"
 #include "capab.h"
 #include "channel.h"
 #include "class.h"
 #include "client.h"
 #include "hash.h"
+#include "chathistory_ephemeral.h"
 #include "chathistory_presence.h"
 #include "history.h"
 #include "ircd.h"
@@ -41,6 +43,7 @@
 #include "ircd_relay.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
+#include "list.h"
 #include "metadata.h"
 #include "msg.h"
 #include "msgq.h"
@@ -49,18 +52,6 @@
 
 #include <ctype.h>
 #include <string.h>
-
-/* These are defined in m_chathistory.c and made extern for replay use */
-extern void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
-                                  const char *target, const char *outer_batchid,
-                                  const char *time_str, const char *cmd);
-extern int should_send_message_type(struct Client *sptr, enum HistoryMessageType type);
-extern void generate_batch_id(char *buf, size_t buflen, struct Client *sptr);
-extern void send_gap_marker(struct Client *sptr, const char *target,
-                             const char *batchid, const char *time_str,
-                             const char *msgid, const char *sender,
-                             int count);
-extern const char *msg_type_cmd[];
 
 /** Check if a PM target name involves this client.
  * PM targets are stored as "nick1:nick2" in history.
@@ -75,15 +66,6 @@ static int is_pm_target_for_client(const char *target, struct Client *cptr)
   if (history_pm_identity_matches(cptr, colon + 1, strlen(colon + 1)))
     return 1;
   return 0;
-}
-
-/** history_query_targets filter for the bouncer PM leg: a pair key that
- * involves the reattaching client. */
-static int replay_pm_target_cb(const char *target, const char *last_ts, void *ctx)
-{
-  (void)last_ts;
-  return strchr(target, ':') != NULL
-      && is_pm_target_for_client(target, (struct Client *)ctx);
 }
 
 /** Cap on the session's own PM conversations listed for one replay. */
@@ -179,6 +161,31 @@ static struct Client *pm_same_session_client(const char *account, const char *se
     return acptr;
   }
   return NULL;
+}
+
+/** The connected party whose PM identity is @a half -- a session id: an
+ * IsUser client in that session with no account (history_pm_identity_
+ * matches; an account would make its identity the account).  An
+ * unauthenticated session is one connection (bouncer sessions need an
+ * account); more than one candidate is not one party, and gives NULL. */
+static struct Client *pm_ring_party(const char *half)
+{
+  struct Client *found[8], *one = NULL;
+  size_t n, i, hlen = strlen(half);
+
+  n = client_find_by_session_id(half, found, sizeof(found) / sizeof(found[0]));
+  if (n > sizeof(found) / sizeof(found[0]))
+    n = sizeof(found) / sizeof(found[0]);
+  for (i = 0; i < n; i++) {
+    struct Client *c = found[i];
+    if (!c || !IsUser(c) || !cli_user(c) || IsBouncerAlias(c)
+        || !history_pm_identity_matches(c, half, hlen))
+      continue;
+    if (one)
+      return NULL;
+    one = c;
+  }
+  return one;
 }
 
 /** The half of pair key @a key that is not the caller's identity. */
@@ -394,6 +401,25 @@ int replay_pm_display_nick(struct Client *sptr, const char *pair_key,
     }
   }
 
+  /* No stored row, and the caller's ephemeral ring holds the pair: a
+   * conversation between two parties without an account, kept only in
+   * the ring of each one's own connection (ircd_relay.c
+   * store_private_history), its key two session ids (#215).  It is named
+   * after the other half's SAME session under its current nick, while
+   * that session is connected and still has no account -- the one name
+   * CHATHISTORY reaches the ring by (normalize_pm_target keys the other
+   * party by its identity, so a login changes the key and a departed
+   * session leaves nobody to hold it).  Whoever took the nick since, or
+   * any other connection, is never consulted.  Never the label fallback
+   * below: the half is a session id. */
+  if (!named && chathistory_ephemeral_has_target(sptr, pair_key)) {
+    struct Client *same = pm_ring_party(half);
+    if (!same)
+      return 0;
+    ircd_strncpy(buf, cli_name(same), buflen);
+    named = 1;
+  }
+
 
   /* Else an account name is still a label; a session id is not. */
   if (!named && !pm_half_is_session_id(half, strlen(half))) {
@@ -415,52 +441,134 @@ int replay_pm_pair_for_nick(struct Client *sptr, const char *nick,
                             char *out, size_t outsz)
 {
   struct HistoryTarget *list = NULL, *t;
-  const char *best_ts = NULL;
+  char identity[S2S_SESSID_BUFSIZE];
   int found = 0;
 
   if (!nick || !*nick || !out || outsz == 0)
     return 0;
   out[0] = '\0';
 
-  /* Every target on this server -- the walk TARGETS makes, unbounded,
-   * because the index is in key order and a limit would cut off the
-   * newest pairs -- kept to the PM pairs that involve the caller.  Of
-   * those whose other party the TARGETS derivation names @a nick, the
-   * most recently active wins: a guest nick is reused by different
-   * people over time. */
-  if (history_query_targets("0", "99999999999.999", 1, 200, &list, replay_pm_target_cb, sptr) <= 0
+  /* The caller's own PM pairs (the pair index, W5 Task 11), newest first.
+   * Of those whose other party the TARGETS derivation names @a nick, the
+   * most recently active wins: a guest nick is reused by different people
+   * over time.  Only the newest REPLAY_PM_TARGETS_MAX are looked at: each
+   * costs a page read (replay_pm_display_nick) on the main loop, and a
+   * CHATHISTORY for a nick nobody holds reaches here; a conversation older
+   * than that many others is "not found", as on a nick with no rows.
+   * (This used to walk every target on the server in key order, keeping
+   * the first 200 of the caller's: on a busy server the newest could lie
+   * past them.  No index names a pair by the nick its rows carry, so there
+   * is no direct lookup; the walk itself is one point read per pair.) */
+  history_pm_identity(sptr, identity, sizeof(identity));
+  if (history_identity_pm_targets(identity, 0, UINT64_MAX, /*include_newer=*/1,
+                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0
       || !list)
     return 0;
   for (t = list; t; t = t->next) {
     char name[NICKLEN + 1];
-    if (IsChannelName(t->target) || !strchr(t->target, ':'))
-      continue;
     if (!is_pm_target_for_client(t->target, sptr))
       continue;
-    if (best_ts && strcmp(t->last_timestamp, best_ts) <= 0)
-      continue;   /* older than the best match so far */
     if (replay_pm_display_nick(sptr, t->target, name, sizeof(name))
         && ircd_strcmp(name, nick) == 0) {
       ircd_strncpy(out, t->target, outsz);
-      best_ts = t->last_timestamp;
       found = 1;
+      break;   /* newest first: the first match is the most recent */
     }
   }
   history_free_targets(list);
   return found;
 }
 
+struct PmNickEntry {
+  char name[NICKLEN + 1];
+  char pair[CHANNELLEN + 1];
+};
+
+struct PmNickMap {
+  int n;
+  struct PmNickEntry *e;
+};
+
+struct PmNickMap *replay_pm_nick_map(struct Client *sptr)
+{
+  struct PmNickMap *map = (struct PmNickMap *)MyCalloc(1, sizeof(*map));
+  struct HistoryTarget *list = NULL, *t;
+  char identity[S2S_SESSID_BUFSIZE];
+  int max = 0, i;
+
+  /* replay_pm_pair_for_nick's walk, every name kept: the newest pair per
+   * name (ircd_strcmp), so a find answers what that function would. */
+  history_pm_identity(sptr, identity, sizeof(identity));
+  if (history_identity_pm_targets(identity, 0, UINT64_MAX, /*include_newer=*/1,
+                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0
+      || !list)
+    return map;
+  for (t = list; t; t = t->next)
+    max++;
+  map->e = (struct PmNickEntry *)MyCalloc((size_t)max, sizeof(*map->e));
+  for (t = list; t; t = t->next) {
+    char name[NICKLEN + 1];
+    if (!is_pm_target_for_client(t->target, sptr))
+      continue;
+    if (!replay_pm_display_nick(sptr, t->target, name, sizeof(name)))
+      continue;
+    for (i = 0; i < map->n; i++)
+      if (ircd_strcmp(map->e[i].name, name) == 0)
+        break;
+    if (i < map->n)
+      continue;   /* an older pair with a name already taken */
+    ircd_strncpy(map->e[map->n].name, name, sizeof(map->e[0].name));
+    ircd_strncpy(map->e[map->n].pair, t->target, sizeof(map->e[0].pair));
+    map->n++;
+  }
+  history_free_targets(list);
+  return map;
+}
+
+int replay_pm_nick_map_find(const struct PmNickMap *map, const char *nick,
+                            char *out, size_t outsz)
+{
+  int i;
+
+  if (!map || !nick || !*nick || !out || outsz == 0)
+    return 0;
+  for (i = 0; i < map->n; i++)
+    if (ircd_strcmp(map->e[i].name, nick) == 0) {
+      ircd_strncpy(out, map->e[i].pair, outsz);
+      return 1;
+    }
+  return 0;
+}
+
+void replay_pm_nick_map_free(struct PmNickMap *map)
+{
+  if (!map)
+    return;
+  if (map->e)
+    MyFree(map->e);
+  MyFree(map);
+}
+
 /** Lazily emit the outer evilnet.github.io/bouncer-replay batch on first
  * inner-batch open.  Only relevant when wants_outer_batch is set.
  * Suppressed for empty replays because no inner batch ever opens.
+ * The rule wants_outer_batch was set by is checked again here: a
+ * federated first page can arrive after the client dropped the vendor
+ * cap.  A replay whose first inner batch goes out unwrapped stays
+ * unwrapped, so no wrapper ever holds only its tail.
  */
 static void replay_emit_outer_batch_if_needed(struct Client *sptr,
                                                struct ReplayState *rs)
 {
   if (!rs->wants_outer_batch || rs->outer_batch_open)
     return;
-  if (!CapRecipientHas(sptr, CAP_BATCH))
+  if (!rs->framed)
     return;
+  if (!CapRecipientHas(sptr, CAP_EVILNET_PERSISTENCE)
+      && !feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS)) {
+    rs->wants_outer_batch = 0;
+    return;
+  }
   generate_batch_id(rs->outer_batch_id, sizeof(rs->outer_batch_id), sptr);
   sendcmdto_one(&me, CMD_BATCH_CMD, sptr, "+%s evilnet.github.io/bouncer-replay",
                 rs->outer_batch_id);
@@ -489,7 +597,8 @@ static void replay_open_batch(struct Client *sptr, struct ReplayState *rs)
     outer_tag = outer_buf;
   }
 
-  if (CapRecipientHas(sptr, CAP_BATCH)) {
+  rs->batch_framed = rs->framed;   /* the replay's decision, made at its start */
+  if (rs->batch_framed) {
     /* Assemble the tag list so it never ends in ';' -- a truncated inner
      * page used to open as "@batch=<outer>; :srv BATCH ..." (an empty
      * trailing tag, illegal per message-tags; audit 2026-09-06 #13). */
@@ -497,7 +606,7 @@ static void replay_open_batch(struct Client *sptr, struct ReplayState *rs)
     int tl = 0;
     int want_label = !rs->label_used && rs->label[0] &&
         feature_bool(FEAT_CAP_labeled_response) &&
-        CapRecipientHas(sptr, CAP_LABELEDRESP);
+        LabeledResponseInUse(sptr);
     tagbuf[0] = '\0';
     if (outer_tag[0])
       tl += ircd_snprintf(0, tagbuf + tl, sizeof(tagbuf) - tl, "%s%s", tl ? ";" : "", outer_tag);
@@ -528,7 +637,7 @@ static void replay_open_batch(struct Client *sptr, struct ReplayState *rs)
 /** Close the current chathistory batch. */
 static void replay_close_batch(struct Client *sptr, struct ReplayState *rs)
 {
-  if (rs->batch_open && CapRecipientHas(sptr, CAP_BATCH)) {
+  if (rs->batch_open && rs->batch_framed) {
     if (rs->outer_batch_open)
       sendrawto_one(sptr, "@batch=%s :%s " MSG_BATCH_CMD " -%s",
                     rs->outer_batch_id, cli_name(&me), rs->batch_id);
@@ -543,8 +652,8 @@ static void replay_close_outer_batch(struct Client *sptr, struct ReplayState *rs
 {
   if (!rs->outer_batch_open)
     return;
-  if (CapRecipientHas(sptr, CAP_BATCH))
-    sendcmdto_one(&me, CMD_BATCH_CMD, sptr, "-%s", rs->outer_batch_id);
+  /* Opened, so closed -- whatever the client's batch is now. */
+  sendcmdto_one(&me, CMD_BATCH_CMD, sptr, "-%s", rs->outer_batch_id);
   rs->outer_batch_open = 0;
 }
 
@@ -558,13 +667,16 @@ static int replay_send_messages(struct Client *sptr, struct ReplayState *rs)
   const char *cmd;
   const char *batchid;
 
-  batchid = CapRecipientHas(sptr, CAP_BATCH) ? rs->batch_id : NULL;
+  /* The page's own decisions (replay_open_batch, the page's reader), not
+   * the client's capabilities now: a page is sent as it was opened. */
+  batchid = rs->batch_framed ? rs->batch_id : NULL;
 
   while (rs->current) {
     struct HistoryMessage *msg = rs->current;
 
-    /* Filter events based on event-playback capability */
-    if (!should_send_message_type(sptr, msg->type)) {
+    /* Only the row types the page was read with (event-playback and the
+     * other per-type capabilities, as they were then). */
+    if (!history_type_wanted(rs->type_mask, msg->type)) {
       rs->current = msg->next;
       continue;
     }
@@ -620,7 +732,7 @@ static int replay_send_messages(struct Client *sptr, struct ReplayState *rs)
     } else {
       const char *per_msg_target = rs->target;
 
-      cmd = (msg->type <= HISTORY_MULTILINE) ? msg_type_cmd[msg->type] : "PRIVMSG";
+      cmd = history_type_valid(msg->type) ? msg_type_cmd[msg->type] : "PRIVMSG";
 
       /* For PM batches the wire target follows the row's DIRECTION, in
        * today's nicks: the replaying client's own rows go to the other
@@ -648,9 +760,15 @@ static int replay_send_messages(struct Client *sptr, struct ReplayState *rs)
   return 1;  /* Batch completed */
 }
 
+/** The number of the next federated catch-up leg (W5 Push F, I-2): never
+ * reused, so a leg that comes back after its catch-up was cancelled, or a
+ * new one started, finds nobody waiting for it. */
+static unsigned long replay_leg_counter;
+
 /** Advance to the next channel in a bouncer replay.
  * Queries history for each channel, skipping channels with no missed messages.
- * @return 1 if a new batch was started, 0 if channels exhausted.
+ * @return 1 if a new batch was started, 0 if channels exhausted, -1 when a
+ * channel's leg was federated (rs->leg_pending; replay_leg_done resumes).
  */
 static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 {
@@ -689,19 +807,36 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
      * veto inside the walk, context attached, redacted originals
      * dropped.  A bare walk here replayed redacted content and let a
      * JOIN/PART run empty the page (audit 2026-09-06, wave 1). */
+    /* A store's leg is checked against its receive windows and the
+     * storage peers' absences as an on-demand LATEST page is (W5 Push F,
+     * I-2): a channel this server had no member in while the session was
+     * away, so was routed none of its traffic, is federated -- the leg
+     * waits for its page (replay_leg_done), and the next channel waits
+     * behind it, so the order and batching stay as they were.  A leg that
+     * cannot be federated while a peer may hold the rest is partial: no
+     * draft/chathistory-end. */
     {
-      int complete = 1;
-      count = chathistory_page_since(sptr, channame, rs->replay_limit,
-                                     chan_since, rs->since_msgid,
-                                     &messages, &complete);
+      int flags = 0;
+      unsigned long seq = ++replay_leg_counter;
+
+      count = chathistory_replay_channel_leg(sptr, channame, rs->replay_limit,
+                                             chan_since, rs->since_msgid, seq,
+                                             &messages, &flags);
+      if (count == REPLAY_LEG_PENDING) {
+        rs->leg_pending = 1;
+        rs->leg_seq = seq;
+        return -1;
+      }
       if (count <= 0 || !messages)
         continue;
-      rs->is_last_page = complete;
+      rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
+      rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
     }
 
-    /* Set up new batch */
+    /* Set up new batch, with the type mask the leg was just read with */
     rs->messages = messages;
     rs->current = messages;
+    rs->type_mask = chathistory_type_mask(sptr);
     ircd_strncpy(rs->target, channame, sizeof(rs->target));
     rs->other_nick[0] = '\0';
     rs->is_pm = 0;
@@ -740,6 +875,7 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
       if (count <= 0 || !messages)
         continue;
       rs->is_last_page = complete;
+      rs->is_partial = 0;   /* a channel leg before it may have set it */
     }
 
     /* Set up new batch.  Storage key is "lowerNick:higherNick" — the
@@ -749,6 +885,7 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
      * be populated BEFORE this call — replay_set_target_from_storage
      * derives the display nick from the message stream. */
     rs->messages = messages;
+    rs->type_mask = chathistory_type_mask(sptr);   /* read just now */
     rs->current = messages;
     if (!replay_set_target_from_storage(sptr, rs, tgt->target)) {
       /* Nobody to name the page after (the other half is a session id
@@ -849,6 +986,11 @@ void replay_continue(struct Client *sptr)
     return;
   }
 
+  /* A federated channel leg is out (W5 Push F, I-2): replay_leg_done
+   * resumes. */
+  if (rs->leg_pending)
+    return;
+
   /* If we have messages queued, keep sending.  A page resumed after a
    * suspension has rows but its batch was closed: reopen it. */
   if (rs->current) {
@@ -877,7 +1019,11 @@ void replay_continue(struct Client *sptr)
   /* Multi-channel bouncer replay — advance to next target */
   for (;;) {
     if (rs->phase == REPLAY_PHASE_CHANNELS) {
-      if (replay_next_channel(sptr, rs)) {
+      int next = replay_next_channel(sptr, rs);
+
+      if (next < 0)
+        return;   /* a federated leg is out: replay_leg_done resumes */
+      if (next) {
         /* New batch opened — send messages */
         if (!replay_send_messages(sptr, rs))
           return;  /* Paused for sendQ */
@@ -894,18 +1040,21 @@ void replay_continue(struct Client *sptr)
 
       /* Channels exhausted — move to PMs */
       if (feature_bool(FEAT_CHATHISTORY_PRIVATE) && IsAccount(sptr)) {
-        char now_timestamp[HISTORY_TIMESTAMP_LEN];
-        ircd_snprintf(0, now_timestamp, sizeof(now_timestamp), "%lu.000",
-                      (unsigned long)CurrentTime);
+        char identity[S2S_SESSID_BUFSIZE];
+        uint64_t since_ms = history_parse_ms(rs->since_timestamp);
         /* Auto-replay wants the plain in-window view: no veto rows
-         * (this is a local availability sweep, not #565 matching).
-         * The filter keeps only THIS session's pair keys inside the
-         * walk: the targets CF is in key order with channels first, so
-         * an unfiltered 50-row window never reached the PMs on a busy
-         * server (audit 2026-09-06, wave 1). */
-        history_query_targets(rs->since_timestamp, now_timestamp,
-                              /*include_newer=*/0, REPLAY_PM_TARGETS_MAX,
-                              &rs->pm_targets, replay_pm_target_cb, sptr);
+         * (this is a local availability sweep, not #565 matching), the
+         * session's own pairs active since it left -- since itself
+         * included -- through the end of the current second, newest
+         * first: the pair index (W5 Task 11) gives exactly this
+         * identity's pairs, so the cap keeps the newest 200 rather than
+         * the first 200 in key order. */
+        history_pm_identity(sptr, identity, sizeof(identity));
+        if (history_identity_pm_targets(identity, since_ms ? since_ms - 1 : 0,
+                                        ((uint64_t)CurrentTime + 1) * 1000ULL,
+                                        /*include_newer=*/0, REPLAY_PM_TARGETS_MAX,
+                                        &rs->pm_targets, NULL, NULL) < 0)
+          rs->pm_targets = NULL;
         rs->pm_cursor = rs->pm_targets;
         rs->phase = REPLAY_PHASE_PMS;
       } else {
@@ -954,11 +1103,20 @@ void replay_continue(struct Client *sptr)
  * an explicit "a:b" request keeps the derived other party. */
 static void replay_name_after_request(struct ReplayState *rs, const char *requested)
 {
+  struct Client *live;
+
   if (!requested || !*requested || !rs->is_pm
       || IsChannelName(requested) || strchr(requested, ':'))
     return;
+  /* The batch is named as the request named it.  The caller's own rows
+   * go to the nick as its holder spells it now, not as the request
+   * happened to be typed ("FOO" for foo): nicks compare without case,
+   * so only the letter case can differ.  With nobody on the nick, as
+   * typed. */
+  live = FindUser(requested);
   ircd_strncpy(rs->target, requested, sizeof(rs->target));
-  ircd_strncpy(rs->other_nick, requested, sizeof(rs->other_nick));
+  ircd_strncpy(rs->other_nick, live ? cli_name(live) : requested,
+               sizeof(rs->other_nick));
 }
 
 /** Start async replay of a single chathistory batch.
@@ -967,7 +1125,7 @@ static void replay_name_after_request(struct ReplayState *rs, const char *reques
 void replay_start_batch(struct Client *sptr, const char *target,
                          struct HistoryMessage *messages, int count,
                          int ops_override, const char *label, int complete,
-                         const char *requested)
+                         const char *requested, unsigned int type_mask)
 {
   struct ReplayState *rs;
   /* Translate `target` (may be a PM storage key "nick1:nick2") to the
@@ -989,18 +1147,23 @@ void replay_start_batch(struct Client *sptr, const char *target,
    * state, and replay_cancel reinstalls it when this on-demand page is
    * done.  The user's own query is served first; nothing is dropped.
    * Anything else in the slot (another on-demand page) is cancelled as
-   * before. */
+   * before -- and a catch-up THAT page had suspended, which replay_cancel
+   * reinstalls, is suspended behind this one in turn (it used to be
+   * overwritten below and leaked, its remaining channels never sent;
+   * reachable once a catch-up leg can wait on a peer: W5 Push F, I-2). */
   if (cli_replay(sptr)) {
     struct ReplayState *old = cli_replay(sptr);
-    if (old->phase == REPLAY_PHASE_CHANNELS || old->phase == REPLAY_PHASE_PMS) {
+    if (old->phase != REPLAY_PHASE_CHANNELS && old->phase != REPLAY_PHASE_PMS) {
+      replay_cancel(sptr);
+      old = cli_replay(sptr);
+    }
+    if (old && (old->phase == REPLAY_PHASE_CHANNELS || old->phase == REPLAY_PHASE_PMS)) {
       if (old->batch_open && !IsDead(sptr))
         replay_close_batch(sptr, old);
       if (old->outer_batch_open && !IsDead(sptr))
         replay_close_outer_batch(sptr, old);
       cli_replay(sptr) = NULL;
       suspended = old;
-    } else {
-      replay_cancel(sptr);
     }
   }
 
@@ -1023,7 +1186,7 @@ void replay_start_batch(struct Client *sptr, const char *target,
 
     if (CapRecipientHas(sptr, CAP_BATCH)) {
       int want_label = label && label[0] && feature_bool(FEAT_CAP_labeled_response)
-                       && CapRecipientHas(sptr, CAP_LABELEDRESP);
+                       && LabeledResponseInUse(sptr);
       tagbuf[0] = '\0';
       if (complete)
         tl += ircd_snprintf(0, tagbuf + tl, sizeof(tagbuf) - tl, "%sdraft/chathistory-end", tl ? ";" : "");
@@ -1052,9 +1215,11 @@ void replay_start_batch(struct Client *sptr, const char *target,
   }
 
   rs = MyCalloc(1, sizeof(struct ReplayState));
+  rs->framed = CapRecipientHas(sptr, CAP_BATCH) ? 1 : 0;
   rs->resume = suspended;
   rs->messages = messages;
   rs->current = messages;
+  rs->type_mask = type_mask;   /* what the page was read with */
   replay_set_target_from_storage(sptr, rs, target);
   replay_name_after_request(rs, requested);
   rs->ops_override = ops_override;
@@ -1133,16 +1298,18 @@ void replay_start_bouncer_at(struct Client *sptr, const char *since_timestamp,
 
   rs = MyCalloc(1, sizeof(struct ReplayState));
   rs->phase = REPLAY_PHASE_CHANNELS;
-  /* Bouncer replay wraps in the evilnet.github.io/bouncer-replay outer
-   * batch when the client has negotiated draft/persistence + batch.
-   * The outer batch is emitted lazily on the first inner batch open so
-   * empty replays don't ship an empty wrapper. */
-  /* Cap gate is `batch` only.  Unknown batch types (including
-   * vendor-scoped ones like evilnet.github.io/bouncer-replay) are
-   * tolerated by the batch spec; clients that understand the type
-   * use it for grouping semantics, others process inner messages
-   * normally. */
-  rs->wants_outer_batch = CapRecipientHas(sptr, CAP_BATCH);
+  /* The inner chathistory batches need `batch` alone.  The outer
+   * evilnet.github.io/bouncer-replay batch around them is unprompted
+   * output of an extra with a vendor batch type, so it follows the
+   * restore batch's rule (persistence_restore_batch_type()): for a
+   * connection that negotiated evilnet.github.io/persistence, and for any
+   * other only while PERSISTENCE_DRAFT_EXTRAS keeps the old behaviour.
+   * It is emitted lazily on the first inner batch open so empty replays
+   * don't ship an empty wrapper. */
+  rs->framed = CapRecipientHas(sptr, CAP_BATCH) ? 1 : 0;
+  rs->wants_outer_batch = rs->framed
+      && (CapRecipientHas(sptr, CAP_EVILNET_PERSISTENCE)
+          || feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS));
   rs->replay_limit = (limit > 0) ? limit : feature_int(FEAT_BOUNCER_AUTO_REPLAY_LIMIT);
   if (rs->replay_limit <= 0)
     rs->replay_limit = 100;
@@ -1185,6 +1352,13 @@ void replay_start_catchup(struct Client *sptr, time_t since_time, int limit)
 {
   const char *cursor = cli_attach_cursor(sptr);
 
+  /* The catch-up is not the answer of the line that starts it, and its
+   * pages may pause on the sendQ and outlive that line: a labeled batch
+   * still open on the answer (a deferred one included, which would count
+   * and hold the replay's lines) ends here, before the first replay line.
+   * Every caller ends it already; this keeps a new one from forgetting. */
+  labeled_batch_end(sptr);
+
   if (cursor[0]) {
     char ts[HISTORY_TIMESTAMP_LEN];
 
@@ -1198,9 +1372,88 @@ void replay_start_catchup(struct Client *sptr, time_t since_time, int limit)
   replay_start_bouncer(sptr, since_time, limit);
 }
 
+void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
+                     struct HistoryMessage *msgs, int count, int flags,
+                     unsigned int type_mask)
+{
+  struct ReplayState *rs = NULL;
+
+  /* The catch-up waiting for this leg: the active state, or one suspended
+   * behind an on-demand page (replay_start_batch keeps it in ->resume). */
+  if (sptr && MyConnect(sptr) && !IsDead(sptr))
+    for (rs = cli_replay(sptr); rs; rs = rs->resume)
+      if (rs->leg_pending && rs->leg_seq == seq)
+        break;
+  if (!rs) {
+    if (msgs)
+      history_free_messages(msgs);
+    return;
+  }
+  rs->leg_pending = 0;
+  if (count > 0 && msgs) {
+    /* The leg's page, as replay_next_channel sets up a local one; its batch
+     * opens when it is sent (replay_continue opens one for a page that has
+     * rows and no open batch). */
+    rs->messages = msgs;
+    rs->current = msgs;
+    rs->type_mask = type_mask;   /* the leg's request's, not today's */
+    ircd_strncpy(rs->target, target, sizeof(rs->target));
+    rs->other_nick[0] = '\0';
+    rs->is_pm = 0;
+    rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
+    rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
+    rs->chan_count++;
+  } else if (msgs)
+    history_free_messages(msgs);
+  /* Suspended: it goes on when the on-demand page is done (replay_cancel
+   * reinstalls it). */
+  if (rs == cli_replay(sptr)) {
+    update_write(sptr);
+    replay_continue(sptr);
+  }
+}
+
 /** Cancel and clean up any in-progress replay.
  * Called on disconnect, new CHATHISTORY, new replay, etc.
  */
+void replay_forget(struct Client *sptr)
+{
+  int i;
+
+  while (cli_replay(sptr)) {
+    struct ReplayState *rs = cli_replay(sptr);
+
+    cli_replay(sptr) = rs->resume;
+    if (rs->messages)
+      history_free_messages(rs->messages);
+    if (rs->chan_names) {
+      for (i = 0; i < rs->num_channels; i++)
+        MyFree(rs->chan_names[i]);
+      MyFree(rs->chan_names);
+    }
+    if (rs->pm_targets)
+      history_free_targets(rs->pm_targets);
+    MyFree(rs);
+  }
+}
+
+void replay_batch_drop(struct Client *sptr)
+{
+  struct ReplayState *rs;
+
+  for (rs = cli_replay(sptr); rs; rs = rs->resume) {
+    if (rs->batch_open && rs->batch_framed) {
+      replay_close_batch(sptr, rs);   /* tagged with the outer, if open */
+      rs->batch_open = 1;             /* the page goes on, unframed */
+    }
+    rs->batch_framed = 0;
+    if (rs->outer_batch_open)
+      replay_close_outer_batch(sptr, rs);
+    rs->framed = 0;
+    rs->wants_outer_batch = 0;
+  }
+}
+
 void replay_cancel(struct Client *sptr)
 {
   struct ReplayState *rs = cli_replay(sptr);

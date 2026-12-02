@@ -87,6 +87,7 @@
 #include "handlers.h"
 #include "hash.h"
 #include "ircd.h"
+#include "random.h"
 #include "ircd_alloc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
@@ -119,9 +120,105 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
 struct oper_verify_ctx {
   int fd;                         /**< Client file descriptor */
   unsigned int cookie;            /**< Unique cookie to verify client identity */
-  char name[NICKLEN + 1];         /**< Oper name for logging */
-  struct ConfItem *aconf;         /**< Oper config block */
+  char *name;                     /**< The Operator block's name */
+  char *passwd;                   /**< The password (hash) it was checked
+                                       against.  No pointer to the block
+                                       itself: a rehash during the check
+                                       frees or replaces it. */
+  char label[64];                 /**< The OPER line's label ("" = none) */
 };
+
+/** Free an OPER check's context. */
+static void oper_ctx_free(struct oper_verify_ctx *ctx)
+{
+  MyFree(ctx->name);
+  MyFree(ctx->passwd);
+  MyFree(ctx);
+}
+
+/** The Operator block an OPER whose password check has finished is judged
+ * by: the one the configuration in force NOW gives the client for \a name
+ * (find_conf_exact(): name, and user@host or IP), still with the password
+ * the check was made against and the client's SSL fingerprint.  A rehash
+ * during the check may have removed the block, narrowed its hosts or
+ * changed its password: then there is none.  Its class and privileges are
+ * the live block's.
+ * @param[in] sptr The client.
+ * @param[in] name The block's name, as the OPER gave it.
+ * @param[in] passwd The password (hash) that was verified.
+ * @param[out] why Why there is none (for the failure notice).
+ * @return The live block, or NULL.
+ */
+static struct ConfItem *oper_live_block(struct Client *sptr, const char *name,
+                                        const char *passwd, const char **why)
+{
+  struct ConfItem *aconf = find_conf_exact(name, sptr, CONF_OPERATOR);
+
+  if (!aconf || IsIllegal(aconf)) {
+    *why = "no operator block";
+    return NULL;
+  }
+  if (!aconf->passwd || strcmp(aconf->passwd, passwd)) {
+    *why = "password mis-match";
+    return NULL;
+  }
+  if (!verify_sslclifp(sptr, aconf)) {
+    *why = "SSL fingerprint mismatch";
+    return NULL;
+  }
+  return aconf;
+}
+
+/** The reply a refusal by oper_live_block() gets: what the synchronous
+ * path (can_oper()) answers for the same reason -- ERR_SSLCLIFP for a
+ * fingerprint, ERR_PASSWDMISMATCH for a password, ERR_NOOPERHOST for no
+ * block.
+ * @param[in] why The reason oper_live_block() gave.
+ * @return The numeric.
+ */
+static int oper_live_reply(const char *why)
+{
+  if (!strcmp(why, "SSL fingerprint mismatch"))
+    return ERR_SSLCLIFP;
+  if (!strcmp(why, "password mis-match"))
+    return ERR_PASSWDMISMATCH;
+  return ERR_NOOPERHOST;
+}
+
+/** labeled-response for the asynchronous answer: the OPER line was not
+ * ACKed (its label was kept in the context); its answer -- several lines
+ * on success, one on failure -- goes out under that label, in a
+ * labeled-response batch, as a synchronous OPER's would.  The connection's
+ * own label state (a later line's) is put back afterwards.  Nothing is
+ * labelled once labeled-response is no longer in use. */
+struct oper_label_state {
+  char label[64];
+  unsigned char responded;
+  struct BatchSave batches;   /* the connection's open batches, set aside */
+  int batch;
+};
+
+static void oper_answer_begin(struct Client *sptr, const char *label,
+                              struct oper_label_state *st)
+{
+  memcpy(st->label, cli_label(sptr), sizeof(st->label));
+  st->responded = cli_label_responded(sptr);
+  batch_save(sptr, &st->batches);   /* this answer is not the current line's */
+  ircd_strncpy(cli_label(sptr), label, sizeof(st->label));
+  cli_label_responded(sptr) = 0;
+  st->batch = label[0] ? labeled_batch_start(sptr) : 0;
+}
+
+static void oper_answer_end(struct Client *sptr, struct oper_label_state *st)
+{
+  if (st->batch)
+    labeled_batch_end(sptr);
+  else if (cli_label(sptr)[0] && !cli_label_responded(sptr))
+    send_labeled_ack(sptr);
+  batch_restore(sptr, &st->batches);   /* ends anything the answer left open */
+  memcpy(cli_label(sptr), st->label, sizeof(st->label));
+  cli_label_responded(sptr) = st->responded;
+}
 
 /**
  * Callback invoked when async OPER password verification completes.
@@ -131,40 +228,70 @@ static void oper_password_verified(int result, void *arg)
 {
   struct oper_verify_ctx *ctx = arg;
   struct Client *sptr;
+  struct oper_label_state st;
+  struct ConfItem *aconf = NULL;
+  const char *why = "";
 
   /* Look up client by fd */
   if (ctx->fd < 0 || ctx->fd >= MAXCONNECTIONS) {
-    MyFree(ctx);
+    oper_ctx_free(ctx);
     return;
   }
 
   sptr = LocalClientArray[ctx->fd];
 
-  /* Verify client still exists and matches our cookie */
-  if (!sptr || IsDead(sptr) || !IsOperPending(sptr)) {
+  /* Verify client still exists and matches our cookie: the fd alone may
+   * have been reused by another client since, with an OPER of its own
+   * pending -- it must not receive this check's result. */
+  if (!sptr || IsDead(sptr) || !IsOperPending(sptr)
+      || !ctx->cookie || cli_opercookie(sptr) != ctx->cookie) {
     Debug((DEBUG_DEBUG, "oper_password_verified: client gone or not pending "
            "(fd %d)", ctx->fd));
-    MyFree(ctx);
+    oper_ctx_free(ctx);
     return;
   }
 
-  /* Clear pending flag */
+  /* Clear pending flag; the lines the client sent after its OPER waited
+   * for this answer (s_bsd.c input_awaits_answer()), and are parsed at the
+   * next timer pass, after it. */
   ClearOperPending(sptr);
+  cli_opercookie(sptr) = 0;
+  client_input_resume(sptr);
 
-  if (result == CRYPT_VERIFY_MATCH) {
-    /* Password matched - complete OPER */
+  oper_answer_begin(sptr, ctx->label, &st);
+  if (result == CRYPT_VERIFY_MATCH && IsAnOper(sptr)) {
+    /* It became an oper while its password was being checked: X3's
+     * auto-oper landed, or another connection of its session opered.  An
+     * oper's own OPER is answered and changes nothing (mo_oper()); the
+     * grant run here regardless took its +o for a local block's +O with no
+     * -o announced, and, for a device, sent privilege lines that emptied
+     * or replaced the list its session already held on other servers. */
+    send_reply(sptr, RPL_YOUREOPER);
+  } else if (result == CRYPT_VERIFY_MATCH
+      && !(aconf = oper_live_block(sptr, ctx->name, ctx->passwd, &why))) {
+    /* The password matched the block as it was; the configuration in force
+     * now has no such block for this client: a rehash during the check, or
+     * the block's class filled up meanwhile, or the client's host changed. */
+    send_reply(sptr, oper_live_reply(why));
+    sendto_opmask_butone_global(&me, SNO_OLDREALOP,
+        "Failed OPER attempt by %s (%s@%s) (%s when the password check "
+        "finished)", cli_name(sptr), cli_user(sptr)->username,
+        cli_user(sptr)->realhost, why);
+  } else if (result == CRYPT_VERIFY_MATCH) {
+    /* Password matched - complete OPER, under the live block */
     if (MyUser(sptr)) {
-      int attach_result = attach_conf(sptr, ctx->aconf);
+      int attach_result = attach_conf(sptr, aconf);
       if ((ACR_OK != attach_result) && (ACR_ALREADY_AUTHORIZED != attach_result)) {
         send_reply(sptr, ERR_NOOPERHOST);
         sendto_opmask_butone_global(&me, SNO_OLDREALOP,
             "Failed OPER attempt by %s (%s@%s) (attach failed after async)",
             cli_name(sptr), cli_user(sptr)->username, cli_user(sptr)->realhost);
-        MyFree(ctx);
+        oper_answer_end(sptr, &st);
+        oper_ctx_free(ctx);
         return;
       }
     }
-    do_oper(sptr, sptr, ctx->aconf, 0);
+    do_oper(sptr, sptr, aconf, 0);
     SetOperedLocal(sptr);
     ClearOperedRemote(sptr);
     Debug((DEBUG_INFO, "oper_password_verified: OPER success for %s",
@@ -178,8 +305,9 @@ static void oper_password_verified(int result, void *arg)
     Debug((DEBUG_INFO, "oper_password_verified: OPER failed for %s",
            cli_name(sptr)));
   }
+  oper_answer_end(sptr, &st);
 
-  MyFree(ctx);
+  oper_ctx_free(ctx);
 }
 
 /** Copy @a modes into @a buf (of @a size) without any 'b'.  b is the
@@ -208,6 +336,7 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
 {
   struct Flags old_mode = cli_flags(sptr);
   char*        modes;
+  char*        class_umode = NULL;  /* our own user's class modes, applied last */
   char*        parv[2];
   char*        join[3];
   char         chan[CHANNELLEN + 1];
@@ -220,8 +349,25 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
   parv[1] = NULL;
 
   SetOper(sptr);
+  /* A device (alias).  The other fork servers keep its privilege list on
+   * their copy of it, and the primary's server hands that copy's list to
+   * the session when the device's mode line makes it an oper (m_mode.c).
+   * PRIVS lines only add, so the copy is started from nothing first: what
+   * an earlier grant left on it is no part of this one.  (A local grant,
+   * +O, changes no mode another server sees; after one whose mode letters
+   * were already set no line followed its PRIVS at all, and its list
+   * stayed on the copies -- a later /OPER then gave the session both
+   * blocks' privileges.)  Only the servers that know devices are told. */
+  if (MyUser(sptr) && IsBouncerAlias(sptr))
+    sendcmdto_serv_butone_v3(&me, CMD_PRIVS, NULL, "%C PRIV_NONE", sptr);
+
   client_set_privs(sptr, aconf);
   ClearOper(sptr);
+
+  /* ... and a LOCAL grant (+O) of a device stays on this server: the list
+   * client_set_privs() just announced is taken back from the copies. */
+  if (MyUser(sptr) && IsBouncerAlias(sptr) && !HasPriv(sptr, PRIV_PROPAGATE))
+    sendcmdto_serv_butone_v3(&me, CMD_PRIVS, NULL, "%C PRIV_NONE", sptr);
 
   snomask = ConfSnoMask(aconf) & SNO_ALL;
   snomask |= aconf->snomask & SNO_ALL;
@@ -258,7 +404,16 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
       MyFree(cli_user(sptr)->opername);
     DupString(cli_user(sptr)->opername, aconf->name);
 
-    send_umode_out(sptr, sptr, &old_mode, HasPriv(sptr, PRIV_PROPAGATE));
+    if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
+      /* A device.  A primary on another server gets the device's line
+       * now, ahead of the session sync and its notice mask; the device's
+       * socket is told; the rest of the network is told after the sync,
+       * under the primary's numeric (send_umode_out_device_oper()). */
+      send_umode_out_device_toward_primary(sptr, cli_user(sptr)->alias_primary,
+                                           &old_mode);
+      send_umode(sptr, sptr, &old_mode, ALL_UMODES);
+    } else
+      send_umode_out(sptr, sptr, &old_mode, HasPriv(sptr, PRIV_PROPAGATE));
   } else {
     client_send_privs(&me, sptr, sptr);
 
@@ -280,23 +435,14 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
     /* Nothing left but signs: no mode change to apply. */
     modes = umode_buf[strspn(umode_buf, "+-")] ? umode_buf : NULL;
   }
-  if (modes) {
-    if (MyUser(sptr)) {
-      char *umodev[] = { NULL, NULL, NULL, NULL };
-      umodev[1] = cli_name(sptr);
-      umodev[2] = modes;
-      old_mode = cli_flags(sptr);
-      set_user_mode(sptr, sptr, 3, umodev, ALLOWMODES_ANY);
-      send_umode(NULL, sptr, &old_mode, HasPriv(sptr, PRIV_PROPAGATE));
-      if ((cli_snomask(sptr) != feature_int(FEAT_SNOMASK_OPERDEFAULT)) &&
-          HasFlag(sptr, FLAG_SERVNOTICE))
-        send_reply(sptr, RPL_SNOMASK, cli_snomask(sptr), cli_snomask(sptr));
-    } else {
-      if (snomask)
-        sendcmdto_one(&me, CMD_MODE, sptr, "%s %s+s +%d", cli_name(sptr), modes, snomask);
-      else
-        sendcmdto_one(&me, CMD_MODE, sptr, "%s %s", cli_name(sptr), modes);
-    }
+  /* Our own user's class modes are applied at the end, once its session is
+   * an oper as a whole (below). */
+  class_umode = MyUser(sptr) ? modes : NULL;
+  if (modes && !MyUser(sptr)) {
+    if (snomask)
+      sendcmdto_one(&me, CMD_MODE, sptr, "%s %s+s +%d", cli_name(sptr), modes, snomask);
+    else
+      sendcmdto_one(&me, CMD_MODE, sptr, "%s %s", cli_name(sptr), modes);
   }
 
   /* Record the oper grant on the session record so the state survives
@@ -308,12 +454,16 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
    * live flag on remote primaries — BS O is for the session record.
    *
    * Use bounce_mark_dirty (not a manual hs_dirty=1) so the periodic
-   * persist timer actually arms.  Without the timer arming, the
-   * record on disk holds the pre-OPER state until either some other
-   * dirty event (JOIN/PART/KICK/MODE) triggers persist or a graceful
-   * shutdown (`/RESTART`, `/DIE`, SIGTERM) runs bounce_db_shutdown.
-   * Abrupt termination (SIGKILL, container kill, OOM) between /OPER
-   * and the next dirty event would lose the grant. */
+   * persist timer actually arms: the record is written at its next tick
+   * (BOUNCER_PERSIST_INTERVAL), else only by the next dirty event or a
+   * graceful shutdown (`/RESTART`, `/DIE`, SIGTERM: bounce_db_shutdown).
+   * An abrupt termination (SIGKILL, container kill, OOM) brings a live
+   * session back only when its record carries the restart marker -- hold
+   * on, primary here, no device on another server (bounce_record_stamp())
+   * -- and as that record has it: with the grant once this tick has
+   * written it, without it before (fails closed).  A grant's clear (-o,
+   * -O, BS O) does not wait: it is written at once
+   * (bounce_session_persist_now()). */
   {
     struct BouncerSession *sess = bounce_get_session(sptr);
     if (sess) {
@@ -326,9 +476,49 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
   }
 
   /* Sync oper mode flags across all members of this client's bouncer
-   * session — handles /OPER on alias as well as on primary.  Must be
-   * after all mode and ConfUmode changes are applied. */
-  bounce_sync_session_umodes(sptr, NULL, sptr);
+   * session — handles /OPER on alias as well as on primary.  The
+   * class's usermode is applied after it (below).
+   *
+   * A device that opers: the sync gives its primary (our user, or our
+   * copy of another server's) the oper state, and the network is then
+   * told under the primary's numeric (send_umode_out_device_oper()). */
+  {
+    struct Client *primary = (MyUser(sptr) && IsBouncerAlias(sptr)
+                              && cli_user(sptr))
+                             ? cli_user(sptr)->alias_primary : NULL;
+    struct Flags primary_before;
+
+    if (primary)
+      primary_before = cli_flags(primary);
+
+    bounce_sync_session_umodes(sptr, NULL, sptr);
+
+    if (primary) {
+      send_umode_out_device_oper(sptr, primary, &primary_before);
+      /* The sync sent the session's notice mask before that announcement:
+       * a member on another server was no oper yet when it arrived. */
+      bounce_session_snomask_again(sptr);
+    }
+  }
+
+  /* The class's usermode, now that every member of the session is an oper.
+   * The mode command names the nick, which for a device is its primary:
+   * applied before the sync above, the user rules were judged on a primary
+   * that was no oper yet (oper-only modes refused), and the sync that
+   * follows a mode change of the primary copied that primary onto the
+   * device -- taking its +o, its privileges and the oper handler away
+   * again.  Nobody ended an oper, after a 381. */
+  if (class_umode) {
+    char *umodev[] = { NULL, NULL, NULL, NULL };
+    umodev[1] = cli_name(sptr);
+    umodev[2] = class_umode;
+    old_mode = cli_flags(sptr);
+    set_user_mode(sptr, sptr, 3, umodev, ALLOWMODES_ANY);
+    send_umode(NULL, sptr, &old_mode, HasPriv(sptr, PRIV_PROPAGATE));
+    if ((cli_snomask(sptr) != feature_int(FEAT_SNOMASK_OPERDEFAULT)) &&
+        HasFlag(sptr, FLAG_SERVNOTICE))
+      send_reply(sptr, RPL_SNOMASK, cli_snomask(sptr), cli_snomask(sptr));
+  }
 
   send_reply(sptr, RPL_YOUREOPER);
 
@@ -436,13 +626,21 @@ int can_oper(struct Client *cptr, struct Client *sptr, char *name,
 
     ctx = (struct oper_verify_ctx *)MyMalloc(sizeof(struct oper_verify_ctx));
     ctx->fd = cli_fd(sptr);
-    ctx->aconf = aconf;
-    ircd_strncpy(ctx->name, name, NICKLEN + 1);
+    DupString(ctx->passwd, aconf->passwd);
+    DupString(ctx->name, name);
+    ctx->cookie = (ircrandom() & 0x7fffffff) | 1;   /* never 0 */
+    ctx->label[0] = '\0';
 
     if (ircd_crypt_verify_async(password, aconf->passwd,
                                  oper_password_verified, ctx) == 0) {
-      /* Async verification started */
+      /* Async verification started.  The answer is this line's: keep
+       * its label for it, and send no ACK now. */
       SetOperPending(sptr);
+      cli_opercookie(sptr) = ctx->cookie;
+      if (cli_label(sptr)[0] && !cli_label_responded(sptr)) {
+        ircd_strncpy(ctx->label, cli_label(sptr), sizeof(ctx->label));
+        cli_label_responded(sptr) = 1;
+      }
       Debug((DEBUG_INFO, "can_oper: started async verification for %s",
              cli_name(sptr)));
       *_aconf = aconf;
@@ -450,7 +648,7 @@ int can_oper(struct Client *cptr, struct Client *sptr, char *name,
     }
 
     /* Async failed to start, fall back to sync */
-    MyFree(ctx);
+    oper_ctx_free(ctx);
     Debug((DEBUG_DEBUG, "can_oper: async failed, falling back to sync for %s",
            cli_name(sptr)));
   }
@@ -511,6 +709,22 @@ int m_oper(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       parv[1] = parv[2];
       parv[2] = parv[3];
     } else {
+      /* Not from a device (alias) of a bouncer session.  The other server
+       * answers with privileges for the DEVICE and a mode change by nick,
+       * which lands on the session's primary: the session ended +o with no
+       * privileges on every server (and the request itself goes out under
+       * a numeric no legacy server knows).  Until that path carries a
+       * session, the device is refused; the primary's own connection, or
+       * an /OPER on this server, works. */
+      if (IsBouncerAlias(sptr)) {
+        /* Two lines: one labeled-response batch, closed by parse_client()
+         * when the line is done. */
+        labeled_batch_start(sptr);
+        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :OPER on another server "
+                      "is not available from this connection of your "
+                      "session", sptr);
+        return send_reply(sptr, ERR_NOOPERHOST);
+      }
       sendcmdto_one(sptr, CMD_OPER, srv, "%C %s %s", srv, parv[2], parv[3]);
       SetOperedRemote(sptr);
       ClearOperedLocal(sptr);
@@ -534,7 +748,10 @@ int m_oper(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   {
     int result = can_oper(cptr, sptr, name, password, &aconf);
     if (result == -1) {
-      /* Sync verification succeeded */
+      /* Sync verification succeeded.  The answer is several lines (the
+       * MODE, 381, the snomask...): one labeled-response batch, closed
+       * by parse_client() when the line is done. */
+      labeled_batch_start(sptr);
       do_oper(cptr, sptr, aconf, 0);
       SetOperedLocal(sptr);
       ClearOperedRemote(sptr);
@@ -562,6 +779,13 @@ int ms_oper(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   if (!IsServer(sptr) && !IsOper(sptr)) {
     if (parc < 4)
+      return send_reply(sptr, ERR_NOOPERHOST);
+
+    /* A device (alias) of a bouncer session is refused here too, and not
+     * passed on: its own server refuses it now (m_oper), a server on an
+     * older build still sends it, and opering it leaves the session +o
+     * with no privileges on every server. */
+    if (IsBouncerAlias(sptr))
       return send_reply(sptr, ERR_NOOPERHOST);
 
     if (!(acptr = FindNServer(parv[1])))

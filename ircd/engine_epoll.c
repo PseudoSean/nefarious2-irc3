@@ -321,7 +321,7 @@ engine_loop(struct Generators *gen)
       continue;
     }
 
-    while (events_used > 0) {
+    while (running && events_used > 0) {
       evt = &events[--events_used];
       if (!(sock = evt->data.ptr))
         continue;
@@ -366,6 +366,16 @@ engine_loop(struct Generators *gen)
         break;
       }
       gen_ref_dec(sock);
+    }
+    /* server_die() closed every descriptor and cleared running: the rest
+     * of this batch, and the timers, would run handlers on closed numbers
+     * (an IAuth respawn on its socket's EOF, a teardown writing to a number
+     * a new open just took).  Forget the rest of the batch: a socket_del()
+     * after this loop (server_die()'s callers, the exit path) walks it in
+     * engine_delete(), and its array may be gone by then. */
+    if (!running) {
+      events_used = 0;
+      break;
     }
     timer_run();
     thread_pool_poll(); /* process completed async tasks */

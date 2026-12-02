@@ -86,6 +86,7 @@ extern int init_lexer_file(char* file);
   unsigned int snomask;
   int fakelagmin;
   int fakelagfactor;
+  int fakelagshare;
   int tping, tconn, maxlinks, sendq, recvq, port, invert, stringno, flags;
   int maxchans, redirport, hidehostcomps;
   char *name, *pass, *host, *from_host, *ip, *username, *origin, *hub_limit;
@@ -104,6 +105,9 @@ extern int init_lexer_file(char* file);
   /* DNSBL block parsing globals */
   char *dnsbl_domain, *dnsbl_index, *dnsbl_mark;
   unsigned int dnsbl_bitmask;
+  int dnsbl_has_bitmask;
+  int dnsbl_cachetime;        /* -1: none given */
+  char *dnsbl_classname;
   int dnsbl_action, dnsbl_score;
 
 static void parse_error(char *pattern,...) {
@@ -204,6 +208,7 @@ static void free_slist(struct SLink **link) {
 %token DNSBL
 %token BITMASK
 %token SCORE
+%token CACHETIME
 %token ACTION
 %token BLOCK_ALL
 %token BLOCK_ANON
@@ -243,6 +248,7 @@ static void free_slist(struct SLink **link) {
 %token MATCHUSERNAME
 %token FAKELAGMINIMUM
 %token FAKELAGFACTOR
+%token FAKELAGSHARE
 %token DEFAULTTEXT
 %token SSLFP
 %token SSLCIPHERS
@@ -521,6 +527,7 @@ classblock: CLASS {
   snomask = 0;
   fakelagmin = -1;
   fakelagfactor = -1;
+  fakelagshare = 0;
   memset(&crestrict, 0, sizeof(crestrict));
 } '{' classitems '}' ';'
 {
@@ -538,6 +545,7 @@ classblock: CLASS {
     c_class->snomask = snomask;
     c_class->lag_min = fakelagmin;
     c_class->lag_factor = fakelagfactor;
+    c_class->lag_share = fakelagshare;
     c_class->max_chans = maxchans;
     memcpy(&c_class->privs, &privs, sizeof(c_class->privs));
     memcpy(&c_class->privs_dirty, &privs_dirty, sizeof(c_class->privs_dirty));
@@ -565,7 +573,8 @@ classitem: classname | classpingfreq | classconnfreq | classmaxlinks |
            classsendq | classrecvq | classusermode | classmaxchans | priv |
            classsnomask | classajoinchan | classajoinnotice | classrestrictjoin |
            classrestrictpm | classrestrictumode | classrequiresasl |
-           classbouncer | classfakelagmin | classfakelagfactor;
+           classbouncer | classfakelagmin | classfakelagfactor |
+           classfakelagshare;
 classname: NAME '=' QSTRING ';'
 {
   MyFree(name);
@@ -611,6 +620,10 @@ classfakelagmin: FAKELAGMINIMUM '=' expr ';'
 classfakelagfactor: FAKELAGFACTOR '=' expr ';'
 {
   fakelagfactor = $3;
+};
+classfakelagshare: FAKELAGSHARE '=' expr ';'
+{
+  fakelagshare = $3;
 };
 classajoinchan: AUTOJOINCHANNEL '=' QSTRING ';'
 {
@@ -1031,6 +1044,16 @@ portblock: PORT '{' portitems '}' ';' {
     hosts = link;
   }
   for (link = paste_invalid ? NULL : hosts; link != NULL; link = link->next) {
+    struct irc_in_addr vaddr;
+    /* A vhost without its own number takes the last one seen, so the
+     * number is carried over before a bad vhost is skipped. */
+    if (link->flags & 65535)
+      port = link->flags & 65535;
+    if (!EmptyString(link->value.cp) && strcmp(link->value.cp, "*")
+        && !ircd_aton(&vaddr, link->value.cp)) {
+      parse_error("Invalid virtual host '%s' in Port block.", link->value.cp);
+      continue;
+    }
     memcpy(&flags_here, &listen_flags, sizeof(flags_here));
     switch (link->flags & (USE_IPV4 | USE_IPV6)) {
     case USE_IPV4:
@@ -1044,8 +1067,6 @@ portblock: PORT '{' portitems '}' ';' {
       FlagSet(&flags_here, LISTEN_IPV6);
       break;
     }
-    if (link->flags & 65535)
-      port = link->flags & 65535;
     add_listener(port, link->value.cp, pass, &flags_here);
   }
   free_slist(&hosts);
@@ -1653,7 +1674,7 @@ pseudoflags: FAST ';'
 
 iauthblock: IAUTH '{' iauthitems '}' ';'
 {
-  auth_spawn(stringno, stringlist);
+  auth_conf_iauth(stringno, stringlist);
   while (stringno > 0)
   {
     --stringno;
@@ -2008,28 +2029,51 @@ exceptlistdelay: LISTDELAY '=' YES ';'
 
 dnsblblock: DNSBL
 {
-  dnsbl_domain = dnsbl_index = dnsbl_mark = NULL;
+  dnsbl_domain = dnsbl_index = dnsbl_mark = dnsbl_classname = NULL;
   dnsbl_bitmask = 0;
+  dnsbl_has_bitmask = 0;
+  dnsbl_cachetime = -1;
   dnsbl_action = DNSBL_ACT_MARK;
   dnsbl_score = 0;
 } '{' dnsblitems '}' ';'
 {
   if (dnsbl_domain == NULL)
     parse_error("Missing name in DNSBL block");
+  else if (dnsbl_action == DNSBL_ACT_MARK && dnsbl_mark && *dnsbl_mark
+           && !dnsbl_valid_mark(dnsbl_mark))
+    parse_error("Invalid mark in DNSBL block for %s (one word, at most %d "
+                "characters); the block is ignored", dnsbl_domain, DNSBL_MARKLEN);
   else {
-    dnsbl_add_server(dnsbl_domain, dnsbl_index, dnsbl_bitmask,
-                     dnsbl_action, dnsbl_mark, dnsbl_score);
+    struct DNSBLServer *dnsbl_entry;
+
+    if (!(dnsbl_entry = dnsbl_add_server(dnsbl_domain, dnsbl_index,
+                                         dnsbl_has_bitmask ? &dnsbl_bitmask : NULL,
+                                         dnsbl_action, dnsbl_mark, dnsbl_score)))
+      parse_error("Invalid index \"%s\" in DNSBL block for %s (reply values "
+                  "0-255, comma-separated); the block is ignored",
+                  dnsbl_index ? dnsbl_index : "", dnsbl_domain);
+    else {
+      if (dnsbl_cachetime >= 0)
+        dnsbl_server_cachetime(dnsbl_entry, dnsbl_cachetime);
+      if (dnsbl_classname)
+        dnsbl_server_class(dnsbl_entry, dnsbl_classname);
+    }
   }
+  MyFree(dnsbl_classname);
+  dnsbl_classname = NULL;
   MyFree(dnsbl_domain);
   MyFree(dnsbl_index);
   MyFree(dnsbl_mark);
   dnsbl_domain = dnsbl_index = dnsbl_mark = NULL;
   dnsbl_bitmask = 0;
+  dnsbl_has_bitmask = 0;
+  dnsbl_cachetime = -1;
   dnsbl_action = DNSBL_ACT_MARK;
   dnsbl_score = 0;
 };
 dnsblitems: dnsblitem dnsblitems | dnsblitem;
-dnsblitem: dnsblname | dnsblindex | dnsblbitmask | dnsblaction | dnsblmark | dnsblscore;
+dnsblitem: dnsblname | dnsblindex | dnsblbitmask | dnsblaction | dnsblmark | dnsblscore
+         | dnsblcachetime | dnsblclass;
 dnsblname: NAME '=' QSTRING ';'
 {
   MyFree(dnsbl_domain);
@@ -2044,6 +2088,7 @@ dnsblindex: HOST '=' QSTRING ';'
 dnsblbitmask: BITMASK '=' expr ';'
 {
   dnsbl_bitmask = $3;
+  dnsbl_has_bitmask = 1;
 };
 dnsblaction: ACTION '=' MARK ';'
 {
@@ -2068,10 +2113,20 @@ dnsblscore: SCORE '=' expr ';'
 {
   dnsbl_score = $3;
 };
+dnsblcachetime: CACHETIME '=' timespec ';'
+{
+  dnsbl_cachetime = $3;
+};
+dnsblclass: CLASS '=' QSTRING ';'
+{
+  MyFree(dnsbl_classname);
+  dnsbl_classname = $3;
+};
 
 include: INCLUDE QSTRING ';'
 {
   init_lexer_file($2);
+  MyFree($2);
 }
 
 sslblock: SSLTOK '{' sslcertitems '}' ';';

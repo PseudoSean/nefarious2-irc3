@@ -25,7 +25,7 @@
  * from the main event loop. The design prioritizes:
  *
  * 1. Minimal main thread impact - only atomic operations and memcpy
- * 2. Graceful degradation - falls back to sync if buffer full
+ * 2. Order kept - a line that finds the buffer full waits for room
  * 3. Reliable delivery - flush ensures all entries written
  * 4. Clean shutdown - drains buffer before exit
  */
@@ -41,6 +41,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #include <syslog.h>
 #include <errno.h>
 
@@ -57,13 +58,27 @@ static struct {
   pthread_cond_t not_full;          /**< Signals space available */
   pthread_cond_t flushed;           /**< Signals flush complete */
 
-  int running;                      /**< 1 if writer thread active */
-  int flush_requested;              /**< 1 if flush in progress */
+  int running;                      /**< 1 if writer thread active; read
+                                     *   and written only through
+                                     *   RUNNING() / SET_RUNNING() */
+  int busy;                         /**< 1 while the writer is writing an
+                                     *   entry it took off the buffer */
 
   /* Statistics */
   unsigned long written;            /**< Total entries written */
-  unsigned long dropped;            /**< Entries dropped due to full buffer */
+  unsigned long dropped;            /**< Lines that found the buffer full and waited */
 } log_async;
+
+/* No child of fork() may log before it execs: the writer thread does not
+ * exist there, and the mutex may have been held by a thread that does
+ * not either.
+ *
+ * running is read without the mutex (log_async_write(), the
+ * availability check), by thread-pool workers as well as the main
+ * thread: an atomic acquire load sees everything log_async_init() set up
+ * before its release store. */
+#define RUNNING()        __atomic_load_n(&log_async.running, __ATOMIC_ACQUIRE)
+#define SET_RUNNING(v)   __atomic_store_n(&log_async.running, (v), __ATOMIC_RELEASE)
 
 /**
  * Calculate number of entries in the buffer.
@@ -74,6 +89,20 @@ static inline unsigned int buffer_count(void)
   if (log_async.head >= log_async.tail)
     return log_async.head - log_async.tail;
   return log_async.size - log_async.tail + log_async.head;
+}
+
+/** Syslog @a message (a log file's line) as syslog wants it: from
+ * @a off, without the file's timestamp, and without the line's newline.
+ */
+static void syslog_line(int priority, const char *message, int len, int off)
+{
+  if (off < 0 || off > len)
+    off = 0;
+  message += off;
+  len -= off;
+  if (len > 0 && message[len - 1] == '\n')
+    len--;
+  syslog(priority, "%.*s", len, message);
 }
 
 /**
@@ -97,37 +126,38 @@ static inline int buffer_empty(void)
 /**
  * Writer thread main loop.
  * Continuously drains the ring buffer to file/syslog.
+ *
+ * An entry carries its log file's descriptor NUMBER.  The writer takes it
+ * off the buffer and writes it with the mutex released, so the buffer is
+ * empty while the last entry is still being written: \a busy covers that
+ * write, and the writer signals \a flushed only when the buffer is empty
+ * and nothing is in flight -- the one state in which the log may close a
+ * descriptor (log_async_flush()).
  */
 static void *log_writer_thread(void *arg)
 {
   struct log_async_entry *entry;
-  int was_empty_before_flush;
 
   (void)arg;  /* unused */
 
   pthread_mutex_lock(&log_async.mutex);
 
-  while (log_async.running || !buffer_empty()) {
+  while (RUNNING() || !buffer_empty()) {
     /* Wait for data */
-    while (buffer_empty() && log_async.running) {
-      /* If flush requested and buffer is empty, signal completion */
-      if (log_async.flush_requested) {
-        log_async.flush_requested = 0;
-        pthread_cond_signal(&log_async.flushed);
-      }
+    while (buffer_empty() && RUNNING())
       pthread_cond_wait(&log_async.not_empty, &log_async.mutex);
-    }
 
     /* Check if we should exit */
-    if (buffer_empty() && !log_async.running)
+    if (buffer_empty() && !RUNNING())
       break;
 
     /* Get entry from buffer */
     entry = &log_async.entries[log_async.tail];
     log_async.tail = (log_async.tail + 1) % log_async.size;
-    was_empty_before_flush = buffer_empty();
+    log_async.busy = 1;
 
-    /* Signal that there's space now */
+    /* Signal that there's space now.  The slot just taken is not reused
+     * while it is written: the producer stops one short of the tail. */
     pthread_cond_signal(&log_async.not_full);
 
     /* Release mutex during I/O */
@@ -138,28 +168,22 @@ static void *log_writer_thread(void *arg)
       (void)!write(entry->fd, entry->message, entry->len);
     }
 
-    if (entry->syslog_priority > 0) {
-      syslog(entry->syslog_priority, "%.*s",
-             entry->len > 0 ? entry->len : (int)strlen(entry->message),
-             entry->message);
-    }
+    if (entry->syslog_priority > 0)
+      syslog_line(entry->syslog_priority, entry->message,
+                  entry->len > 0 ? entry->len : (int)strlen(entry->message),
+                  entry->syslog_off);
 
     pthread_mutex_lock(&log_async.mutex);
     log_async.written++;
+    log_async.busy = 0;
 
-    /* Check if this completed a flush */
-    if (was_empty_before_flush && log_async.flush_requested) {
-      log_async.flush_requested = 0;
-      pthread_cond_signal(&log_async.flushed);
-    }
+    /* Everything queued is written: wake any flush. */
+    if (buffer_empty())
+      pthread_cond_broadcast(&log_async.flushed);
   }
 
-  /* Final flush check before exit */
-  if (log_async.flush_requested) {
-    log_async.flush_requested = 0;
-    pthread_cond_signal(&log_async.flushed);
-  }
-
+  /* Exiting: nothing more will be written. */
+  pthread_cond_broadcast(&log_async.flushed);
   pthread_mutex_unlock(&log_async.mutex);
   return NULL;
 }
@@ -170,8 +194,9 @@ static void *log_writer_thread(void *arg)
 int log_async_init(int buffer_size)
 {
   pthread_attr_t attr;
+  int err;
 
-  if (log_async.running)
+  if (RUNNING())
     return 0;  /* Already initialized */
 
   /* Use default if not specified */
@@ -191,7 +216,7 @@ int log_async_init(int buffer_size)
   log_async.tail = 0;
   log_async.written = 0;
   log_async.dropped = 0;
-  log_async.flush_requested = 0;
+  log_async.busy = 0;
 
   /* Initialize synchronization primitives */
   if (pthread_mutex_init(&log_async.mutex, NULL) != 0) {
@@ -211,17 +236,20 @@ int log_async_init(int buffer_size)
     return -1;
   }
 
-  /* Create writer thread */
-  log_async.running = 1;
-
+  /* Create the writer thread, and publish running only once it exists.
+   * Other threads may be logging already (the thread-pool workers start
+   * first): one that saw running set would
+   * queue into this buffer, which a failed create frees.  The writer
+   * starts by taking the mutex, so it sees running set. */
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
 
-  if (pthread_create(&log_async.writer_thread, &attr,
-                     log_writer_thread, NULL) != 0) {
+  pthread_mutex_lock(&log_async.mutex);
+  if ((err = pthread_create(&log_async.writer_thread, &attr,
+                            log_writer_thread, NULL)) != 0) {
+    pthread_mutex_unlock(&log_async.mutex);
     Debug((DEBUG_ERROR, "log_async_init: thread create failed: %s",
-           strerror(errno)));
-    log_async.running = 0;
+           strerror(err)));
     pthread_cond_destroy(&log_async.flushed);
     pthread_cond_destroy(&log_async.not_full);
     pthread_cond_destroy(&log_async.not_empty);
@@ -232,6 +260,8 @@ int log_async_init(int buffer_size)
     return -1;
   }
 
+  SET_RUNNING(1);
+  pthread_mutex_unlock(&log_async.mutex);
   pthread_attr_destroy(&attr);
 
   Debug((DEBUG_DEBUG, "log_async_init: initialized with buffer size %d",
@@ -244,7 +274,7 @@ int log_async_init(int buffer_size)
  */
 void log_async_shutdown(void)
 {
-  if (!log_async.running)
+  if (!RUNNING())
     return;
 
   Debug((DEBUG_DEBUG, "log_async_shutdown: flushing %u pending entries",
@@ -252,8 +282,10 @@ void log_async_shutdown(void)
 
   /* Signal writer thread to exit */
   pthread_mutex_lock(&log_async.mutex);
-  log_async.running = 0;
+  SET_RUNNING(0);
   pthread_cond_signal(&log_async.not_empty);
+  pthread_cond_broadcast(&log_async.flushed);
+  pthread_cond_broadcast(&log_async.not_full);  /* producers waiting for room */
   pthread_mutex_unlock(&log_async.mutex);
 
   /* Wait for writer thread to finish */
@@ -267,64 +299,62 @@ void log_async_shutdown(void)
   MyFree(log_async.entries);
   log_async.entries = NULL;
 
-  Debug((DEBUG_DEBUG, "log_async_shutdown: completed, %lu written, %lu dropped",
+  Debug((DEBUG_DEBUG, "log_async_shutdown: completed, %lu written, %lu waited for room",
          log_async.written, log_async.dropped));
 }
 
 /**
  * Queue a log entry for async write.
  */
-int log_async_write(int fd, int syslog_priority, const char *message, int len)
+int log_async_write(int fd, int syslog_priority, const char *message, int len,
+                    int syslog_off)
 {
   struct log_async_entry *entry;
-  int result = 0;
+  int result = 0, cut = 0;
 
-  if (!log_async.running || !message)
+  if (!RUNNING() || !message)
     return -1;
 
-  /* Clamp length to max entry size */
-  if (len > LOG_ASYNC_MAX_ENTRY - 1)
-    len = LOG_ASYNC_MAX_ENTRY - 1;
+  /* Clamp length to max entry size.  A line cut short still ends with
+   * its newline, or the next one would run on from it. */
   if (len < 0)
     len = strlen(message);
-  if (len > LOG_ASYNC_MAX_ENTRY - 1)
+  if (len > LOG_ASYNC_MAX_ENTRY - 1) {
     len = LOG_ASYNC_MAX_ENTRY - 1;
+    cut = message[len] != '\0' && message[len - 1] != '\n';
+  }
 
   pthread_mutex_lock(&log_async.mutex);
 
-  /* Check if buffer is full */
-  if (buffer_full()) {
-    /* Try waiting briefly for space */
-    struct timespec timeout;
-    clock_gettime(CLOCK_REALTIME, &timeout);
-    timeout.tv_nsec += 1000000;  /* 1ms wait */
-    if (timeout.tv_nsec >= 1000000000) {
-      timeout.tv_sec++;
-      timeout.tv_nsec -= 1000000000;
-    }
+  /* Full: wait for the writer to free a slot.  Writing the line here
+   * instead would put it ahead of every older queued line, its own
+   * thread's included, and costs the caller the same blocking write the
+   * writer is doing.  Recheck after every wake -- a wake may be spurious,
+   * or another producer may have taken the slot -- and never write into a
+   * full ring: advancing head onto tail would make it look empty and
+   * overwrite the entry the writer is on. */
+  if (RUNNING() && buffer_full())
+    log_async.dropped++;          /* counts lines that waited (stats) */
+  while (RUNNING() && buffer_full()) {
+    pthread_cond_signal(&log_async.not_empty);
+    pthread_cond_wait(&log_async.not_full, &log_async.mutex);
+  }
 
-    if (pthread_cond_timedwait(&log_async.not_full, &log_async.mutex,
-                               &timeout) != 0) {
-      /* Still full after wait - fall back to sync write */
-      log_async.dropped++;
-      pthread_mutex_unlock(&log_async.mutex);
-
-      /* Sync fallback: write directly */
-      if (fd >= 0 && len > 0)
-        (void)!write(fd, message, len);
-      if (syslog_priority > 0)
-        syslog(syslog_priority, "%.*s", len, message);
-
-      return 1;  /* Indicate sync fallback */
-    }
+  /* The writer stopped (log_async_shutdown()): the caller writes it. */
+  if (!RUNNING()) {
+    pthread_mutex_unlock(&log_async.mutex);
+    return -1;
   }
 
   /* Add entry to buffer */
   entry = &log_async.entries[log_async.head];
   entry->fd = fd;
   entry->syslog_priority = syslog_priority;
+  entry->syslog_off = syslog_off;
   entry->len = len;
   memcpy(entry->message, message, len);
+  if (cut)
+    entry->message[len - 1] = '\n';
   entry->message[len] = '\0';
 
   log_async.head = (log_async.head + 1) % log_async.size;
@@ -338,24 +368,23 @@ int log_async_write(int fd, int syslog_priority, const char *message, int len)
 
 /**
  * Flush all pending log entries.
+ *
+ * Returns once every entry queued so far has been written, including the
+ * one the writer may be writing right now (the buffer is already empty
+ * then).  Call it before closing a descriptor the queue may name: an
+ * entry left behind would be written to whatever file the number names
+ * next.  Main thread only (the writer never logs through here).
  */
 void log_async_flush(void)
 {
-  if (!log_async.running)
+  if (!RUNNING())
     return;
 
   pthread_mutex_lock(&log_async.mutex);
-
-  if (!buffer_empty()) {
-    log_async.flush_requested = 1;
+  while ((!buffer_empty() || log_async.busy) && RUNNING()) {
     pthread_cond_signal(&log_async.not_empty);
-
-    /* Wait for flush to complete */
-    while (log_async.flush_requested && log_async.running) {
-      pthread_cond_wait(&log_async.flushed, &log_async.mutex);
-    }
+    pthread_cond_wait(&log_async.flushed, &log_async.mutex);
   }
-
   pthread_mutex_unlock(&log_async.mutex);
 }
 
@@ -364,7 +393,7 @@ void log_async_flush(void)
  */
 int log_async_available(void)
 {
-  return log_async.running;
+  return RUNNING();
 }
 
 /**

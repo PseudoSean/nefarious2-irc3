@@ -46,6 +46,7 @@
 #include "config.h"
 
 #include "ircd_relay.h"
+#include "chathistory.h"
 #include "capab.h"
 #include "channel.h"
 #include "chathistory_ephemeral.h"
@@ -89,41 +90,455 @@
  * but not introduce any IsOper/IsUser/MyUser/IsServer etc. stuff.
  */
 
-/**
- * Check and optionally sanitize text for UTF-8 validity (UTF8ONLY enforcement).
- *
- * When UTF8ONLY is enabled:
- * - In strict mode: sends FAIL INVALID_UTF8 and returns 0 (reject message)
- * - In warn mode: sanitizes text, sends WARN INVALID_UTF8, returns 1 (proceed)
- *
- * When UTF8ONLY is disabled, always returns 1.
- *
- * @param[in] sptr Client sending the message.
- * @param[in,out] text Message text (may be modified in warn mode).
- * @param[in] command Command name for standard reply (e.g., "PRIVMSG").
- * @return 1 if message should proceed (possibly modified), 0 if rejected.
+/** UTF8ONLY, for a local user's message text: is it valid UTF-8, and if
+ * not, is it refused (UTF8ONLY_STRICT) or sanitised?  Sends nothing:
+ * relay_utf8_answer() gives the sender the answer, so a multiline batch
+ * can test every line and answer once.
+ * @param[in] text The text as the user sent it.
+ * @param[out] buf Room for the sanitised copy (RELAY_UTF8_SANITISED).
+ * @param[in] bufsize Size of @a buf.
+ * @return RELAY_UTF8_OK (valid, or UTF8ONLY off), RELAY_UTF8_REFUSED
+ *         (strict mode), or RELAY_UTF8_SANITISED (@a buf holds the copy
+ *         with each invalid byte replaced by U+FFFD).
  */
-static int check_utf8_text(struct Client *sptr, char *text, const char *command)
+int relay_utf8_check(const char *text, char *buf, size_t bufsize)
 {
-  if (!feature_bool(FEAT_UTF8ONLY))
-    return 1;
+  if (!feature_bool(FEAT_UTF8ONLY) || string_is_valid_utf8(text))
+    return RELAY_UTF8_OK;
+  if (feature_bool(FEAT_UTF8ONLY_STRICT))
+    return RELAY_UTF8_REFUSED;
+  ircd_strncpy(buf, text, bufsize - 1);
+  buf[bufsize - 1] = '\0';
+  string_sanitize_utf8(buf);
+  return RELAY_UTF8_SANITISED;
+}
 
-  if (string_is_valid_utf8(text))
-    return 1;
-
-  /* Invalid UTF-8 detected */
-  if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-    /* Strict mode: reject the message */
-    send_fail(sptr, command, "INVALID_UTF8", NULL,
+/** The sender's answer to a relay_utf8_check() result: FAIL <cmd>
+ * INVALID_UTF8 for a refused text, WARN <cmd> INVALID_UTF8 for a
+ * sanitised one, nothing for valid text.
+ * @param[in] sptr The sender.
+ * @param[in] cmd "PRIVMSG" or "NOTICE".
+ * @param[in] result What relay_utf8_check() returned.
+ * @param[in] label The label the WARN carries when it answers an earlier
+ *            line (a multiline batch's, saved from its BATCH +), or NULL:
+ *            the line being parsed has its own, if any. */
+void relay_utf8_answer(struct Client *sptr, const char *cmd, int result,
+                       const char *label)
+{
+  if (result == RELAY_UTF8_REFUSED)
+    send_fail(sptr, cmd, "INVALID_UTF8", NULL,
               "Message contains invalid UTF-8 and was rejected");
-    return 0;
+  else if (result == RELAY_UTF8_SANITISED)
+    send_warn_with_label(sptr, cmd, "INVALID_UTF8", NULL,
+                         "Message contained invalid UTF-8 and was sanitized",
+                         label);
+}
+
+/** The answer to a local user's ACCEPTED single-line PRIVMSG or NOTICE,
+ * before it is delivered: everything the sender gets back for it.
+ * labeled-response: "If a response consists of more than one message, a
+ * batch MUST be used to group them into a single logical response."  So
+ * the lines are counted before the first goes out -- the sanitiser's
+ * WARN (@a utf8 RELAY_UTF8_SANITISED), RPL_AWAY (@a away), the
+ * echo-message echo (@a echo) -- and two or more are one labeled batch
+ * (labeled_batch_start(), ended by parse_client() with the line); one line
+ * takes the label itself (a bare labeled echo, a bare WARN).  Then the
+ * WARN goes out: inside the batch, or labeled when it is alone.  A
+ * refused message gets its refusal alone -- no WARN about a text that was
+ * not sent.
+ * @param[in] sptr The local sender.
+ * @param[in] cmd "PRIVMSG" or "NOTICE".
+ * @param[in] utf8 relay_utf8_check()'s result for the text.
+ * @param[in] away Non-zero when RPL_AWAY will follow.
+ * @param[in] echo Non-zero when the echo will follow. */
+void relay_answer_begin(struct Client *sptr, const char *cmd, int utf8,
+                        int away, int echo)
+{
+  int lines = (utf8 == RELAY_UTF8_SANITISED) + (away != 0) + (echo != 0);
+
+  if (lines > 1)
+    labeled_batch_start(sptr);
+  if (utf8 == RELAY_UTF8_SANITISED)
+    relay_utf8_answer(sptr, cmd, utf8, NULL);
+}
+
+/** The checks a local user's PRIVMSG or NOTICE to a channel passes that
+ * do not depend on its text, in the order the relay makes them: the
+ * sender may speak there (client_can_send_to_channel: membership with
+ * +n, +m and voice, bans, +M, +r, +O, +a, +Z by the sender's own
+ * connection), the target limit of a +n channel, and for a NOTICE, +N.
+ * Made once per message -- once per multiline batch.
+ *
+ * Refused, a PRIVMSG is answered ERR_CANNOTSENDTOCHAN (or the target
+ * limit's ERR_TARGETTOOFAST); a NOTICE is dropped silently.
+ *
+ * @param[in] sptr The local sender.
+ * @param[in] chptr The channel.
+ * @param[in] is_notice Non-zero for a NOTICE.
+ * @return 0 when the message may go on, non-zero when it is refused.
+ */
+int relay_channel_refused(struct Client *sptr, struct Channel *chptr,
+                          int is_notice)
+{
+  /*
+   * This first: Almost never a server/service
+   */
+  if (!client_can_send_to_channel(sptr, chptr, 0)) {
+    if (!is_notice)
+      send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+    return 1;
+  }
+  if ((chptr->mode.mode & MODE_NOPRIVMSGS) &&
+      check_target_limit(sptr, chptr, chptr->chname, 0))
+    return 1;
+  if (is_notice && (chptr->mode.exmode & EXMODE_NONOTICES))
+    return 1;
+  return 0;
+}
+
+/** The checks a local user's PRIVMSG or NOTICE to a channel passes that
+ * depend on its text, and the transform it gets, in the order the relay
+ * makes them: +C (no CTCP but ACTION; a NOTICE, no CTCP at all), +T and
+ * the NOMULTITARGETS feature (one target), +c (no colour), then +S
+ * (colours stripped; nothing left refuses the message).  A multiline
+ * batch makes them line by line.
+ *
+ * Refused, a PRIVMSG is answered ERR_CANNOTSENDTOCHAN, or
+ * ERR_NOTEXTTOSEND when +S leaves nothing; a NOTICE is dropped silently.
+ *
+ * @param[in] sptr The local sender.
+ * @param[in] chptr The channel.
+ * @param[in] text The text as the user sent it (the checks read it).
+ * @param[in] mytext The text after the UTF-8 sanitiser (+S strips it).
+ * @param[in] targets Number of targets of the command.
+ * @param[in] is_notice Non-zero for a NOTICE.
+ * @return The text to send -- @a mytext, or StripColor()'s static copy
+ *         of it -- or NULL when the message is refused.
+ */
+const char *relay_channel_text(struct Client *sptr, struct Channel *chptr,
+                               const char *text, const char *mytext,
+                               int targets, int is_notice)
+{
+  const char *ch;
+
+  if ((chptr->mode.exmode & EXMODE_NOCTCPS) && (*text == '\x01') &&
+      (is_notice || ircd_strncmp(text+1, "ACTION", 6))) {
+    if (!is_notice)
+      send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+    return NULL;
   }
 
-  /* Warn mode: sanitize and proceed */
-  string_sanitize_utf8(text);
-  send_warn(sptr, command, "INVALID_UTF8", NULL,
-            "Message contained invalid UTF-8 and was sanitized");
-  return 1;
+  if (((chptr->mode.exmode & EXMODE_NOMULTITARG) ||
+       feature_bool(FEAT_NOMULTITARGETS)) && (targets > 1)) {
+    if (!is_notice)
+      send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+    return NULL;
+  }
+
+  if (chptr->mode.exmode & EXMODE_NOCOLOR)
+    for (ch=text;*ch;ch++)
+      if (*ch==COLOR_COLOR || *ch==27 || *ch==COLOR_REVERSE) {
+        if (!is_notice)
+          send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+        return NULL;
+      }
+
+  if (chptr->mode.exmode & EXMODE_STRIPCOLOR) {
+    mytext = StripColor(mytext);
+    if (EmptyString(mytext)) {
+      if (!is_notice)
+        send_reply(sptr, ERR_NOTEXTTOSEND);
+      return NULL;
+    }
+  }
+  return mytext;
+}
+
+/** The checks a local user's PRIVMSG or NOTICE to another user passes,
+ * in the order the relay makes them: the sender's target limit (not
+ * toward a channel service), the target's SILENCE list, +R (account-only:
+ * the sender must be logged in or an oper), +D (private-deaf: opers
+ * only), +q (common channels only) and the sender's own restriction to
+ * common channels.  A message to oneself passes +R, +D and +q.  Made
+ * once per message -- once per multiline batch, about the target user
+ * (its devices are served after, not checked again).
+ *
+ * Refused by the target limit (ERR_TARGETTOOFAST, from
+ * check_target_limit) or SILENCE (no answer) alike for both commands;
+ * by +R, +D or +q, answered ERR_ACCOUNTONLY, ERR_PRIVDEAF or
+ * ERR_COMMONCHANSONLY naming @a is_notice's command, as before.
+ *
+ * @param[in] sptr The local sender.
+ * @param[in] acptr The target user.
+ * @param[in] is_notice Non-zero for a NOTICE.
+ * @return 0 when the message may go on, non-zero when it is refused.
+ */
+int relay_private_refused(struct Client *sptr, struct Client *acptr,
+                          int is_notice)
+{
+  const char *cmd = is_notice ? "NOTICE" : "PRIVMSG";
+
+  if ((!IsChannelService(acptr) &&
+       check_target_limit(sptr, acptr, cli_name(acptr), 0)) ||
+      is_silenced(sptr, acptr, 0))
+    return 1;
+
+  /*
+   * +R check, if target is +R and we're not +r (or opered) then
+   * deny the message.
+   */
+  if (IsAccountOnly(acptr) && !IsAccount(sptr) && !IsOper(sptr) && (acptr != sptr)) {
+    send_reply(sptr, ERR_ACCOUNTONLY, cli_name(acptr), cmd, cli_name(acptr));
+    return 1;
+  }
+
+  /*
+   * +D check, if target is +D and we're not opered then deny
+   * the message.
+   */
+  if (IsPrivDeaf(acptr) && !IsOper(sptr) && (acptr != sptr)) {
+    send_reply(sptr, ERR_PRIVDEAF, cli_name(acptr), cmd, cli_name(acptr));
+    return 1;
+  }
+
+  if ((IsRestrictPrivMsg(sptr) || IsCommonChansOnly(acptr)) && !IsAnOper(sptr) &&
+      !common_chan_count(acptr, sptr, 1) && (sptr != acptr)) {
+    send_reply(sptr, ERR_COMMONCHANSONLY, cli_name(acptr), cmd);
+    return 1;
+  }
+  return 0;
+}
+
+/** What a local user's accepted PRIVMSG or NOTICE to another user does
+ * before it is delivered: a PRIVMSG to an away user is answered RPL_AWAY
+ * (a NOTICE is not), and a local target may answer the sender without
+ * spending a target (add_target).  Once per message -- once per batch.
+ * @param[in] sptr The local sender.
+ * @param[in] acptr The target user.
+ * @param[in] is_notice Non-zero for a NOTICE. */
+void relay_private_accepted(struct Client *sptr, struct Client *acptr,
+                            int is_notice)
+{
+  /*
+   * send away message if user away
+   */
+  if (!is_notice && cli_user(acptr) && cli_user(acptr)->away)
+    send_reply(sptr, RPL_AWAY, cli_name(acptr), away_text_for(sptr, cli_user(acptr)->away));
+  /*
+   * deliver the message
+   */
+  if (MyUser(acptr))
+    add_target(acptr, sptr);
+}
+
+/** May a channel PRIVMSG or NOTICE that came from another server be
+ * delivered here?  The sender (an alias already taken as its primary)
+ * may speak by this server's view of the channel
+ * (client_can_send_to_channel, revealing a delayed join: a remote member
+ * may, a non-member -- a zombie included -- is held to +n, +m, the bans
+ * and the other off-channel modes); a NOTICE also needs the channel not
+ * +N, unless a server sends it; a channel service always may.
+ * @param[in] sptr The sender (a user, a server or a service).
+ * @param[in] chptr The channel.
+ * @param[in] is_notice Non-zero for a NOTICE.
+ * @return Non-zero when it may be delivered. */
+int server_relay_channel_allowed(struct Client *sptr, struct Channel *chptr,
+                                 int is_notice)
+{
+  if (!is_notice)
+    return client_can_send_to_channel(sptr, chptr, 1) || IsChannelService(sptr);
+  /*
+   * IsServer bypass for +N: server-source NOTICEs are system signals
+   * (multiline truncation, etc.), not user speech.  client_can_send_to_channel
+   * already exempts IsServer from +n/+m/+M/+R/+Z/+O, so exempting +N keeps
+   * +N consistent with the other gating modes.
+   */
+  return (client_can_send_to_channel(sptr, chptr, 1) &&
+          (!(chptr->mode.exmode & EXMODE_NONOTICES) || IsServer(sptr)))
+         || IsChannelService(sptr);
+}
+
+/** Length of the longest "nick!user@host" a message from @a sptr is
+ * shown with, to anyone.  Every client-side prefix is the same three
+ * strings (no recipient sees a different host for the same source:
+ * ircd_snprintf's %#C takes cli_user()->host whoever the destination),
+ * but a bouncer alias's message goes to most recipients under its
+ * primary (relay_*_message rewrite the source) and to the sender's own
+ * echo under the alias; the two share the primary's face, and the
+ * longer is taken in case they ever differ.  Other servers show the
+ * same source to their clients: they expand the numeric to the
+ * nick!user@host they were told, which is ours. */
+static size_t relay_source_len(struct Client *sptr)
+{
+  struct Client *faces[2];
+  size_t best = 0;
+  int i, n = 0;
+
+  faces[n++] = sptr;
+  if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+    faces[n++] = cli_user(sptr)->alias_primary;
+
+  for (i = 0; i < n; i++) {
+    size_t len;
+
+    if (!cli_user(faces[i]))
+      continue;
+    /* The relay's prefixes (%#C) show cli_user()->host; the multiline
+     * paths show get_displayed_host() (m_batch.c), the real host while
+     * the user is not hidden.  They are the same string except for an
+     * alias whose face is its primary's while its own real host differs,
+     * so the longer counts -- never a hidden user's real host, whose
+     * length nobody else is shown. */
+    len = ircd_relay_face_len(cli_name(faces[i]),
+                              cli_user(faces[i])->username,
+                              cli_user(faces[i])->host,
+                              IsHiddenHost(faces[i]) ? NULL
+                              : cli_user(faces[i])->realhost);
+    if (len > best)
+      best = len;
+  }
+  return best;
+}
+
+/** Bytes of text a message from @a sptr can carry when every recipient
+ * receives it as
+ *   ":" <nick!user@host> " " <cmd> " " <target> " :" [<lead>] <text>
+ * within 510 bytes after the tags.  That client form is the binding one:
+ * the P10 form toward servers (5-character numeric source, 1-letter
+ * token) is always shorter, and the far server re-expands it to the
+ * same client form for its own clients, legacy servers included.
+ *
+ * @param[in] sptr        The local user the message comes from.
+ * @param[in] cmd         The command its recipients see (MSG_PRIVATE,
+ *                        MSG_NOTICE -- WALLCHOPS goes out as NOTICE).
+ * @param[in] target_len  Length of the target as shown: the channel's
+ *                        own name, the recipient's current nick, a
+ *                        statusmsg "@#chan", a $mask or nick@server as
+ *                        written.
+ * @param[in] lead_len    Bytes the relay puts ahead of the text in the
+ *                        trailing parameter (WALLCHOPS' "@ "), else 0.
+ * @return The text bytes that fit, or 0 when nothing does.
+ */
+size_t relay_text_budget(struct Client *sptr, const char *cmd,
+                         size_t target_len, size_t lead_len)
+{
+  size_t room = ircd_relay_text_room(relay_source_len(sptr), strlen(cmd),
+                                     target_len, BUFSIZE - 2);
+
+  return room > lead_len ? room - lead_len : 0;
+}
+
+/** Cut a local user's message text once, at its origin, to what its
+ * relayed form can carry (relay_text_budget), at a UTF-8 boundary.  The
+ * cut text is then the message: what is delivered here, echoed to the
+ * sender, relayed to other servers, stored in history and pushed --
+ * so no recipient-side cut fires later, and live and replay agree.
+ *
+ * @param[in] sptr        The local user the message comes from.
+ * @param[in] cmd         See relay_text_budget().
+ * @param[in] target_len  See relay_text_budget().
+ * @param[in] lead_len    See relay_text_budget().
+ * @param[in] text        The text as the user sent it.
+ * @param[out] buf        Room for the cut text when it is cut.
+ * @param[in] bufsize     Size of @a buf (BUFSIZE is always enough: a cut
+ *                        text is at most 510 bytes).
+ * @return @a text when it fits; else @a buf holding its cut copy, which
+ *         is empty when the line leaves no room for any text (the
+ *         caller refuses the message: an empty PRIVMSG is no message).
+ */
+const char *relay_cut_text(struct Client *sptr, const char *cmd,
+                           size_t target_len, size_t lead_len,
+                           const char *text, char *buf, size_t bufsize)
+{
+  return relay_cut_to(text, relay_text_budget(sptr, cmd, target_len, lead_len),
+                      buf, bufsize);
+}
+
+/** Cut @a text to at most @a room bytes at a UTF-8 boundary
+ * (ircd_utf8_cut_len, the msgq backstop's own cut).
+ * @return @a text when it fits, else @a buf holding the cut copy. */
+const char *relay_cut_to(const char *text, size_t room, char *buf,
+                         size_t bufsize)
+{
+  size_t len = strlen(text);
+  size_t keep;
+
+  assert(bufsize > 0);
+  if (len <= room)
+    return text;
+  if (room > bufsize - 1)
+    room = bufsize - 1;
+  keep = ircd_utf8_cut_len(text, len, room);
+  memcpy(buf, text, keep);
+  buf[keep] = '\0';
+  return buf;
+}
+
+/** Does a DM from @a sptr reach other devices of its bouncer session (a
+ * session echo, BX E / BX M toward another server)? */
+static int relay_has_session_devices(struct Client *sptr)
+{
+  struct Client *primary = (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+                           ? cli_user(sptr)->alias_primary : sptr;
+  struct BouncerSession *sess;
+
+  if (!IsAccount(primary) || !(sess = bounce_get_session(primary)))
+    return 0;
+  return sess->hs_alias_count > 0;
+}
+
+/** Bytes of text a DM from @a sptr to @a acptr can carry: the client
+ * line's room (relay_text_budget), and, when the sender's session has
+ * other devices, the room the session echo's BX frame leaves
+ * (ircd_bx_echo_text_room) -- a device on another server gets the DM in
+ * that frame, which the S2S cut would otherwise shorten, so it would read
+ * less than the echo here.  The frame binds only for a short source
+ * (under ~27 bytes for BX E, ~45 for a BX M first line).
+ * @param[in] msgid_len Length of the DM's msgid (0: none, "*" goes out).
+ * @param[in] ctags_len Length of the client-only tags a BX M first line
+ *                      carries (multiline), else 0.
+ * @param[in] multiline Non-zero for a multiline batch's lines. */
+size_t relay_dm_text_budget(struct Client *sptr, const char *cmd,
+                            struct Client *acptr, size_t msgid_len,
+                            size_t ctags_len, int multiline)
+{
+  size_t nick_len = strlen(cli_name(acptr));
+  size_t room = relay_text_budget(sptr, cmd, nick_len, 0);
+
+  if (relay_has_session_devices(sptr)) {
+    size_t bx = ircd_bx_echo_text_room(nick_len, msgid_len ? msgid_len : 1,
+                                       ctags_len, multiline, BUFSIZE - 2);
+    if (bx < room)
+      room = bx;
+  }
+  return room;
+}
+
+/** Cut, for a message that came from another server, the copy this
+ * server STORES (history row, web push) to what its own clients are
+ * delivered: the line ":<from> <cmd> <target> :<text>" with @a from's
+ * face exactly as %#C shows it (nick!user@host), 510 bytes after the tags.
+ * The delivery itself keeps the text it was given and is cut by the msgq
+ * backstop at the same byte (the backstop's cut is ircd_utf8_cut_len on
+ * the same line), so the row equals the live line.  The onward relay
+ * keeps the text verbatim: another server can show the source with a
+ * different host (its host-hiding config, a login in flight) and must
+ * cut by its own view, not ours.  A text a patched origin cut already
+ * fits (its room was computed with the longest face) and is untouched.
+ * A server or service source is left alone. */
+static const char *relay_store_cut(struct Client *from, const char *cmd,
+                                   size_t target_len, const char *text,
+                                   char *buf, size_t bufsize)
+{
+  size_t face;
+
+  if (!IsUser(from) || !cli_user(from) || IsServiceClient(from))
+    return text;
+  face = ircd_relay_face_len(cli_name(from), cli_user(from)->username,
+                             cli_user(from)->host, NULL);
+  return relay_cut_to(text, ircd_relay_text_room(face, strlen(cmd), target_len,
+                                                 BUFSIZE - 2),
+                      buf, bufsize);
 }
 
 /* Effective DM-history identity: account when authenticated, else the
@@ -159,6 +574,44 @@ int history_pm_identity_matches(struct Client *cli, const char *half, size_t hal
 }
 
 #ifdef USE_ROCKSDB
+/** Write-forward a channel message to a store (CH W/WB), on a server with
+ * no store of its own (CHATHISTORY_STORE off, CHATHISTORY_WRITE_FORWARD
+ * on); a no-op on a store.  Called AHEAD of the message's own relay: on the
+ * link to the store the order is then [CH W M][M], so a store downstream of
+ * this server holds M before it relays M on toward a redactor.  That is a
+ * best effort, not an invariant: a message this server relays reaches its
+ * store (often its uplink) after passing it, and a REDACT through that
+ * store can get there before the CH W.  A store therefore keeps a REDACT
+ * of a message it does not hold as a tombstone (redact_apply_row), which
+ * hides M when the CH W stores it late.  The CH W line leaves the relay's
+ * armed S2S tags alone (ch_write_line).
+ * @param[in] sptr Client that sent the message.
+ * @param[in] chptr Target channel.
+ * @param[in] text Message content.
+ * @param[in] type Message type (HISTORY_PRIVMSG or HISTORY_NOTICE).
+ * @param[in] msgid Message ID (the relay's).
+ * @param[in] timestamp The message's time (the relay's).
+ * @param[in] client_tags Client-only tags, or NULL.
+ */
+static void forward_channel_history(struct Client *sptr, struct Channel *chptr,
+                                    const char *text, enum HistoryMessageType type,
+                                    const char *msgid, const char *timestamp,
+                                    const char *client_tags)
+{
+  /* history_forward_encode sentinel-escapes the payload and brackets the
+   * client tags in \x06 so the storage server can split them back out
+   * (process_write_forward) without raw client bytes ever reading as
+   * structure. */
+  char tagged_content[(512 + 512) * 2 + 3];
+
+  if (!history_is_available() || feature_bool(FEAT_CHATHISTORY_STORE)
+      || !feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD))
+    return;
+  history_forward_encode(tagged_content, sizeof(tagged_content),
+                         client_tags, text);
+  forward_history_write(chptr, sptr, msgid, timestamp, type, tagged_content);
+}
+
 /** Store a channel message in the history database.
  * Stores the message with the provided msgid and timestamp.
  * @param[in] sptr Client that sent the message.
@@ -176,7 +629,6 @@ static void store_channel_history(struct Client *sptr, struct Channel *chptr,
   char sender[HISTORY_SENDER_LEN];
   char owner[HTC_OWNER_MAX];
   const char *account;
-  int has_local_interest;
 
   /* WebPush v2: channel-highlight pushes for held members.  PRIVMSG
    * only (channel NOTICEs are bot noise by design); before the history
@@ -187,50 +639,25 @@ static void store_channel_history(struct Client *sptr, struct Channel *chptr,
   if (!history_is_available())
     return;
 
-  /* Check if chathistory storage is enabled */
-  if (!feature_bool(FEAT_CHATHISTORY_STORE)) {
-    /* If write forwarding is enabled, forward to a storage server.
-     * history_forward_encode sentinel-escapes the payload and brackets
-     * the client tags in \x06 so the storage server can split them back
-     * out (process_write_forward) without raw client bytes ever reading
-     * as structure. */
-    if (feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD)) {
-      char tagged_content[(512 + 512) * 2 + 3];
-      history_forward_encode(tagged_content, sizeof(tagged_content),
-                             client_tags, text);
-      forward_history_write(chptr, sptr, msgid, timestamp, type,
-                            tagged_content);
-    }
+  /* No store here: the write-forward went ahead of the relay
+   * (forward_channel_history). */
+  if (!feature_bool(FEAT_CHATHISTORY_STORE))
     return;
-  }
 
-  /* Determine if we have local interest in this channel:
-   * - Local sender: always interested (our user sent it)
-   * - Remote sender: only if we have local users in channel
-   * This prevents hub servers from storing messages they're just relaying.
-   */
-  if (MyConnect(sptr)) {
-    has_local_interest = 1;
-  } else {
-    struct Membership *member;
-    has_local_interest = 0;
-    for (member = chptr->members; member; member = member->next_member) {
-      if (MyConnect(member->user) || IsMemberAlias(member)) {
-        has_local_interest = 1;
-        break;
-      }
-    }
-  }
-
-  if (!has_local_interest) {
-    /* No local interest - don't store.
-     * STORE servers without users in a channel don't receive messages via P10
-     * relay anyway (P10 only sends to servers with channel members). They rely
-     * on CH W forwarding from non-STORE servers, which handles registered
-     * channel storage in process_write_forward().
-     */
+  /* The storage gate every channel row passes (channel_store_wanted, W5
+   * Task 13): a local sender's message is ours; a remote one is stored
+   * only while a member of ours (non-zombie, MyConnect) is in the channel,
+   * so a hub stores nothing for a channel it only relays toward others.
+   * A remote alias membership (a device on another server, mirrored here)
+   * is not interest: that device's own server stores the row.  And with
+   * CHATHISTORY_REQUIRE_AUTH on, a channel with no authenticated member
+   * that is not +H stores nothing: no unauthenticated client can ever
+   * query it, so the rows would be dead bytes (the delivered msgid still
+   * resolves to its mint time intrinsically, 2026-09 repack; no anchor
+   * row is needed).  A store with no member here is kept by CH W from a
+   * storeless server instead (process_write_forward, not gated). */
+  if (!channel_store_wanted(chptr, MyUser(sptr)))
     return;
-  }
 
   /* Build sender string: nick!user@host */
   if (cli_user(sptr))
@@ -250,22 +677,6 @@ static void store_channel_history(struct Client *sptr, struct Channel *chptr,
   /* Check if channel has +P (no storage) mode */
   if (chptr->mode.exmode & EXMODE_NOSTORAGE)
     return;
-
-  /* Storage gate: when CHATHISTORY_REQUIRE_AUTH is on, no unauthed
-   * client can ever query — storing into a channel with no authed
-   * member would be dead bytes that nobody can read.  Skip in that
-   * case (unless +H makes the channel public-history).  When
-   * REQUIRE_AUTH is off, store unconditionally — the admin has opted
-   * into open history and unauthed clients may pull these records.
-   * STRICT_PRESENCE only filters at replay, never gates storage. */
-  if (feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH)
-      && chptr->authusers == 0
-      && !(chptr->mode.exmode & EXMODE_PUBLICHISTORY))
-    return;   /* no content stored; the delivered msgid still resolves
-               * to its mint time intrinsically (2026-09 repack), so no
-               * anchor row is needed.  +Y/opt-out GAPs below are kept
-               * for their visible unavailable-marker role, not
-               * anchoring. */
 
   /* Check if sender has +Y (no storage) user mode — store gap marker */
   if (IsNoStorage(sptr)) {
@@ -459,16 +870,35 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
    * (evilnet = the upstream-org vendor namespace, same host as the
    * evilnet.github.io/bouncer-replay batch; records written before
    * 2026-08-29 carry the legacy `+afternet.org/sid=` form, which the
-   * auth check still accepts).  Tag is
-   * server-injected and trusted: the whole `+afternet.org/` vendor
-   * namespace is reserved at tag capture (parse.c drops any
-   * client-supplied tag in it via is_reserved_vendor_tag), so the
-   * client_tags appended below cannot carry a forged sid marker and
-   * the auth check can rely on this one. */
+   * auth check still accepts).  Tag is server-injected and trusted:
+   * `sid` (along with `ssid`/`rsid` below and `chathistory-gap`) is
+   * one of the specific NAMES reserved under `+evilnet.github.io/`
+   * at tag capture (parse.c drops a client-supplied tag matching one
+   * of them via is_reserved_vendor_tag) -- the rest of that namespace
+   * is an ordinary client-only tag now (Seance uses it), but `sid`
+   * stays unforgeable.  `+afternet.org/` stays reserved whole
+   * (legacy).  Either way, the client_tags appended below cannot
+   * carry a forged sid marker and the auth check can rely on this
+   * one. */
   {
     char tagbuf[800];
+    char filtered_tags[800];
     size_t pos = 0;
     const char *eph_sessid = NULL;
+
+    /* Defence in depth: scrub any reserved vendor tag already sitting
+     * in the INCOMING client_tags -- e.g. relayed from another
+     * server's S2S ',C' field, which never passes through parse.c's
+     * capture-time gate the way a locally-submitted tag does -- before
+     * layering this server's own sid/ssid/rsid on top below.  A buggy
+     * or hostile fork peer forging one would otherwise sit right next
+     * to (not instead of) our own legitimate marker in the stored
+     * record. */
+    if (client_tags && *client_tags)
+      ircd_strip_reserved_vendor_tags(client_tags, filtered_tags, sizeof(filtered_tags));
+    else
+      filtered_tags[0] = '\0';
+
     if (!IsAccount(sptr) && cli_session_id(sptr)[0])
       eph_sessid = cli_session_id(sptr);
     else if (!IsAccount(acptr) && cli_session_id(acptr)[0])
@@ -484,8 +914,10 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
      * only when it is the same session (a bouncer primary and its
      * aliases share the id), never merely the same account -- an account
      * can be online under several nicks at once.  Stripped on playback
-     * with the sid marker (strip_internal_tags); the vendor namespace is
-     * reserved at tag capture, so a client cannot forge them. */
+     * (strip_internal_tags); `sid`/`ssid`/`rsid` are specific NAMES
+     * reserved under `+evilnet.github.io/` at tag capture, so a LOCAL
+     * client cannot forge them -- the filtering above covers the
+     * remaining S2S case. */
     if (cli_session_id(sptr)[0])
       pos += ircd_snprintf(0, tagbuf + pos, sizeof(tagbuf) - pos,
                            "%s+evilnet.github.io/ssid=%s", pos ? ";" : "",
@@ -494,13 +926,46 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
       pos += ircd_snprintf(0, tagbuf + pos, sizeof(tagbuf) - pos,
                            "%s+evilnet.github.io/rsid=%s", pos ? ";" : "",
                            cli_session_id(acptr));
-    if (client_tags && *client_tags)
+    if (*filtered_tags)
       pos += ircd_snprintf(0, tagbuf + pos, sizeof(tagbuf) - pos,
-                           "%s%s", pos ? ";" : "", client_tags);
+                           "%s%s", pos ? ";" : "", filtered_tags);
     history_store_message(msgid, timestamp, target, cli_name(acptr), sender,
-                          account, type, text, pos ? tagbuf : client_tags,
+                          account, type, text, pos ? tagbuf : NULL,
                           owner);
   }
+}
+
+/** Store a DM that arrived from a server (server_relay_private_message,
+ * _notice) -- unless it is a multiline fallback line passing through.
+ *
+ * A line carrying the fallback mark (,F<msgid>, parse_server) is one of
+ * the single-line lines an originating server sent for multiline
+ * message <msgid>, which that server stored whole under <msgid>.
+ * Stored here as a PM of its own, a server it merely passes through
+ * added the preview lines and the "[N more lines]" NOTICE to the pair's
+ * history beside the message (a federated CHATHISTORY page showed them
+ * as extra rows), and -- since line 1 carries <msgid> and the same time
+ * -- a page answered from this store showed line 1 alone in place of
+ * the message.  So a server the line passes through (the target is not
+ * ours) stores nothing.  Nothing else keys on the row being stored: the
+ * pair index, TARGETS, gap markers and the ephemeral ring are all behind
+ * store_private_history, and so is its WebPush trigger, which pushes
+ * only for a target of this server (webpush_pm_account) -- there, at the
+ * target's server, it still fires, once.
+ *
+ * The target's own server stores the lines as before: they are what its
+ * client saw (a fork server whose way fails the origin's ML test, e.g.
+ * one with its multiline cap off).
+ */
+static void store_relayed_pm(struct Client *from, struct Client *acptr,
+                             const char *text, enum HistoryMessageType type,
+                             const char *msgid, const char *timestamp,
+                             const char *client_tags, const char *fallback_of)
+{
+  if (fallback_of && fallback_of[0] && !MyConnect(acptr))
+    return;
+  store_private_history(from, acptr, text, type, msgid, timestamp,
+                        client_tags);
 }
 #endif /* USE_ROCKSDB */
 
@@ -515,25 +980,21 @@ void relay_channel_message(struct Client* sptr, const char* name, const char* te
 {
   struct Channel* chptr;
   const char* mytext = text;
-  const char* ch;
   char utf8buf[BUFSIZE];
+  char cutbuf[BUFSIZE];
+  int utf8;
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
 
   /* UTF8ONLY enforcement */
-  if (feature_bool(FEAT_UTF8ONLY) && !string_is_valid_utf8(text)) {
-    if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-      send_fail(sptr, "PRIVMSG", "INVALID_UTF8", NULL,
-                "Message contains invalid UTF-8 and was rejected");
+  if ((utf8 = relay_utf8_check(text, utf8buf, sizeof(utf8buf))) != RELAY_UTF8_OK) {
+    if (utf8 == RELAY_UTF8_REFUSED) {
+      relay_utf8_answer(sptr, "PRIVMSG", utf8, NULL);
       return;
     }
-    /* Warn mode: copy, sanitize, and use sanitized version */
-    ircd_strncpy(utf8buf, text, sizeof(utf8buf) - 1);
-    utf8buf[sizeof(utf8buf) - 1] = '\0';
-    string_sanitize_utf8(utf8buf);
-    send_warn(sptr, "PRIVMSG", "INVALID_UTF8", NULL,
-              "Message contained invalid UTF-8 and was sanitized");
+    /* Warn mode: use the sanitized copy; the WARN is part of the answer
+     * to the accepted message (relay_answer_begin) */
     mytext = utf8buf;
     if (EmptyString(mytext)) {
       send_reply(sptr, ERR_NOTEXTTOSEND);
@@ -545,43 +1006,18 @@ void relay_channel_message(struct Client* sptr, const char* name, const char* te
     send_reply(sptr, ERR_NOSUCHCHANNEL, name);
     return;
   }
-  /*
-   * This first: Almost never a server/service
-   */
-  if (!client_can_send_to_channel(sptr, chptr, 0)) {
-    send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+  if (relay_channel_refused(sptr, chptr, 0))
     return;
-  }
-  if ((chptr->mode.mode & MODE_NOPRIVMSGS) &&
-      check_target_limit(sptr, chptr, chptr->chname, 0))
+  if (!(mytext = relay_channel_text(sptr, chptr, text, mytext, targets, 0)))
     return;
+  relay_answer_begin(sptr, "PRIVMSG", utf8, 0,
+                     feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
 
-  if ((chptr->mode.exmode & EXMODE_NOCTCPS) && (*text == '\x01') &&
-      ircd_strncmp(text+1, "ACTION", 6)) {
-    send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
-    return;
-  }
-
-  if (((chptr->mode.exmode & EXMODE_NOMULTITARG) ||
-       feature_bool(FEAT_NOMULTITARGETS)) && (targets > 1)) {
-    send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
-    return;
-  }
-
-  if (chptr->mode.exmode & EXMODE_NOCOLOR)
-    for (ch=text;*ch;ch++)
-      if (*ch==COLOR_COLOR || *ch==27 || *ch==COLOR_REVERSE) {
-        send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
-        return;
-      }
-
-  if (chptr->mode.exmode & EXMODE_STRIPCOLOR) {
-    mytext = StripColor(text);
-    if (EmptyString(mytext)) {
-      send_reply(sptr, ERR_NOTEXTTOSEND);
-      return;
-    }
-  }
+  /* Cut once, here, to what ":nick!user@host PRIVMSG <chname> :" leaves
+   * of 510: the message every member, the echo, other servers and the
+   * history row get is this text (relay_cut_text). */
+  mytext = relay_cut_text(sptr, MSG_PRIVATE, strlen(chptr->chname), 0,
+                          mytext, cutbuf, sizeof(cutbuf));
 
   RevealDelayedJoinIfNeeded(sptr, chptr);
 
@@ -610,6 +1046,15 @@ void relay_channel_message(struct Client* sptr, const char* name, const char* te
     /* Set msgid override so channel broadcast includes it in client tags */
     if (msgid[0])
       sendcmdto_set_client_event(msgid, history_parse_ms(timestamp));
+
+#ifdef USE_ROCKSDB
+    /* No store here: write-forward AHEAD of the relay (forward_channel_history) */
+    if (msgid[0]) {
+      const char *fwd_ctags = cli_client_tags(sptr);
+      forward_channel_history(sptr, chptr, mytext, HISTORY_PRIVMSG, msgid, timestamp,
+                              (fwd_ctags && *fwd_ctags) ? fwd_ctags : NULL);
+    }
+#endif
 
     /* Alias source rewriting: use primary's numeric for S2S delivery.
      * When primary is remote, use split S2S delivery: primary numeric for
@@ -687,25 +1132,21 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
 {
   struct Channel* chptr;
   const char* mytext = text;
-  const char* ch;
   char utf8buf[BUFSIZE];
+  char cutbuf[BUFSIZE];
+  int utf8;
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
 
   /* UTF8ONLY enforcement */
-  if (feature_bool(FEAT_UTF8ONLY) && !string_is_valid_utf8(text)) {
-    if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-      send_fail(sptr, "NOTICE", "INVALID_UTF8", NULL,
-                "Message contains invalid UTF-8 and was rejected");
+  if ((utf8 = relay_utf8_check(text, utf8buf, sizeof(utf8buf))) != RELAY_UTF8_OK) {
+    if (utf8 == RELAY_UTF8_REFUSED) {
+      relay_utf8_answer(sptr, "NOTICE", utf8, NULL);
       return;
     }
-    /* Warn mode: copy, sanitize, and use sanitized version */
-    ircd_strncpy(utf8buf, text, sizeof(utf8buf) - 1);
-    utf8buf[sizeof(utf8buf) - 1] = '\0';
-    string_sanitize_utf8(utf8buf);
-    send_warn(sptr, "NOTICE", "INVALID_UTF8", NULL,
-              "Message contained invalid UTF-8 and was sanitized");
+    /* Warn mode: use the sanitized copy; the WARN is part of the answer
+     * to the accepted message (relay_answer_begin) */
     mytext = utf8buf;
     if (EmptyString(mytext))
       return;
@@ -713,36 +1154,16 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
 
   if (0 == (chptr = FindChannel(name)))
     return;
-  /*
-   * This first: Almost never a server/service
-   */
-  if (!client_can_send_to_channel(sptr, chptr, 0))
+  if (relay_channel_refused(sptr, chptr, 1))
     return;
-
-  if ((chptr->mode.mode & MODE_NOPRIVMSGS) &&
-      check_target_limit(sptr, chptr, chptr->chname, 0))
+  if (!(mytext = relay_channel_text(sptr, chptr, text, mytext, targets, 1)))
     return;
+  relay_answer_begin(sptr, "NOTICE", utf8, 0,
+                     feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
 
-  if (chptr->mode.exmode & EXMODE_NONOTICES)
-    return;
-
-  if ((chptr->mode.exmode & EXMODE_NOCTCPS) && (*text == '\x01'))
-    return;
-
-  if (((chptr->mode.exmode & EXMODE_NOMULTITARG) ||
-       feature_bool(FEAT_NOMULTITARGETS)) && (targets > 1))
-    return;
-
-  if (chptr->mode.exmode & EXMODE_NOCOLOR)
-    for (ch=text;*ch;ch++)
-      if (*ch==COLOR_COLOR || *ch==27 || *ch==COLOR_REVERSE)
-        return;
-
-  if (chptr->mode.exmode & EXMODE_STRIPCOLOR) {
-    mytext = StripColor(text);
-    if (EmptyString(mytext))
-      return;
-  }
+  /* Cut once, here (see relay_channel_message). */
+  mytext = relay_cut_text(sptr, MSG_NOTICE, strlen(chptr->chname), 0,
+                          mytext, cutbuf, sizeof(cutbuf));
 
   RevealDelayedJoinIfNeeded(sptr, chptr);
 
@@ -769,6 +1190,15 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
     /* Set msgid override so channel broadcast includes it in client tags */
     if (msgid[0])
       sendcmdto_set_client_event(msgid, history_parse_ms(timestamp));
+
+#ifdef USE_ROCKSDB
+    /* No store here: write-forward AHEAD of the relay (forward_channel_history) */
+    if (msgid[0]) {
+      const char *fwd_ctags = cli_client_tags(sptr);
+      forward_channel_history(sptr, chptr, mytext, HISTORY_NOTICE, msgid, timestamp,
+                              (fwd_ctags && *fwd_ctags) ? fwd_ctags : NULL);
+    }
+#endif
 
     /* Alias source rewriting (see relay_channel_message) */
     {
@@ -830,6 +1260,9 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
   }
 }
 
+static int server_relay_tagged_statusmsg(struct Client *sptr, const char *name,
+                                         const char *text, int notice);
+
 /** Relay a message to a channel.
  * Generates an error if the client cannot send to the channel,
  * or if the channel is a local channel
@@ -841,11 +1274,18 @@ void server_relay_channel_message(struct Client* sptr, const char* name, const c
 {
   struct Channel* chptr;
   struct Client *one;
+  struct Client *sender;
   const char *client_tags;
+  const char *stext;
+  char storebuf[BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
+
+  /* A PRIVMSG to "<status><chan>" (,P<status>, #226). */
+  if (server_relay_tagged_statusmsg(sptr, name, text, 0))
+    return;
 
   if (IsLocalChannel(name) || 0 == (chptr = FindChannel(name))) {
     send_reply(sptr, ERR_NOSUCHCHANNEL, name);
@@ -871,22 +1311,38 @@ void server_relay_channel_message(struct Client* sptr, const char* name, const c
   if (feature_bool(FEAT_P10_MESSAGE_TAGS) && one && !cli_s2s_msgid(one)[0])
     s2s_mint_link_event(one);
 
-  /* Alias source rewriting: use primary's P10 numeric for S2S.
-   * The alias numeric (from BX C) is only known to BX-aware servers.
-   * The primary numeric (from N token) is universally known.
-   * Keep 'one' = alias's server link for echo suppression. */
-  if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
-    sendcmdto_set_s2s_cptr(one);  /* Preserve alias's S2S tags */
-    if (!MyUser(cli_user(sptr)->alias_primary))
-      sendcmdto_set_alias_source(sptr);
+  /* A device's line is judged and relayed as its primary's: the
+   * primary's P10 numeric for S2S (the alias numeric, from BX C, is known
+   * only to BX-aware servers; the primary's, from N, to every server),
+   * 'one' kept as the alias's server link for echo suppression.  But a
+   * refusal answers the client that sent the line -- the device, back
+   * along the link it came from, as the wall commands answer it
+   * (ms_wallchops): the primary never sent it.  An alias reaches us only
+   * from a link that knows it (BX C), so the answer never names an alias
+   * toward a legacy link (bouncer invariant #10).  The alias overrides
+   * are armed only once the line is accepted. */
+  sender = sptr;
+  if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
     sptr = cli_user(sptr)->alias_primary;
-  }
 
-  /*
-   * This first: Almost never a server/service
-   * Servers may have channel services, need to check for it here
-   */
-  if (client_can_send_to_channel(sptr, chptr, 1) || IsChannelService(sptr)) {
+  /* The copy this server stores is the line its clients are delivered
+   * (relay_store_cut): a message from a legacy origin -- or a fork
+   * origin from before the origin cut -- arrives whole, is cut for every
+   * local client by the msgq backstop, and used to be stored whole and
+   * replay a tail nobody saw live.  The relay below keeps it verbatim. */
+  stext = relay_store_cut(sptr, MSG_PRIVATE, strlen(chptr->chname), text,
+                          storebuf, sizeof(storebuf));
+
+  if (!server_relay_channel_allowed(sptr, chptr, 0)) {
+    send_reply(sender, ERR_CANNOTSENDTOCHAN, chptr->chname);
+    return;
+  }
+  if (sender != sptr) {
+    sendcmdto_set_s2s_cptr(one);  /* Preserve alias's S2S tags */
+    if (!MyUser(sptr))
+      sendcmdto_set_alias_source(sender);
+  }
+  {
     /* Set client msgid override so local clients get msgid tag.
      * Use S2S msgid if available, otherwise generate one. */
     char relay_msgid[64] = "";
@@ -899,6 +1355,19 @@ void server_relay_channel_message(struct Client* sptr, const char* name, const c
         generate_msgid(relay_msgid, sizeof(relay_msgid));
       sendcmdto_set_client_event(relay_msgid, history_event_time_ms(one));
     }
+
+#ifdef USE_ROCKSDB
+    /* No store here: write-forward AHEAD of the relay
+     * (forward_channel_history); the same msgid and time as the store
+     * below would use. */
+    if (relay_msgid[0]) {
+      char fwd_ts[32];
+
+      history_format_ms(fwd_ts, sizeof(fwd_ts), history_event_time_ms(one));
+      forward_channel_history(sptr, chptr, stext, HISTORY_PRIVMSG, relay_msgid, fwd_ts,
+                              (client_tags && *client_tags) ? client_tags : NULL);
+    }
+#endif
 
     if (client_tags && *client_tags) {
       sendcmdto_channel_butone_with_client_tags(sptr, CMD_PRIVATE, chptr, one,
@@ -921,12 +1390,11 @@ void server_relay_channel_message(struct Client* sptr, const char* name, const c
       char timestamp[32];
 
       history_format_ms(timestamp, sizeof(timestamp), history_event_time_ms(one));
-      store_channel_history(sptr, chptr, text, HISTORY_PRIVMSG, relay_msgid, timestamp, NULL);
+      store_channel_history(sptr, chptr, stext, HISTORY_PRIVMSG, relay_msgid, timestamp,
+                             (client_tags && *client_tags) ? client_tags : NULL);
     }
 #endif
   }
-  else
-    send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
 }
 
 /** Relay a notice to a channel.
@@ -941,10 +1409,16 @@ void server_relay_channel_notice(struct Client* sptr, const char* name, const ch
   struct Channel* chptr;
   struct Client *one;
   const char *client_tags;
+  const char *stext;
+  char storebuf[BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
+
+  /* A NOTICE to "<status><chan>" (,P<status>, #226). */
+  if (server_relay_tagged_statusmsg(sptr, name, text, 1))
+    return;
 
   if (IsLocalChannel(name) || 0 == (chptr = FindChannel(name)))
     return;
@@ -970,18 +1444,15 @@ void server_relay_channel_notice(struct Client* sptr, const char* name, const ch
     sptr = cli_user(sptr)->alias_primary;
   }
 
-  /*
-   * This first: Almost never a server/service
-   * Servers may have channel services, need to check for it here.
-   *
-   * IsServer bypass for +N: server-source NOTICEs are system signals
-   * (multiline truncation, etc.), not user speech.  client_can_send_to_channel
-   * already exempts IsServer from +n/+m/+M/+R/+Z/+O, so exempting +N keeps
-   * +N consistent with the other gating modes.
-   */
-  if ((client_can_send_to_channel(sptr, chptr, 1) &&
-       (!(chptr->mode.exmode & EXMODE_NONOTICES) || IsServer(sptr)))
-      || IsChannelService(sptr)) {
+  /* The copy this server stores is the line its clients are delivered
+   * (relay_store_cut): a message from a legacy origin -- or a fork
+   * origin from before the origin cut -- arrives whole, is cut for every
+   * local client by the msgq backstop, and used to be stored whole and
+   * replay a tail nobody saw live.  The relay below keeps it verbatim. */
+  stext = relay_store_cut(sptr, MSG_NOTICE, strlen(chptr->chname), text,
+                          storebuf, sizeof(storebuf));
+
+  if (server_relay_channel_allowed(sptr, chptr, 1)) {
     /* Set client msgid override so local clients get msgid tag. */
     char relay_msgid[64] = "";
     if (feature_bool(FEAT_MSGID)) {
@@ -993,6 +1464,19 @@ void server_relay_channel_notice(struct Client* sptr, const char* name, const ch
         generate_msgid(relay_msgid, sizeof(relay_msgid));
       sendcmdto_set_client_event(relay_msgid, history_event_time_ms(one));
     }
+
+#ifdef USE_ROCKSDB
+    /* No store here: write-forward AHEAD of the relay
+     * (forward_channel_history); the same msgid and time as the store
+     * below would use. */
+    if (relay_msgid[0]) {
+      char fwd_ts[32];
+
+      history_format_ms(fwd_ts, sizeof(fwd_ts), history_event_time_ms(one));
+      forward_channel_history(sptr, chptr, stext, HISTORY_NOTICE, relay_msgid, fwd_ts,
+                              (client_tags && *client_tags) ? client_tags : NULL);
+    }
+#endif
 
     if (client_tags && *client_tags) {
       sendcmdto_channel_butone_with_client_tags(sptr, CMD_NOTICE, chptr, one,
@@ -1013,10 +1497,371 @@ void server_relay_channel_notice(struct Client* sptr, const char* name, const ch
       char timestamp[32];
 
       history_format_ms(timestamp, sizeof(timestamp), history_event_time_ms(one));
-      store_channel_history(sptr, chptr, text, HISTORY_NOTICE, relay_msgid, timestamp, NULL);
+      store_channel_history(sptr, chptr, stext, HISTORY_NOTICE, relay_msgid, timestamp,
+                             (client_tags && *client_tags) ? client_tags : NULL);
     }
 #endif
   }
+}
+
+/** The wall command a status message travels as between servers:
+ * WALLCHOPS for '@', WALLHOPS for '%', WALLVOICES for '+', with the
+ * member filter that goes with it. */
+static void statusmsg_wall(char status, const char **cmd, const char **tok,
+                           unsigned int *skip)
+{
+  switch (status) {
+  case '%':
+    *cmd = MSG_WALLHOPS;
+    *tok = TOK_WALLHOPS;
+    *skip = SKIP_NONHOPS;
+    break;
+  case '+':
+    *cmd = MSG_WALLVOICES;
+    *tok = TOK_WALLVOICES;
+    *skip = SKIP_NONVOICES;
+    break;
+  default:
+    *cmd = MSG_WALLCHOPS;
+    *tok = TOK_WALLCHOPS;
+    *skip = SKIP_NONOPS;
+    break;
+  }
+}
+
+/** Relay a local user's PRIVMSG or NOTICE to a status target, "@#chan",
+ * "%#chan" or "+#chan" (#226): to the channel's members with that status
+ * or higher, as the PRIVMSG or NOTICE it is.
+ *
+ * The checks are an ordinary channel PRIVMSG's or NOTICE's, made by the
+ * same helpers (UTF8ONLY, relay_channel_refused: may speak there, +n's
+ * target limit; relay_channel_text: +C with ACTION allowed, +T, +c, +S),
+ * answered as for that command (a NOTICE is never answered with an
+ * error); there is no rule for the sender's own status (ircu has none:
+ * whoever may speak in the channel may address its ops).
+ *
+ * Between servers, a link that announced 'S' (FLAG_STATUSMSG_AWARE) gets
+ * the PRIVMSG/NOTICE itself, "<from> P|O <chan> :<text>", marked with the
+ * compact-tag segment ,P<status>; it delivers and relays it as one
+ * (server_relay_tagged_statusmsg).  Every other link gets the wall line
+ * a NOTICE to the same target always sent, "<from> WC <chan> :@ <text>"
+ * (WH "% ", WV "+ "), so legacy servers and their users get exactly that;
+ * toward an IRCv3-aware link a PRIVMSG's wall line also carries the bare
+ * ,P mark, which a fork server from before 'S' reads to deliver it as a
+ * PRIVMSG.  Local members get ":<from> PRIVMSG|NOTICE <status><chan>
+ * :<text>", with the message's one msgid and time; the sender its
+ * echo-message echo in the same form.
+ *
+ * The text is cut once, here, to fit every client form of it -- the
+ * PRIVMSG/NOTICE form and the NOTICE form legacy servers show, ":<from>
+ * NOTICE <status><chan> :<status> <text>", which is the longest and
+ * binds -- so every server and recipient gets the same text.
+ *
+ * Not stored in history (a message for the channel's ops must not be
+ * replayed to everyone who can read its history), PRIVMSG or NOTICE;
+ * no web push.
+ *
+ * @param[in] sptr The local sender.
+ * @param[in] status '@', '%' or '+'.
+ * @param[in] name The channel name (the target less its status).
+ * @param[in] text The message text.
+ * @param[in] targets Number of targets of the PRIVMSG/NOTICE.
+ * @param[in] notice Non-zero for a NOTICE.
+ */
+void relay_channel_statusmsg(struct Client *sptr, char status, const char *name,
+                             const char *text, int targets, int notice)
+{
+  struct Channel *chptr;
+  const char *mytext = text;
+  const char *wcmd, *wtok;
+  const char *cmdname = notice ? MSG_NOTICE : MSG_PRIVATE;
+  unsigned int wskip;
+  char utf8buf[BUFSIZE];
+  char cutbuf[BUFSIZE];
+  char wallbuf[BUFSIZE];
+  size_t room, nroom;
+  int utf8;
+  int need_echo;
+
+  assert(0 != sptr);
+  assert(0 != name);
+  assert(0 != text);
+
+  statusmsg_wall(status, &wcmd, &wtok, &wskip);
+
+  /* UTF8ONLY enforcement (as relay_channel_message): a refused text is
+   * answered now and alone; a sanitised one is sent as its copy, and the
+   * WARN is part of the answer to the ACCEPTED message
+   * (relay_answer_begin, below) -- never sent for one refused later. */
+  if ((utf8 = relay_utf8_check(text, utf8buf, sizeof(utf8buf))) != RELAY_UTF8_OK) {
+    if (utf8 == RELAY_UTF8_REFUSED) {
+      relay_utf8_answer(sptr, cmdname, utf8, NULL);
+      return;
+    }
+    mytext = utf8buf;
+    if (EmptyString(mytext)) {
+      if (!notice)
+        send_reply(sptr, ERR_NOTEXTTOSEND);
+      return;
+    }
+  }
+
+  if (0 == (chptr = FindChannel(name))) {
+    if (!notice)
+      send_reply(sptr, ERR_NOSUCHCHANNEL, name);
+    return;
+  }
+  if (relay_channel_refused(sptr, chptr, notice))
+    return;
+  if (!(mytext = relay_channel_text(sptr, chptr, text, mytext, targets, notice)))
+    return;
+
+  /* Cut once, to the smaller room of the client forms (above); a line
+   * with no room left is the last refusal, so it comes before the answer
+   * begins. */
+  room = relay_text_budget(sptr, cmdname, 1 + strlen(chptr->chname), 0);
+  nroom = relay_text_budget(sptr, MSG_NOTICE, 1 + strlen(chptr->chname), 2);
+  if (nroom < room)
+    room = nroom;
+  mytext = relay_cut_to(mytext, room, cutbuf, sizeof(cutbuf));
+  if (EmptyString(mytext)) {
+    if (!notice)
+      send_reply(sptr, ERR_NOTEXTTOSEND);
+    return;
+  }
+
+  need_echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
+  /* Accepted: the answer begins -- one labeled batch when it is more than
+   * one line (the WARN and the echo), the WARN out now (#224). */
+  relay_answer_begin(sptr, cmdname, utf8, 0, need_echo);
+  /* The wall line's text: the lead, then the text. */
+  ircd_snprintf(0, wallbuf, sizeof(wallbuf), "%c %s", status, mytext);
+
+  RevealDelayedJoinIfNeeded(sptr, chptr);
+
+  {
+    char msgid[64] = "";
+    char timestamp[32] = "";
+
+#ifdef USE_ROCKSDB
+    if (feature_bool(FEAT_MSGID)) {
+      uint64_t event_ms;
+      /* msgid first, then its mint time (see relay_channel_message) */
+      generate_msgid(msgid, sizeof(msgid));
+      event_ms = history_event_time_ms(NULL);
+      history_format_ms(timestamp, sizeof(timestamp), event_ms);
+      sendcmdto_set_s2s_tags(event_ms, msgid);
+    }
+#endif
+
+    if (msgid[0])
+      sendcmdto_set_client_event(msgid, history_parse_ms(timestamp));
+
+    /* No forward_channel_history / store_channel_history: not stored. */
+
+    /* Alias source rewriting (see relay_channel_message) */
+    {
+      struct Client *from = sptr;
+      const char *client_tags = cli_client_tags(sptr);
+
+      if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
+        if (!MyUser(cli_user(sptr)->alias_primary))
+          sendcmdto_set_alias_source(sptr);
+        from = cli_user(sptr)->alias_primary;
+      }
+
+      sendcmdto_set_statusmsg(mytext, notice);
+      sendcmdto_channel_butone_with_client_tags(from, wcmd, wtok, chptr,
+                         cli_from(sptr), SKIP_DEAF | SKIP_BURST | wskip, '\0',
+                         (client_tags && *client_tags) ? client_tags : NULL,
+                         "%H :%s", chptr, wallbuf);
+    }
+
+    sendcmdto_set_client_msgid(NULL);
+
+    /* Echo, as relay_channel_message's, to "<status><chan>" */
+    if (need_echo) {
+      const char *echo_ctags = cli_client_tags(sptr);
+      if (echo_ctags && *echo_ctags && CapOwnHas(sptr, CAP_MSGTAGS)) {
+        if (msgid[0])
+          sendcmdto_set_client_event(msgid, history_parse_ms(timestamp));
+        sendcmdto_one_client_tags(sptr, cmdname, sptr, echo_ctags,
+                                  "%c%H :%s", status, chptr, mytext);
+        sendcmdto_set_client_msgid(NULL);
+      } else {
+#ifdef USE_ROCKSDB
+        if (msgid[0])
+          sendcmdto_set_client_event(msgid, history_parse_ms(timestamp));
+        sendcmdto_one_tags_ext(sptr, cmdname, notice ? TOK_NOTICE : TOK_PRIVATE,
+                               sptr, msgid, "%c%H :%s", status, chptr, mytext);
+        sendcmdto_set_client_msgid(NULL);
+#else
+        sendcmdto_one_tags(sptr, cmdname, notice ? TOK_NOTICE : TOK_PRIVATE,
+                           sptr, "%c%H :%s", status, chptr, mytext);
+#endif
+      }
+    }
+  }
+}
+
+/** Deliver and relay a status message that came from another
+ * server (#226): the PRIVMSG or NOTICE it is, marked ,P<status>, from a
+ * link that announced 'S' (ms_privmsg / ms_notice), or a PRIVMSG's wall
+ * line marked with the bare ,P from an older fork server (ms_wallchops &
+ * co, via server_relay_channel_statusmsg).
+ *
+ * Handled as server_relay_channel_message handles a channel PRIVMSG (an
+ * alias sender taken as its primary, the origin's msgid and time, the
+ * client-only tags) -- except that a refusal (404, never for a NOTICE)
+ * answers the device that sent the line, not its primary -- delivered to
+ * local members with the status as ":<from> PRIVMSG|NOTICE
+ * <status><chan> :<text>", never stored, and relayed on in the forms
+ * relay_channel_statusmsg describes.
+ *
+ * @param[in] sptr The sender (a remote user).
+ * @param[in] chptr The channel.
+ * @param[in] status '@', '%' or '+'.
+ * @param[in] notice Non-zero for a NOTICE.
+ * @param[in] ptext The text, without any wall-line lead.
+ */
+static void server_relay_statusmsg_core(struct Client *sptr, struct Channel *chptr,
+                                        char status, int notice, const char *ptext)
+{
+  struct Client *one;
+  struct Client *sender;
+  const char *client_tags;
+  const char *wcmd, *wtok;
+  unsigned int wskip;
+  char wallbuf[BUFSIZE];
+
+  one = cli_from(sptr);
+  statusmsg_wall(status, &wcmd, &wtok, &wskip);
+
+  {
+    const char *s2s_tags = cli_s2s_client_tags(one);
+    client_tags = (s2s_tags && *s2s_tags) ? s2s_tags : cli_client_tags(sptr);
+  }
+
+  /* Unified msgid (see server_relay_channel_message) */
+  if (feature_bool(FEAT_P10_MESSAGE_TAGS) && !cli_s2s_msgid(one)[0])
+    s2s_mint_link_event(one);
+
+  /* A device's line is judged and relayed as its primary's (see
+   * server_relay_channel_message), but a refusal answers the client that
+   * sent the line -- the device, back along the link it came from, as the
+   * wall commands answer it (ms_wallchops): the primary never sent it.
+   * An alias reaches us only from a link that knows it (BX C), so the
+   * answer never names an alias toward a legacy link.  The alias source
+   * is armed only once the line is accepted. */
+  sender = sptr;
+  if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+    sptr = cli_user(sptr)->alias_primary;
+
+  if (!server_relay_channel_allowed(sptr, chptr, notice)) {
+    if (!notice)
+      send_reply(sender, ERR_CANNOTSENDTOCHAN, chptr->chname);
+    return;
+  }
+
+  if (sender != sptr) {
+    sendcmdto_set_s2s_cptr(one);  /* Preserve alias's S2S tags */
+    if (!MyUser(sptr))
+      sendcmdto_set_alias_source(sender);
+  }
+
+  /* The wall line toward links without 'S': the lead, then the text. */
+  ircd_snprintf(0, wallbuf, sizeof(wallbuf), "%c %s", status, ptext);
+
+  {
+    char relay_msgid[64] = "";
+
+    if (feature_bool(FEAT_MSGID)) {
+      const char *s2s_mid = (feature_bool(FEAT_P10_MESSAGE_TAGS)
+                             && cli_s2s_msgid(one)[0]) ? cli_s2s_msgid(one) : NULL;
+      if (s2s_mid)
+        ircd_strncpy(relay_msgid, s2s_mid, sizeof(relay_msgid));
+      else
+        generate_msgid(relay_msgid, sizeof(relay_msgid));
+      sendcmdto_set_client_event(relay_msgid, history_event_time_ms(one));
+    }
+
+    sendcmdto_set_statusmsg(ptext, notice);
+    sendcmdto_channel_butone_with_client_tags(sptr, wcmd, wtok, chptr, one,
+                       SKIP_DEAF | SKIP_BURST | wskip, '\0',
+                       (client_tags && *client_tags) ? client_tags : NULL,
+                       "%H :%s", chptr, wallbuf);
+
+    sendcmdto_set_client_msgid(NULL);
+  }
+}
+
+/** Deliver a wall line from another server as a status-message PRIVMSG
+ * (#226), when it is one: the line carried the bare compact tag mark ,P
+ * (an older fork server's form; a server that announced 'S' sends the
+ * PRIVMSG itself) and its text starts with exactly the lead the origin
+ * added for \a status ("@ " / "% " / "+ ", ircd_statusmsg_unlead) with
+ * text after it.  Otherwise nothing is done and the caller handles the
+ * line as the wall command it is (the NOTICE form, never stored) -- a
+ * mark on a line without its lead is not trusted.
+ *
+ * @param[in] sptr The sender (a remote user).
+ * @param[in] name The channel name.
+ * @param[in] status '@', '%' or '+' (the wall command's).
+ * @param[in] text The relayed text.
+ * @return 1 when the line was handled here, 0 when the caller handles it.
+ */
+int server_relay_channel_statusmsg(struct Client *sptr, const char *name,
+                                   char status, const char *text)
+{
+  struct Channel *chptr;
+  struct Client *one;
+  const char *ptext;
+
+  assert(0 != sptr);
+  assert(0 != name);
+  assert(0 != text);
+
+  one = cli_from(sptr);
+  if (!one || cli_s2s_statusmsg(one) != 1
+      || !(ptext = ircd_statusmsg_unlead(status, text))
+      || IsLocalChannel(name) || 0 == (chptr = FindChannel(name)))
+    return 0;
+
+  server_relay_statusmsg_core(sptr, chptr, status, 0, ptext);
+  return 1;
+}
+
+/** Deliver a PRIVMSG or NOTICE from another server addressed to a status
+ * (#226), when it is one: the line carried ,P<status>
+ * (cli_s2s_statusmsg is '@', '%' or '+').  The caller (ms_privmsg /
+ * ms_notice, through server_relay_channel_message / _notice) handles any
+ * other line as an ordinary channel message.  A status line to a channel
+ * this server does not know is dropped, as an ordinary one is.
+ *
+ * @param[in] sptr The sender.
+ * @param[in] name The channel name (the line's target, no status).
+ * @param[in] text The text.
+ * @param[in] notice Non-zero for a NOTICE.
+ * @return 1 when the line was a status message (handled here), else 0.
+ */
+static int server_relay_tagged_statusmsg(struct Client *sptr, const char *name,
+                                         const char *text, int notice)
+{
+  struct Client *one = cli_from(sptr);
+  struct Channel *chptr;
+  char status;
+
+  if (!one)
+    return 0;
+  status = cli_s2s_statusmsg(one);
+  if (status != '@' && status != '%' && status != '+')
+    return 0;
+  /* Never delivered as an ordinary channel message from here on: a line
+   * this server cannot route as the status message it is goes nowhere. */
+  if (!IsUser(sptr) || IsLocalChannel(name) || 0 == (chptr = FindChannel(name)))
+    return 1;
+  server_relay_statusmsg_core(sptr, chptr, status, notice, text);
+  return 1;
 }
 
 /** Relay a directed message.
@@ -1153,6 +1998,7 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
 {
   struct Client* acptr;
   char*          host;
+  char           cutbuf[BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != name);
@@ -1219,6 +2065,19 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
     return;
   }
 
+  /* Our own user gets ":nick!user@host NOTICE <name as written> :": cut
+   * the text to that line here (relay_cut_text) -- unless it is a service
+   * (a +k channel service), which reads the whole line as a command; a
+   * NOTICE with no room left is dropped without a reply.  (A directed
+   * PRIVMSG is not cut at all: its local target is always a +k service,
+   * and toward a services server the P10 line is what is read.) */
+  if (!IsServiceClient(acptr)) {
+    text = relay_cut_text(sptr, MSG_NOTICE, strlen(name), 0, text,
+                          cutbuf, sizeof(cutbuf));
+    if (!*text)
+      return;
+  }
+
   if (!(is_silenced(sptr, acptr, 0))) {
     /* Alias source rewrite — see relay_directed_message IsMe branch. */
     struct Client *from = sptr;
@@ -1245,26 +2104,23 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
   struct Client* acptr;
   const char* mytext = text;
   char utf8buf[BUFSIZE];
+  char cutbuf[BUFSIZE];
   char pm_msgid[64];
   char pm_timestamp[32];
+  int utf8;
 
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
 
   /* UTF8ONLY enforcement */
-  if (feature_bool(FEAT_UTF8ONLY) && !string_is_valid_utf8(text)) {
-    if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-      send_fail(sptr, "PRIVMSG", "INVALID_UTF8", NULL,
-                "Message contains invalid UTF-8 and was rejected");
+  if ((utf8 = relay_utf8_check(text, utf8buf, sizeof(utf8buf))) != RELAY_UTF8_OK) {
+    if (utf8 == RELAY_UTF8_REFUSED) {
+      relay_utf8_answer(sptr, "PRIVMSG", utf8, NULL);
       return;
     }
-    /* Warn mode: copy, sanitize, and use sanitized version */
-    ircd_strncpy(utf8buf, text, sizeof(utf8buf) - 1);
-    utf8buf[sizeof(utf8buf) - 1] = '\0';
-    string_sanitize_utf8(utf8buf);
-    send_warn(sptr, "PRIVMSG", "INVALID_UTF8", NULL,
-              "Message contained invalid UTF-8 and was sanitized");
+    /* Warn mode: use the sanitized copy; the WARN is part of the answer
+     * to the accepted message (relay_answer_begin) */
     mytext = utf8buf;
     if (EmptyString(mytext)) {
       send_reply(sptr, ERR_NOTEXTTOSEND);
@@ -1276,45 +2132,12 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
     send_reply(sptr, ERR_NOSUCHNICK, name);
     return;
   }
-  if ((!IsChannelService(acptr) &&
-       check_target_limit(sptr, acptr, cli_name(acptr), 0)) ||
-      is_silenced(sptr, acptr, 0))
+  if (relay_private_refused(sptr, acptr, 0))
     return;
-
-  /*
-   * +R check, if target is +R and we're not +r (or opered) then
-   * deny the message.
-   */
-  if (IsAccountOnly(acptr) && !IsAccount(sptr) && !IsOper(sptr) && (acptr != sptr)) {
-    send_reply(sptr, ERR_ACCOUNTONLY, cli_name(acptr), "PRIVMSG", cli_name(acptr));
-    return;
-  }
-
-  /*
-   * +D check, if target is +D and we're not opered then deny
-   * the message.
-   */
-  if (IsPrivDeaf(acptr) && !IsOper(sptr) && (acptr != sptr)) {
-    send_reply(sptr, ERR_PRIVDEAF, cli_name(acptr), "PRIVMSG", cli_name(acptr));
-    return;
-  }
-
-  if ((IsRestrictPrivMsg(sptr) || IsCommonChansOnly(acptr)) && !IsAnOper(sptr) &&
-      !common_chan_count(acptr, sptr, 1) && (sptr != acptr)) {
-    send_reply(sptr, ERR_COMMONCHANSONLY, cli_name(acptr), "PRIVMSG");
-    return;
-  }
-
-  /*
-   * send away message if user away
-   */
-  if (cli_user(acptr) && cli_user(acptr)->away)
-    send_reply(sptr, RPL_AWAY, cli_name(acptr), away_text_for(sptr, cli_user(acptr)->away));
-  /*
-   * deliver the message
-   */
-  if (MyUser(acptr))
-    add_target(acptr, sptr);
+  relay_answer_begin(sptr, "PRIVMSG", utf8,
+                     cli_user(acptr) && cli_user(acptr)->away,
+                     feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
+  relay_private_accepted(sptr, acptr, 0);
 
   /* Generate shared msgid + timestamp for alias forwarding, echo, and history */
   pm_msgid[0] = '\0';
@@ -1325,6 +2148,21 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
     history_format_ms(pm_timestamp, sizeof(pm_timestamp),
                       history_event_time_ms(NULL));
   }
+
+  /* Cut once, here, to what ":nick!user@host PRIVMSG <their nick> :"
+   * leaves of 510, and the session echo's BX frame when the sender has
+   * other devices (relay_dm_text_budget): the recipient (and its
+   * aliases), the sender's echo and session, other servers, the history
+   * row and a web push all get this text.  Not for a service: the
+   * service reads the P10 line, which carries the whole client line
+   * (services traffic is neither stored nor pushed), and a command cut
+   * here would run with its argument cut short.  The sender's echo of
+   * such a DM is left to the output backstop. */
+  if (!IsServiceClient(acptr))
+    mytext = relay_cut_to(mytext,
+                          relay_dm_text_budget(sptr, MSG_PRIVATE, acptr,
+                                               strlen(pm_msgid), 0, 0),
+                          cutbuf, sizeof(cutbuf));
 
   /* Alias source rewriting for S2S legacy compat.
    * If target is on the primary's server direction, keep alias numeric
@@ -1341,7 +2179,21 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
         from = sptr;
     }
 
-    if (client_tags && *client_tags && MyConnect(acptr) && CapActive(acptr, CAP_MSGTAGS)) {
+    if (acptr == sptr && !(feature_bool(FEAT_CAP_echo_message)
+                           && CapOwnHas(sptr, CAP_ECHOMSG))) {
+      /* A message to yourself without echo-message: this copy is the
+       * delivered message, not the answer to the PRIVMSG, so it carries
+       * no label and the PRIVMSG is answered by ACK (labeled-response:
+       * only the echo-message copy of a message to oneself is labeled).
+       * With echo-message the client is sent the same line twice, and the
+       * first -- this one, on the paths below -- keeps the label: the
+       * labeled echo, as the client sees it, then the unlabeled copy. */
+      if (pm_msgid[0])
+        sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
+      sendcmdto_one_delivery(from, CMD_PRIVATE, acptr, client_tags,
+                             "%C :%s", acptr, mytext);
+      sendcmdto_set_client_msgid(NULL);
+    } else if (client_tags && *client_tags && MyConnect(acptr) && CapActive(acptr, CAP_MSGTAGS)) {
       /* Set msgid override so format_message_tags_with_client includes it */
       if (pm_msgid[0])
         sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
@@ -1382,94 +2234,35 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
     sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
 
   /* Echo outgoing PM to other members of the sender's bouncer session */
-  bounce_echo_pm_to_session(sptr, acptr, CMD_PRIVATE, mytext, pm_msgid);
-
-  /* Echo private message back to sender if they have echo-message cap */
-#ifdef USE_ROCKSDB
-  {
-    int need_echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
-
-    if (need_echo) {
-      const char *echo_client_tags = cli_client_tags(sptr);
-      if (echo_client_tags && *echo_client_tags && CapActive(sptr, CAP_MSGTAGS)) {
-        /* Include client-only tags in echo per IRCv3 echo-message spec */
-        char echo_tagbuf[4608];
-        int tpos = 0;
-        echo_tagbuf[0] = '@';
-        tpos = 1;
-        /* Client tags first */
-        tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, "%s", echo_client_tags);
-        /* Then server tags: label, msgid, time */
-        if (cli_label(sptr)[0] && CapActive(sptr, CAP_LABELEDRESP) && !cli_label_responded(sptr)) {
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, ";label=%s", cli_label(sptr));
-          cli_label_responded(sptr) = 1;
-        }
-        if (pm_msgid[0])
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, ";msgid=%s", pm_msgid);
-        if (feature_bool(FEAT_CAP_server_time) && CapActive(sptr, CAP_SERVERTIME)) {
-          /* The echo carries the message's one time (the stored row's),
-           * not the wall clock at send. */
-          char iso[40];
-          history_format_iso_ms(iso, sizeof(iso),
-                                pm_timestamp[0] ? history_parse_ms(pm_timestamp)
-                                                : history_event_time_ms(NULL));
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos,
-                           ";time=%s", iso);
-        }
-        echo_tagbuf[tpos] = '\0';
-        sendrawto_one(sptr, "%s :%s!%s@%s PRIVMSG %C :%s",
-                      echo_tagbuf, cli_name(sptr), cli_user(sptr)->username,
-                      cli_user(sptr)->host, acptr, mytext);
-      } else {
-        sendcmdto_one_tags_ext(sptr, CMD_PRIVATE, sptr, pm_msgid,
-                               "%C :%s", acptr, mytext);
-      }
-    }
-    sendcmdto_set_client_msgid(NULL);
-
-    /* Store private message in history database (if enabled) */
-    if (pm_msgid[0])
-      store_private_history(sptr, acptr, mytext, HISTORY_PRIVMSG, pm_msgid, pm_timestamp,
+  bounce_echo_pm_to_session(sptr, acptr, CMD_PRIVATE, mytext, pm_msgid,
+                            history_parse_ms(pm_timestamp),
                             cli_client_tags(sptr));
+
+  /* Echo private message back to sender if they have echo-message cap.
+   * With client-only tags (+reply, an edit tag) it goes out as a channel
+   * message's echo does (relay_channel_message): the client tags, then
+   * this answer's batch or label, and the event's tags on the sender's
+   * own caps -- the msgid and time armed above, account, the oper and bot
+   * tags -- as every other copy of the message has them.  The innermost
+   * batch on the connection is this line's own (send.c's nesting model:
+   * an async LIST's batch is detached between its lines). */
+  if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
+    const char *echo_client_tags = cli_client_tags(sptr);
+
+    if (echo_client_tags && *echo_client_tags && CapOwnHas(sptr, CAP_MSGTAGS))
+      sendcmdto_one_client_tags(sptr, MSG_PRIVATE, sptr, echo_client_tags,
+                                "%C :%s", acptr, mytext);
+    else
+      sendcmdto_one_tags_ext(sptr, CMD_PRIVATE, sptr, pm_msgid,
+                             "%C :%s", acptr, mytext);
   }
-#else
-  {
-    int need_echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
-    if (need_echo) {
-      const char *echo_client_tags = cli_client_tags(sptr);
-      if (echo_client_tags && *echo_client_tags && CapActive(sptr, CAP_MSGTAGS)) {
-        char echo_tagbuf[4608];
-        int tpos = 0;
-        echo_tagbuf[0] = '@';
-        tpos = 1;
-        tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, "%s", echo_client_tags);
-        if (cli_label(sptr)[0] && CapActive(sptr, CAP_LABELEDRESP) && !cli_label_responded(sptr)) {
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, ";label=%s", cli_label(sptr));
-          cli_label_responded(sptr) = 1;
-        }
-        if (pm_msgid[0])
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos, ";msgid=%s", pm_msgid);
-        if (feature_bool(FEAT_CAP_server_time) && CapActive(sptr, CAP_SERVERTIME)) {
-          /* The echo carries the message's one time (the stored row's),
-           * not the wall clock at send. */
-          char iso[40];
-          history_format_iso_ms(iso, sizeof(iso),
-                                pm_timestamp[0] ? history_parse_ms(pm_timestamp)
-                                                : history_event_time_ms(NULL));
-          tpos += snprintf(echo_tagbuf + tpos, sizeof(echo_tagbuf) - tpos,
-                           ";time=%s", iso);
-        }
-        echo_tagbuf[tpos] = '\0';
-        sendrawto_one(sptr, "%s :%s!%s@%s PRIVMSG %C :%s",
-                      echo_tagbuf, cli_name(sptr), cli_user(sptr)->username,
-                      cli_user(sptr)->host, acptr, mytext);
-      } else {
-        sendcmdto_one_tags_ext(sptr, CMD_PRIVATE, sptr, pm_msgid,
-                               "%C :%s", acptr, mytext);
-      }
-    }
-    sendcmdto_set_client_msgid(NULL);
-  }
+  sendcmdto_set_client_msgid(NULL);
+
+#ifdef USE_ROCKSDB
+  /* Store private message in history database (if enabled) */
+  if (pm_msgid[0])
+    store_private_history(sptr, acptr, mytext, HISTORY_PRIVMSG, pm_msgid, pm_timestamp,
+                          cli_client_tags(sptr));
 #endif
 }
 
@@ -1486,26 +2279,23 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
   struct Client* acptr;
   const char* mytext = text;
   char utf8buf[BUFSIZE];
+  char cutbuf[BUFSIZE];
   char pm_msgid[64];
   char pm_timestamp[32];
+  int utf8;
 
   assert(0 != sptr);
   assert(0 != name);
   assert(0 != text);
 
   /* UTF8ONLY enforcement */
-  if (feature_bool(FEAT_UTF8ONLY) && !string_is_valid_utf8(text)) {
-    if (feature_bool(FEAT_UTF8ONLY_STRICT)) {
-      send_fail(sptr, "NOTICE", "INVALID_UTF8", NULL,
-                "Message contains invalid UTF-8 and was rejected");
+  if ((utf8 = relay_utf8_check(text, utf8buf, sizeof(utf8buf))) != RELAY_UTF8_OK) {
+    if (utf8 == RELAY_UTF8_REFUSED) {
+      relay_utf8_answer(sptr, "NOTICE", utf8, NULL);
       return;
     }
-    /* Warn mode: copy, sanitize, and use sanitized version */
-    ircd_strncpy(utf8buf, text, sizeof(utf8buf) - 1);
-    utf8buf[sizeof(utf8buf) - 1] = '\0';
-    string_sanitize_utf8(utf8buf);
-    send_warn(sptr, "NOTICE", "INVALID_UTF8", NULL,
-              "Message contained invalid UTF-8 and was sanitized");
+    /* Warn mode: use the sanitized copy; the WARN is part of the answer
+     * to the accepted message (relay_answer_begin) */
     mytext = utf8buf;
     if (EmptyString(mytext))
       return;
@@ -1513,40 +2303,11 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
 
   if (0 == (acptr = FindUser(name)))
     return;
-  if ((!IsChannelService(acptr) && 
-       check_target_limit(sptr, acptr, cli_name(acptr), 0)) ||
-      is_silenced(sptr, acptr, 0))
+  if (relay_private_refused(sptr, acptr, 1))
     return;
-
-  /*
-   * +R check, if target is +R and we're not +r (or opered) then
-   * deny the message.
-   */
-  if (IsAccountOnly(acptr) && !IsAccount(sptr) && !IsOper(sptr) && (acptr != sptr)) {
-    send_reply(sptr, ERR_ACCOUNTONLY, cli_name(acptr), "NOTICE", cli_name(acptr));
-    return;
-  }
-
-  /*
-   * +D check, if target is +D and we're not opered then deny
-   * the message.
-   */
-  if (IsPrivDeaf(acptr) && !IsOper(sptr) && (acptr != sptr)) {
-    send_reply(sptr, ERR_PRIVDEAF, cli_name(acptr), "NOTICE", cli_name(acptr));
-    return;
-  }
-
-  if ((IsRestrictPrivMsg(sptr) || IsCommonChansOnly(acptr)) && !IsAnOper(sptr) &&
-      !common_chan_count(acptr, sptr, 1) && (sptr != acptr)) {
-    send_reply(sptr, ERR_COMMONCHANSONLY, cli_name(acptr), "NOTICE");
-    return;
-  }
-
-  /*
-   * deliver the message
-   */
-  if (MyUser(acptr))
-    add_target(acptr, sptr);
+  relay_answer_begin(sptr, "NOTICE", utf8, 0,
+                     feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
+  relay_private_accepted(sptr, acptr, 1);
 
   /* Generate shared msgid + timestamp for alias forwarding, echo, and history */
   pm_msgid[0] = '\0';
@@ -1557,6 +2318,13 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
     history_format_ms(pm_timestamp, sizeof(pm_timestamp),
                       history_event_time_ms(NULL));
   }
+
+  /* Cut once, here (see relay_private_message); not for a service. */
+  if (!IsServiceClient(acptr))
+    mytext = relay_cut_to(mytext,
+                          relay_dm_text_budget(sptr, MSG_NOTICE, acptr,
+                                               strlen(pm_msgid), 0, 0),
+                          cutbuf, sizeof(cutbuf));
 
   /* Alias source rewriting (see relay_private_message) */
   {
@@ -1570,7 +2338,16 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
         from = sptr;
     }
 
-    if (client_tags && *client_tags && MyConnect(acptr) && CapActive(acptr, CAP_MSGTAGS)) {
+    if (acptr == sptr && !(feature_bool(FEAT_CAP_echo_message)
+                           && CapOwnHas(sptr, CAP_ECHOMSG))) {
+      /* A notice to yourself without echo-message: the delivered
+       * message, unlabeled; ACK answers (see relay_private_message). */
+      if (pm_msgid[0])
+        sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
+      sendcmdto_one_delivery(from, CMD_NOTICE, acptr, client_tags,
+                             "%C :%s", acptr, mytext);
+      sendcmdto_set_client_msgid(NULL);
+    } else if (client_tags && *client_tags && MyConnect(acptr) && CapActive(acptr, CAP_MSGTAGS)) {
       if (pm_msgid[0])
         sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
       sendcmdto_one_client_tags(from, MSG_NOTICE, acptr, client_tags,
@@ -1604,34 +2381,32 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
   if (pm_msgid[0])
     sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
 
-  /* Echo outgoing notice to other members of the sender's bouncer session */
-  bounce_echo_pm_to_session(sptr, acptr, CMD_NOTICE, mytext, pm_msgid);
-
-  /* Echo private notice back to sender if they have echo-message cap */
-#ifdef USE_ROCKSDB
-  {
-    int need_echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
-
-    if (need_echo) {
-      sendcmdto_one_tags_ext(sptr, CMD_NOTICE, sptr, pm_msgid,
-                             "%C :%s", acptr, mytext);
-    }
-    sendcmdto_set_client_msgid(NULL);
-
-    /* Store private notice in history database (if enabled) */
-    if (pm_msgid[0])
-      store_private_history(sptr, acptr, mytext, HISTORY_NOTICE, pm_msgid, pm_timestamp,
+  /* Echo outgoing notice to other members of the sender's bouncer session,
+   * with the sender's client-only tags as a PRIVMSG's (#229). */
+  bounce_echo_pm_to_session(sptr, acptr, CMD_NOTICE, mytext, pm_msgid,
+                            history_parse_ms(pm_timestamp),
                             cli_client_tags(sptr));
-  }
-#else
-  {
-    int need_echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
-    if (need_echo) {
+
+  /* Echo private notice back to sender if they have echo-message cap,
+   * with its client-only tags as a PRIVMSG's echo (relay_private_message):
+   * the recipient, the history row and the session copies carry them. */
+  if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
+    const char *echo_client_tags = cli_client_tags(sptr);
+
+    if (echo_client_tags && *echo_client_tags && CapOwnHas(sptr, CAP_MSGTAGS))
+      sendcmdto_one_client_tags(sptr, MSG_NOTICE, sptr, echo_client_tags,
+                                "%C :%s", acptr, mytext);
+    else
       sendcmdto_one_tags_ext(sptr, CMD_NOTICE, sptr, pm_msgid,
                              "%C :%s", acptr, mytext);
-    }
-    sendcmdto_set_client_msgid(NULL);
   }
+  sendcmdto_set_client_msgid(NULL);
+
+#ifdef USE_ROCKSDB
+  /* Store private notice in history database (if enabled) */
+  if (pm_msgid[0])
+    store_private_history(sptr, acptr, mytext, HISTORY_NOTICE, pm_msgid, pm_timestamp,
+                          cli_client_tags(sptr));
 #endif
 }
 
@@ -1647,7 +2422,9 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
   struct Client* from;
   const char *client_tags;
   char pm_msgid[64];
+  char storebuf[BUFSIZE];  /* the stored copy, as delivered here (relay_store_cut) */
   char pm_timestamp[32];
+  char fallback_of[S2S_MSGID_BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != name);
@@ -1660,6 +2437,8 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
     struct Client *one = cli_from(sptr);
     const char *s2s_tags = cli_s2s_client_tags(one);
     client_tags = (s2s_tags && *s2s_tags) ? s2s_tags : cli_client_tags(sptr);
+    /* A multiline fallback line (,F): see store_relayed_pm(). */
+    ircd_strncpy(fallback_of, cli_s2s_fallback(one), sizeof(fallback_of));
   }
   from = sptr;
 
@@ -1738,6 +2517,8 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
       sendcmdto_set_s2s_cptr(cli_from(sptr));
       if (pm_msgid[0])
         sendcmdto_set_s2s_tags(history_parse_ms(pm_timestamp), pm_msgid);
+      if (fallback_of[0])
+        sendcmdto_set_s2s_fallback(fallback_of);  /* pass the mark on */
       sendcmdto_one_tags_with_client(send_from, CMD_PRIVATE, acptr,
                                      pm_msgid, client_tags,
                                      "%C :%s", acptr, text);
@@ -1746,16 +2527,24 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
     sendcmdto_set_client_msgid(NULL);
   }
 
-  /* Forward PM to all aliases of the target bouncer primary */
-  bounce_forward_pm_to_aliases(sptr, acptr, cli_from(sptr), CMD_PRIVATE, text,
-                               pm_msgid, history_parse_ms(pm_timestamp),
-                               client_tags);
+  /* Forward PM to all aliases of the target bouncer primary -- not
+   * a multiline fallback line (,F): the originating server served every
+   * device of the target itself (process_multiline_batch), so a copy here
+   * gave a device the preview a second time. */
+  if (!fallback_of[0])
+    bounce_forward_pm_to_aliases(sptr, acptr, cli_from(sptr), CMD_PRIVATE, text,
+                                 pm_msgid, history_parse_ms(pm_timestamp),
+                                 client_tags);
 
 #ifdef USE_ROCKSDB
   /* Store server-relayed private message in history database (if enabled) */
   if (pm_msgid[0])
-    store_private_history(from, acptr, text, HISTORY_PRIVMSG, pm_msgid, pm_timestamp,
-                          client_tags);
+    store_relayed_pm(from, acptr,
+                     IsServiceClient(acptr) ? text
+                     : relay_store_cut(from, MSG_PRIVATE, strlen(cli_name(acptr)),
+                                       text, storebuf, sizeof(storebuf)),
+                     HISTORY_PRIVMSG, pm_msgid, pm_timestamp,
+                     client_tags, fallback_of);
 #endif
 }
 
@@ -1772,7 +2561,9 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
   struct Client* from;
   const char *client_tags;
   char pm_msgid[64];
+  char storebuf[BUFSIZE];  /* the stored copy, as delivered here (relay_store_cut) */
   char pm_timestamp[32];
+  char fallback_of[S2S_MSGID_BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != name);
@@ -1785,6 +2576,8 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
     struct Client *one = cli_from(sptr);
     const char *s2s_tags = cli_s2s_client_tags(one);
     client_tags = (s2s_tags && *s2s_tags) ? s2s_tags : cli_client_tags(sptr);
+    /* A multiline fallback line (,F): see store_relayed_pm(). */
+    ircd_strncpy(fallback_of, cli_s2s_fallback(one), sizeof(fallback_of));
   }
   from = sptr;
 
@@ -1839,22 +2632,40 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
         && cli_from(send_from) == cli_from(acptr))
       send_from = sptr;
 
+    /* A NOTICE that answers a forwarded command (VERSION's library lines
+     * and LUSERS' connection count, to a remote requester) carries that
+     * command's compact msgid.  A labeled command's goes in the
+     * command's batch, opened here when it comes first (the answering
+     * server sends them before the terminal numeric), and held open
+     * when the batch is DRAINING.  The compact msgid names the command,
+     * not this NOTICE, and every NOTICE of the reply carries it: each
+     * gets a msgid of its own, labeled or not. */
+    struct ForwardedLabel *fl = NULL;
+    struct Client *owner = acptr;
+    if (MyConnect(acptr) && feature_bool(FEAT_CAP_labeled_response)) {
+      const char *incoming_msgid = (cli_from(sptr) && cli_s2s_msgid(cli_from(sptr))[0])
+                                    ? cli_s2s_msgid(cli_from(sptr)) : "";
+      fl = fwd_label_find_for(acptr, incoming_msgid, &owner);
+      if ((fl || (IsServer(sptr) && fwd_label_is_echo(incoming_msgid)))
+          && pm_msgid[0])
+        generate_msgid(pm_msgid, sizeof(pm_msgid));
+      if (fl && fl->fl_plain)
+        fl = NULL;   /* an unlabeled command's: delivered as usual */
+    }
+
     /* Set client msgid so local client gets @msgid= tag */
     if (pm_msgid[0])
       sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
 
-    /* Check for forwarded label batch in DRAINING state */
-    if (MyConnect(acptr) && feature_bool(FEAT_CAP_labeled_response)) {
-      const char *incoming_msgid = (cli_from(sptr) && cli_s2s_msgid(cli_from(sptr))[0])
-                                    ? cli_s2s_msgid(cli_from(sptr)) : "";
-      struct ForwardedLabel *fl = fwd_label_find_draining(acptr, incoming_msgid);
-      if (fl) {
-        sendcmdto_set_fwd_batch(fl->fl_batch_id);
-        sendcmdto_one_tags_ext(send_from, CMD_NOTICE, acptr, pm_msgid,
-                               "%C :%s", acptr, text);
-        /* Stay DRAINING -- more trailing messages may follow */
-        delivered = 1;
-      }
+    if (fl) {
+      /* (a bouncer device's command: its entry and its answer, owner) */
+      if (fl->fl_state == FWD_LABEL_PENDING)
+        fwd_label_open_batch(owner, fl);
+      sendcmdto_set_fwd_batch(fl->fl_batch_id);
+      sendcmdto_one_tags_ext(send_from, CMD_NOTICE, owner, pm_msgid,
+                             "%C :%s", acptr, text);
+      /* The batch stays as it is -- the terminal numeric closes it */
+      delivered = 1;
     }
 
     if (!delivered) {
@@ -1870,6 +2681,8 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
         sendcmdto_set_s2s_cptr(cli_from(sptr));
         if (pm_msgid[0])
           sendcmdto_set_s2s_tags(history_parse_ms(pm_timestamp), pm_msgid);
+        if (fallback_of[0])
+          sendcmdto_set_s2s_fallback(fallback_of);  /* pass the mark on */
         sendcmdto_one_tags_with_client(send_from, CMD_NOTICE, acptr,
                                        pm_msgid, client_tags,
                                        "%C :%s", acptr, text);
@@ -1879,16 +2692,24 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
     sendcmdto_set_client_msgid(NULL);
   }
 
-  /* Forward notice to all aliases of the target bouncer primary */
-  bounce_forward_pm_to_aliases(sptr, acptr, cli_from(sptr), CMD_NOTICE, text,
-                               pm_msgid, history_parse_ms(pm_timestamp),
-                               client_tags);
+  /* Forward notice to all aliases of the target bouncer primary -- not
+   * a multiline fallback line (,F): the originating server served every
+   * device of the target itself (process_multiline_batch), so a copy here
+   * gave a device the preview a second time. */
+  if (!fallback_of[0])
+    bounce_forward_pm_to_aliases(sptr, acptr, cli_from(sptr), CMD_NOTICE, text,
+                                 pm_msgid, history_parse_ms(pm_timestamp),
+                                 client_tags);
 
 #ifdef USE_ROCKSDB
   /* Store server-relayed private notice in history database (if enabled) */
   if (pm_msgid[0])
-    store_private_history(from, acptr, text, HISTORY_NOTICE, pm_msgid, pm_timestamp,
-                          client_tags);
+    store_relayed_pm(from, acptr,
+                     IsServiceClient(acptr) ? text
+                     : relay_store_cut(from, MSG_NOTICE, strlen(cli_name(acptr)),
+                                       text, storebuf, sizeof(storebuf)),
+                     HISTORY_NOTICE, pm_msgid, pm_timestamp,
+                     client_tags, fallback_of);
 #endif
 }
 
@@ -1903,6 +2724,7 @@ void relay_masked_message(struct Client* sptr, const char* mask, const char* tex
 {
   const char* s;
   int   host_mask = 0;
+  char  cutbuf[BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != mask);
@@ -1926,6 +2748,17 @@ void relay_masked_message(struct Client* sptr, const char* mask, const char* tex
   if ('@' == *++s) {
     host_mask = 1;
     ++s;
+  }
+
+  /* Every matching user, here and on every server, gets
+   * ":nick!user@host PRIVMSG <mask> :": cut the text to that line once,
+   * here (relay_cut_text).  A mask so long that it leaves no room for
+   * any text is refused rather than sent cut into the mask. */
+  text = relay_cut_text(sptr, MSG_PRIVATE, strlen(mask), 0, text,
+                        cutbuf, sizeof(cutbuf));
+  if (!*text) {
+    send_reply(sptr, ERR_INPUTTOOLONG);
+    return;
   }
 
   sendcmdto_match_butone(sptr, CMD_PRIVATE, s,
@@ -1945,6 +2778,7 @@ void relay_masked_notice(struct Client* sptr, const char* mask, const char* text
 {
   const char* s;
   int   host_mask = 0;
+  char  cutbuf[BUFSIZE];
 
   assert(0 != sptr);
   assert(0 != mask);
@@ -1969,6 +2803,12 @@ void relay_masked_notice(struct Client* sptr, const char* mask, const char* text
     host_mask = 1;
     ++s;
   }
+
+  /* Cut here (see relay_masked_message); no room left: dropped. */
+  text = relay_cut_text(sptr, MSG_NOTICE, strlen(mask), 0, text,
+                        cutbuf, sizeof(cutbuf));
+  if (!*text)
+    return;
 
   sendcmdto_match_butone(sptr, CMD_NOTICE, s,
 			 IsServer(cli_from(sptr)) ? cli_from(sptr) : 0,

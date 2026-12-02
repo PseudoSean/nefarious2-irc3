@@ -28,6 +28,8 @@
 
 #include "bouncer_session.h"
 #include "capab.h"
+#include "cap_line.h"
+#include "s_debug.h"
 #include "authtoken.h"
 #include "client.h"
 #include "ircd.h"
@@ -50,6 +52,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct capabilities {
+  enum Capab cap;
+  char *capstr;
+  unsigned long flags;
+  char *name;
+  int namelen;
+  int feat;
+  char *value;           /**< CAP 302 value (e.g., "PLAIN,EXTERNAL" for sasl) */
+};
+static const struct capabilities *cap_named(const char *name);
+
+/** The capabilities some client was told are offered (listed by CAP LS,
+ * or ACKed) since their last CAP DEL.  A CAP NEW for one of them changes
+ * only its value: news for a CAP 302 client, nothing for an older one,
+ * which sees no values.  One set for the server: every change of what CAP
+ * LS lists is announced, so the clients that know of a capability are all
+ * of them or none. */
+static struct CapSet cap_announced;
+static int cap_offered_at(const struct capabilities *cap,
+                          unsigned short version);
+static int cap_offered_to(struct Client *sptr, const struct capabilities *cap);
+static const char *cap_new_value(const struct capabilities *cap,
+                                 const char *value);
+static void cap_take_away(struct Client *cptr, const struct capabilities *cap);
+static int cap_change_untold(struct Client *cptr,
+                             const struct capabilities *cap, int available);
+
 /* ---------------------------------------------------------------------------
  * CAP notify batching for rehash
  *
@@ -62,13 +91,14 @@
 #define CAP_BATCH_MAX 64
 
 /** Maximum length of aggregated CAP string */
-#define CAP_BATCH_BUFSIZE 1024
 
 /** Pending CAP change entry */
 struct cap_batch_entry {
   char capname[64];    /**< CAP name (e.g., "draft/multiline") */
   char value[256];     /**< Optional value (e.g., "max-bytes=4096") */
   int available;       /**< 1 for NEW, 0 for DEL */
+  int known;           /**< A NEW of a capability already announced
+                        *   (cap_announced): only its value changes */
 };
 
 /** CAP notify batch state */
@@ -92,7 +122,7 @@ static struct {
 static int
 cap_notify_wanted(struct Client *cptr)
 {
-  return CapActive(cptr, CAP_CAPNOTIFY) || cli_capab_version(cptr) >= 302;
+  return CapOwnHas(cptr, CAP_CAPNOTIFY) || cli_capab_version(cptr) >= 302;
 }
 
 /** Begin batching CAP notify calls.
@@ -107,7 +137,8 @@ void cap_notify_begin_batch(void)
 /** Add a CAP change to the batch buffer.
  * @return 1 if buffered, 0 if buffer full (should send immediately)
  */
-static int cap_batch_add(const char *capname, int available, const char *value)
+static int cap_batch_add(const char *capname, int available, const char *value,
+                         int known)
 {
   struct cap_batch_entry *entry;
   int i;
@@ -119,6 +150,7 @@ static int cap_batch_add(const char *capname, int available, const char *value)
   for (i = 0; i < cap_batch.count; i++) {
     if (!strcmp(cap_batch.entries[i].capname, capname)) {
       cap_batch.entries[i].available = available;
+      cap_batch.entries[i].known = known;
       if (value && *value)
         ircd_strncpy(cap_batch.entries[i].value, value, sizeof(cap_batch.entries[i].value) - 1);
       else
@@ -132,12 +164,100 @@ static int cap_batch_add(const char *capname, int available, const char *value)
   ircd_strncpy(entry->capname, capname, sizeof(entry->capname) - 1);
   entry->capname[sizeof(entry->capname) - 1] = '\0';
   entry->available = available;
+  entry->known = known;
   if (value && *value)
     ircd_strncpy(entry->value, value, sizeof(entry->value) - 1);
   else
     entry->value[0] = '\0';
 
   return 1;
+}
+
+/** Whether \a cptr takes CAP 302's additions in CAP NEW/DEL: values
+ * (sasl=PLAIN,EXTERNAL) and the sts capability, as CAP LS gives them
+ * only to a CAP LS 302 client.  A client with cap-notify from a plain
+ * CAP LS gets bare names and no sts.
+ * @param[in] cptr Local client.
+ * @return Non-zero for a CAP 302 client. */
+static int
+cap_notify_v302(struct Client *cptr)
+{
+  return cli_capab_version(cptr) >= 302;
+}
+
+/** The longest list one CAP NEW/DEL line carries: with ":<server> CAP
+ * <nick> NEW :" and the CRLF the line stays under 512 bytes, unless the
+ * server name and the nick are long enough to leave it less room
+ * (cap_batch_send()). */
+#define CAP_LINE_LIST 400
+
+/** Send the batched changes of one kind to \a to, as many CAP lines as
+ * they need, each under 512 bytes and never splitting a name or value
+ * (to NULL: log them instead).
+ * @param[in] to        Local client, or NULL to log.
+ * @param[in] available 1 for the NEW list, 0 for the DEL list.
+ * @param[in] v302      A CAP 302 client: values and sts.  Others get bare
+ *                      names, no sts, and no NEW that only changes a
+ *                      value (it would tell them nothing). */
+static void
+cap_batch_send(struct Client *to, int available, int v302)
+{
+  char buf[CAP_LINE_LIST + 1], item[sizeof(cap_batch.entries[0].capname)
+                                    + sizeof(cap_batch.entries[0].value) + 1];
+  int len = 0, i, room = CAP_LINE_LIST;
+
+  /* What 510 bytes leave the list after ":<server> CAP <nick> NEW :". */
+  if (to) {
+    int head = (int)(strlen(cli_name(&me)) + strlen(cli_name(to)))
+               + (int)sizeof(": CAP  NEW :") - 1;
+    if (BUFSIZE - 2 - head < room)
+      room = BUFSIZE - 2 - head;
+  }
+
+  for (i = 0; i <= cap_batch.count; i++) {
+    int n = 0;
+
+    if (i < cap_batch.count) {
+      struct cap_batch_entry *entry = &cap_batch.entries[i];
+
+      if (!entry->available != !available)
+        continue;
+      if (!v302 && (!strcmp(entry->capname, "sts")
+                    || (available && entry->known)))
+        continue;
+      if (to) {
+        const struct capabilities *cap = cap_named(entry->capname);
+
+        if (cap && cap_change_untold(to, cap, available))
+          continue;
+      }
+      if (v302 && entry->value[0])
+        ircd_snprintf(0, item, sizeof(item), "%s=%s", entry->capname,
+                      entry->value);
+      else
+        ircd_strncpy(item, entry->capname, sizeof(item));
+      n = strlen(item);
+    }
+    /* Flush before an item that does not fit, and at the end. */
+    if (len && (i == cap_batch.count || len + 1 + n > room)) {
+      if (to)
+        sendrawto_one(to, ":%s CAP %s %s :%s", cli_name(&me), cli_name(to),
+                      available ? "NEW" : "DEL", buf);
+      else
+        log_write(LS_SYSTEM, L_INFO, 0, "CAP notify: %s %s",
+                  available ? "NEW" : "DEL", buf);
+      len = 0;
+    }
+    if (i == cap_batch.count)
+      break;
+    if (n > room)
+      n = room;               /* one item longer than a line: cut it */
+    if (len)
+      buf[len++] = ' ';
+    memcpy(buf + len, item, n);
+    len += n;
+    buf[len] = '\0';
+  }
 }
 
 /** Flush batched CAP notifications.
@@ -147,10 +267,6 @@ static int cap_batch_add(const char *capname, int available, const char *value)
 void cap_notify_flush(void)
 {
   struct Client *cptr;
-  char new_buf[CAP_BATCH_BUFSIZE];
-  char del_buf[CAP_BATCH_BUFSIZE];
-  int new_len = 0, del_len = 0;
-  int i;
 
   if (!cap_batch.active) {
     cap_batch.count = 0;
@@ -162,68 +278,81 @@ void cap_notify_flush(void)
   if (cap_batch.count == 0)
     return;
 
-  /* Build aggregated NEW and DEL strings */
-  new_buf[0] = '\0';
-  del_buf[0] = '\0';
+  /* No NEW for a capability that CAP LS does not offer once the batch is
+   * done (a CAP 302 client's view); sasl's and draft/webpush's values as
+   * they stand now, since the same rehash may have changed them after
+   * the entry was queued. */
+  {
+    int i, kept = 0;
 
-  for (i = 0; i < cap_batch.count; i++) {
-    struct cap_batch_entry *entry = &cap_batch.entries[i];
+    for (i = 0; i < cap_batch.count; i++) {
+      struct cap_batch_entry *entry = &cap_batch.entries[i];
+      const struct capabilities *cap = cap_named(entry->capname);
 
-    if (entry->available) {
-      /* CAP NEW - include value if present */
-      if (new_len > 0 && new_len < (int)sizeof(new_buf) - 1) {
-        new_buf[new_len++] = ' ';
-        new_buf[new_len] = '\0';
+      if (entry->available && cap) {
+        const char *val;
+
+        if (!cap_offered_at(cap, CAP_VERSION_302))
+          continue;
+        val = cap_new_value(cap, entry->value);
+        if (val != entry->value)
+          ircd_strncpy(entry->value, val ? val : "", sizeof(entry->value));
       }
-      if (entry->value[0]) {
-        new_len += ircd_snprintf(0, new_buf + new_len, sizeof(new_buf) - new_len,
-                                  "%s=%s", entry->capname, entry->value);
-      } else {
-        new_len += ircd_snprintf(0, new_buf + new_len, sizeof(new_buf) - new_len,
-                                  "%s", entry->capname);
-      }
-    } else {
-      /* CAP DEL - just cap name */
-      if (del_len > 0 && del_len < (int)sizeof(del_buf) - 1) {
-        del_buf[del_len++] = ' ';
-        del_buf[del_len] = '\0';
-      }
-      del_len += ircd_snprintf(0, del_buf + del_len, sizeof(del_buf) - del_len,
-                                "%s", entry->capname);
+      if (kept != i)
+        cap_batch.entries[kept] = *entry;
+      kept++;
     }
+    cap_batch.count = kept;
   }
 
-  /* Send to all clients with cap-notify */
+  /* Send to all clients with cap-notify: CAP 302 clients with values and
+   * sts, older ones with neither (cap_batch_send()). */
   for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    int v302;
+
     if (!MyConnect(cptr) || IsServer(cptr) || !IsUser(cptr))
       continue;
     if (!cap_notify_wanted(cptr))
       continue;
 
-    if (new_buf[0])
-      sendrawto_one(cptr, "CAP %s NEW :%s", cli_name(cptr), new_buf);
-    if (del_buf[0])
-      sendrawto_one(cptr, "CAP %s DEL :%s", cli_name(cptr), del_buf);
+    v302 = cap_notify_v302(cptr);
+    cap_batch_send(cptr, 1, v302);
+    {
+      int i;
+
+      /* A DEL takes the capability from the client it goes to
+       * (cap_take_away()). */
+      for (i = 0; i < cap_batch.count; i++) {
+        const struct capabilities *cap = cap_named(cap_batch.entries[i].capname);
+
+        if (cap && !cap_batch.entries[i].available)
+          cap_take_away(cptr, cap);
+      }
+    }
+    cap_batch_send(cptr, 0, v302);
   }
 
   /* Log the aggregated changes */
-  if (new_buf[0])
-    log_write(LS_SYSTEM, L_INFO, 0, "CAP notify: NEW %s", new_buf);
-  if (del_buf[0])
-    log_write(LS_SYSTEM, L_INFO, 0, "CAP notify: DEL %s", del_buf);
+  cap_batch_send(NULL, 1, 1);
+  cap_batch_send(NULL, 0, 1);
 
   cap_batch.count = 0;
 }
 
-/** Get effective SASL mechanisms (dynamic or default fallback).
+/** The mechanisms the sasl capability advertises now (CAP LS 302's
+ * sasl=<value>): the local Keycloak tier's, else the dynamic list (IAuth's,
+ * or services'), else SASL_DEFAULT_MECHANISMS.  Also the list RPL_SASLMECHS
+ * (908) gives, so that a client rebuilding its list from 908 keeps what CAP
+ * offered.
  * @return Mechanism string, or NULL if none available.
  */
-static const char *
-get_effective_sasl_mechanisms(void)
+const char *
+cap_sasl_mechanisms(void)
 {
   /* Local Keycloak mechanisms take priority.
    * This intentionally overrides any P10 SASL M broadcast from X3
-   * (which calls set_sasl_mechanisms() and would conflict). */
+   * (stored by sasl_mechanisms_announced(), which then tells clients
+   * nothing: this value does not change). */
   const char *local_mechs = sasl_local_mechanisms();
   if (local_mechs)
     return local_mechs;
@@ -264,17 +393,31 @@ sasl_server_available(void)
     return (auth_iauth_sasl_mechs() != NULL);
 
   /* No mechanisms = no SASL, regardless of server connectivity */
-  if (!get_effective_sasl_mechanisms())
+  if (!cap_sasl_mechanisms())
     return 0;
 
   sasl_server = feature_str(FEAT_SASL_SERVER);
 
-  /* If set to "*", SASL is broadcast to all servers - check if any exist */
+  /* If set to "*", SASL is broadcast to all servers - check if any exist
+   * (this server itself counts) */
   if (!strcmp(sasl_server, "*"))
     return (UserStats.servers > 0);
 
   /* Otherwise, check if the specific SASL server is connected */
   return (find_match_server((char *)sasl_server) != NULL);
+}
+
+/** Does CAP LS offer the sasl capability (its feature on, and SASL
+ * available: sasl_server_available())?  With cap_sasl_mechanisms(), what
+ * a client is told of sasl.
+ * @return Non-zero if sasl is offered.
+ */
+int
+cap_sasl_offered(void)
+{
+  if (!feature_bool(FEAT_CAP_sasl))
+    return 0;
+  return sasl_server_available();
 }
 
 /**
@@ -287,18 +430,42 @@ sasl_server_available(void)
  *
  * @param[in] capname Name of the capability (e.g., "sasl").
  * @param[in] available 1 if capability is now available, 0 if removed.
- * @param[in] value Optional value for CAP NEW (e.g., mechanism list). NULL for no value.
+ * @param[in] value Value for CAP NEW (e.g., mechanism list).  NULL or ""
+ *   for the capability's stored one, if it has one.
+ *
+ * A client is told only what CAP LS says to it (cap_change_untold()):
+ * CAP NEW goes only to a client that CAP LS would offer the capability
+ * to now, so a client never hears of a capability that its CAP REQ
+ * would then NAK, and CAP DEL only to one CAP LS no longer offers it
+ * to.  sasl's and draft/webpush's values are always what CAP LS gives
+ * (cap_new_value()), whatever the caller had at hand.
  */
 void send_cap_notify(const char *capname, int available, const char *value)
 {
   struct Client *cptr;
+  const struct capabilities *cap = cap_named(capname);
+  /* A NEW of a capability already announced changes only its value. */
+  int known = cap && CapHas(&cap_announced, cap->cap);
+
+  if (cap && !available)
+    CapClr(&cap_announced, cap->cap);
+
+  /* A caller need not know which capabilities have a value: given none,
+   * the stored one that CAP LS 302 lists (cap_set_value()). */
+  if (available && !(value && *value))
+    value = cap ? cap->value : NULL;
 
   /* If batching is active, buffer instead of sending immediately */
   if (cap_batch.active) {
-    if (cap_batch_add(capname, available, value))
+    if (cap_batch_add(capname, available, value, known))
       return;
     /* Buffer full - fall through to send immediately */
   }
+
+  /* As CAP LS spells it: the caller's list may be another tier's, or
+   * none at all (a re-advertisement after services left). */
+  if (available && cap)
+    value = cap_new_value(cap, value);
 
   /* Iterate all local clients with cap-notify enabled */
   for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
@@ -306,31 +473,37 @@ void send_cap_notify(const char *capname, int available, const char *value)
       continue;
     if (!cap_notify_wanted(cptr))
       continue;
+    /* sts and values are CAP 302's (see cap_notify_v302()). */
+    if (!cap_notify_v302(cptr) && !strcmp(capname, "sts"))
+      continue;
+    /* A new value of a capability it knows tells a pre-302 client nothing. */
+    if (!cap_notify_v302(cptr) && available && known)
+      continue;
+
+    /* Never what CAP LS does not say to this client. */
+    if (cap && cap_change_untold(cptr, cap, available))
+      continue;
 
     if (available) {
       /* CAP NEW with optional value */
-      if (value && *value)
-        sendrawto_one(cptr, "CAP %s NEW :%s=%s",
-                      cli_name(cptr), capname, value);
+      if (value && *value && cap_notify_v302(cptr))
+        sendrawto_one(cptr, ":%s CAP %s NEW :%s=%s",
+                      cli_name(&me), cli_name(cptr), capname, value);
       else
-        sendrawto_one(cptr, "CAP %s NEW :%s", cli_name(cptr), capname);
+        sendrawto_one(cptr, ":%s CAP %s NEW :%s", cli_name(&me),
+                      cli_name(cptr), capname);
     } else {
       /* CAP DEL */
-      sendrawto_one(cptr, "CAP %s DEL :%s", cli_name(cptr), capname);
+      if (cap)
+        cap_take_away(cptr, cap);
+      sendrawto_one(cptr, ":%s CAP %s DEL :%s", cli_name(&me),
+                    cli_name(cptr), capname);
     }
   }
 }
 
 
-static struct capabilities {
-  enum Capab cap;
-  char *capstr;
-  unsigned long flags;
-  char *name;
-  int namelen;
-  int feat;
-  char *value;           /**< CAP 302 value (e.g., "PLAIN,EXTERNAL" for sasl) */
-} capab_list[] = {
+static struct capabilities capab_list[] = {
 #define _CAP(cap, flags, name, feat) \
     { CAP_ ## cap, #cap, (flags), (name), sizeof(name) - 1, feat, 0 }
 #define _CAP_V(cap, flags, name, feat, val) \
@@ -365,11 +538,11 @@ static struct capabilities {
   _CAP_V(DRAFT_ACCOUNTREG, 0, "draft/account-registration", FEAT_CAP_draft_account_registration, "before-connect,custom-account-name,min-password-length=5,max-password-length=300"),
   _CAP(DRAFT_READMARKER, 0, "draft/read-marker", FEAT_CAP_draft_read_marker),
   _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", FEAT_CAP_draft_channel_rename),
-  _CAP(EVILNET_RELOCATE, 0, "evilnet/channel-relocate", FEAT_CAP_evilnet_channel_relocate),
-  _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=20,max-value-bytes=300"),
+  _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", FEAT_CAP_evilnet_channel_relocate),
+  _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=34,max-value-bytes=300"),  /* the defaults; feature_notify_metadata_capvalue() replaces it from the settings at boot */
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", FEAT_CAP_draft_webpush),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", FEAT_CAP_draft_authtoken),
-  _CAP(DRAFT_BOUNCER, 0, "draft/bouncer", FEAT_CAP_draft_bouncer),
+  _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", FEAT_CAP_evilnet_persistence),
   _CAP(DRAFT_PERSISTENCE, 0, "draft/persistence", FEAT_CAP_draft_persistence),
   _CAP(DRAFT_OPERTAG, 0, "draft/oper-tag", FEAT_CAP_oper_tag),
 #ifdef USE_SSL
@@ -392,7 +565,7 @@ static struct capabilities {
  * the entry itself would not survive the shuffle.  Slots are keyed by
  * capability and reused, so a rehash storm cannot exhaust them.
  */
-#define CAP_VALUE_SLOTS 4
+#define CAP_VALUE_SLOTS 8
 #define CAP_VALUE_LEN   256
 
 static struct {
@@ -439,6 +612,18 @@ void cap_set_value(enum Capab cap, const char *value)
                             cap_value_store[slot].value : NULL;
       return;
     }
+}
+
+/** The capability called \a name, or NULL. */
+static const struct capabilities *
+cap_named(const char *name)
+{
+  size_t i;
+
+  for (i = 0; i < CAPAB_LIST_LEN; i++)
+    if (!strcmp(capab_list[i].name, name))
+      return &capab_list[i];
+  return NULL;
 }
 
 /* qsort/bsearch comparators take const void *: calling one through a
@@ -539,23 +724,168 @@ int cap_lookup(const char **caplist_p, int *neg_p, int *cap_out, unsigned long *
   return 0;
 }
 
-/** Send a CAP \a subcmd list of capability changes to \a sptr.
- * If more than one line is necessary, each line before the last has
- * an added "*" parameter before that line's capability list (CAP 302).
- * @param[in] sptr Client receiving capability list.
- * @param[in] set Capabilities to show as set (with ack and sticky modifiers).
- * @param[in] rem Capabalities to show as removed (with no other modifier).
- * @param[in] subcmd Name of capability subcommand.
+/** Send a CAP reply of @a n lines (@a lines, each "CAP <nick> <sub> ...")
+ * as the answer to a labeled CAP line: one line carries the label itself;
+ * several go in a labeled-response batch (while the client holds batch;
+ * else the first takes the label).  The label is the line's, accepted
+ * when it was parsed -- a CAP REQ :-batch or :-labeled-response that ends
+ * labels is still answered under it. */
+static void cap_reply(struct Client *sptr, char lines[][BUFSIZE], int n)
+{
+  int i, pending = feature_bool(FEAT_CAP_labeled_response)
+                   && cli_label(sptr)[0] && !cli_label_responded(sptr);
+  int batch = pending && n > 1 && labeled_batch_start(sptr);
+
+  for (i = 0; i < n; i++) {
+    if (batch && cli_batch_id(sptr)[0])
+      sendrawto_one(sptr, "@batch=%s :%s %s", cli_batch_id(sptr),
+                    cli_name(&me), lines[i]);
+    else if (pending && !cli_label_responded(sptr)) {
+      cli_label_responded(sptr) = 1;   /* answered: no ACK */
+      sendrawto_one(sptr, "@label=%s :%s %s", cli_label(sptr),
+                    cli_name(&me), lines[i]);
+    } else
+      sendrawto_one(sptr, ":%s %s", cli_name(&me), lines[i]);
+  }
+  if (batch)
+    labeled_batch_end(sptr);
+}
+
+/** Whether CAP LS offers \a cap to \a sptr now, and so whether CAP REQ
+ * may add it (cap_offered(), capab.h).  What decides it:
+ * - its feature switch;
+ * - sasl: a SASL server ("Servers MUST NOT advertise the sasl capability
+ *   if the authentication layer is unavailable");
+ * - draft/authtoken: a service, since without one there is nothing to
+ *   negotiate (registration-burst SERVICELIST, TOKEN NEW/DEL); the TOKEN
+ *   command itself never needs the cap;
+ * - draft/webpush: libkc's HTTP transport, which delivers the pushes and
+ *   is set up only at boot (switching the feature on later cannot
+ *   start it);
+ * - sts: CAP 302, for its value to mean anything. */
+static int
+cap_offered_at(const struct capabilities *cap, unsigned short version)
+{
+  int available = 1;
+  unsigned short min_version = 0;
+
+  /* cap-notify: "Servers MUST accept and CAP ACK the request" from a
+   * CAP 302 client, which gets CAP NEW and DEL whether it asks or not
+   * (cap_notify_wanted()), whatever CAP_cap_notify says. */
+  if (cap->cap == CAP_CAPNOTIFY && version >= CAP_VERSION_302)
+    return 1;
+
+  if (cap->cap == CAP_SASL)
+    available = sasl_server_available();
+  else if (cap->cap == CAP_DRAFT_AUTHTOKEN)
+    available = authtoken_service_count() != 0;
+  else if (cap->cap == CAP_DRAFT_WEBPUSH)
+    available = kc_transport_ready;   /* no delivery without libkc */
+#ifdef USE_SSL
+  else if (cap->cap == CAP_STS)
+    min_version = CAP_VERSION_302;
+#endif
+
+  return cap_offered(cap->flags, !cap->feat || feature_bool(cap->feat),
+                     available, min_version, version);
+}
+
+/** CAP DEL is about to tell \a cptr that \a cap is gone: the client no
+ * longer has it ("servers MUST cancel any capability-specific behavior
+ * for a client after sending the CAP DEL message to the client"), as if
+ * it had sent CAP REQ -cap -- unless CAP LS still offers it to that
+ * client.  Its next CAP REQ for it is judged by what
+ * CAP LS offers then. */
+static void
+cap_take_away(struct Client *cptr, const struct capabilities *cap)
+{
+  struct CapSet before = *cli_active_own(cptr);
+
+  if (!HasCap(cptr, cap->cap) && !CapOwnHas(cptr, cap->cap))
+    return;
+  /* Not one the client can still have: cap-notify at CAP 302 with its
+   * feature off, or sasl announced gone while another tier keeps it
+   * offered (a DEL and a NEW follow each other there). */
+  if (cap_offered_to(cptr, cap))
+    return;
+  CapClr(cli_capab(cptr), cap->cap);
+  CapClr(cli_active_own(cptr), cap->cap);
+  if (MetadataAwareCap(cap->cap))
+    metadata_sub_free(cptr);
+  cap_dependents_drop(cptr, &before, cli_active_own(cptr));
+  bounce_recompute_session_caps(cptr);
+  bounce_emit_alias_caps(cptr);
+}
+
+/** cap_offered_at() for \a sptr's CAP version. */
+static int
+cap_offered_to(struct Client *sptr, const struct capabilities *cap)
+{
+  return cap_offered_at(cap, cli_capab_version(sptr));
+}
+
+/** Whether a CAP NEW (\a available) or CAP DEL of \a cap is not for
+ * \a cptr, because it would say what CAP LS does not say to that client:
+ * a NEW of a capability CAP LS does not offer it, or a DEL of one CAP LS
+ * still offers it (sasl announced gone while another tier keeps it up).
+ * cap-notify is offered to a CAP 302 client whatever CAP_cap_notify
+ * says, so switching that feature tells such a client nothing. */
+static int
+cap_change_untold(struct Client *cptr, const struct capabilities *cap,
+                  int available)
+{
+  if (cap->cap == CAP_CAPNOTIFY && cli_capab_version(cptr) >= CAP_VERSION_302)
+    return 1;
+  return available ? !cap_offered_to(cptr, cap) : cap_offered_to(cptr, cap);
+}
+
+/** The value CAP NEW gives \a cap, as CAP LS 302 spells it now: sasl's
+ * mechanism list (cap_sasl_mechanisms()) and draft/webpush's vapid=<key>
+ * (get_vapid_pubkey()), whatever the caller had at hand; any other
+ * capability keeps \a value.  NULL or "" for none.  The webpush value is
+ * in a static buffer, good until the next call. */
+static const char *
+cap_new_value(const struct capabilities *cap, const char *value)
+{
+  static char webpush_val[sizeof("vapid=") + VAPID_KEY_LEN];
+
+  if (cap->cap == CAP_SASL)
+    return cap_sasl_mechanisms();
+  if (cap->cap == CAP_DRAFT_WEBPUSH) {
+    const char *vapid = get_vapid_pubkey();
+
+    if (!vapid)
+      return NULL;
+    ircd_snprintf(0, webpush_val, sizeof(webpush_val), "vapid=%s", vapid);
+    return webpush_val;
+  }
+  return value;
+}
+
+#define CAP_REPLY_LINES 16
+
+/** Send a CAP reply listing capabilities (send_caplist()).
+ * @param[in] narrow Leave out the vendor and draft capabilities from an
+ * LS (cap_ls_left_out()).
+ * @return 0, or -1 when nothing was sent because an LS for a client
+ * that must get one line did not fit on it: send it again narrow.
  */
 static int
-send_caplist(struct Client *sptr, const struct CapSet *set,
-             const struct CapSet *rem, const char *subcmd)
+send_caplist_lines(struct Client *sptr, const struct CapSet *set,
+                   const struct CapSet *rem, const char *subcmd, int narrow)
 {
   char capbuf[BUFSIZE] = "", pfx[16], valbuf[128];
+  static char lines[CAP_REPLY_LINES][BUFSIZE];
+  int nlines = 0;
   struct MsgBuf *mb;
   int i, loc, len, flags, pfx_len, val_len;
   int cap_version = cli_capab_version(sptr);
   int is_ls = (ircd_strcmp(subcmd, "LS") == 0);
+  int ls_or_list = is_ls || (ircd_strcmp(subcmd, "LIST") == 0);
+  /* A client older than CAP 302 gets one LS or LIST line, with no room
+   * kept for the "* " marker it never sees (cap_line.h). */
+  int multiline = cap_reply_multiline(cap_version, ls_or_list);
+  int reserve = cap_line_reserve(cap_version, ls_or_list);
 
   /* set up the buffer for the final LS message... */
   mb = msgq_make(sptr, "%:#C " MSG_CAP " %s %s :", &me,
@@ -570,25 +900,17 @@ send_caplist(struct Client *sptr, const struct CapSet *set,
      */
     if (!(rem && CapHas(rem, capab_list[i].cap))
         && !(set && CapHas(set, capab_list[i].cap))
-        && (rem || set || (flags & CAPFL_HIDDEN)
-            || (capab_list[i].feat && (!feature_bool(capab_list[i].feat)))))
+        && (rem || set || !cap_offered_to(sptr, &capab_list[i])))
       continue;
 
-    /* Don't advertise SASL if the SASL server is not available */
-    if (capab_list[i].cap == CAP_SASL && is_ls && !sasl_server_available())
+
+    /* An LS that must fit one line and did not: the vendor and draft
+     * capabilities are left out (cap_line.h). */
+    if (is_ls && cap_ls_left_out(capab_list[i].name, narrow))
       continue;
 
-    /* draft/authtoken is only worth negotiating (registration-burst
-     * SERVICELIST, TOKEN NEW/DEL) when a service exists; the TOKEN
-     * command itself never needs the cap. */
-    if (capab_list[i].cap == CAP_DRAFT_AUTHTOKEN && is_ls && !authtoken_service_count())
-      continue;
-
-#ifdef USE_SSL
-    /* STS requires CAP 302+ for values to be meaningful */
-    if (capab_list[i].cap == CAP_STS && is_ls && cap_version < 302)
-      continue;
-#endif
+    if (!(rem && CapHas(rem, capab_list[i].cap)))   /* LS, ACK: told */
+      CapSet(&cap_announced, capab_list[i].cap);
 
     /* Build the prefix (space separator and any modifiers needed). */
     pfx_len = 0;
@@ -610,7 +932,7 @@ send_caplist(struct Client *sptr, const struct CapSet *set,
     if (is_ls && cap_version >= 302) {
       /* For SASL, use effective mechanism list (dynamic or default fallback) */
       if (capab_list[i].cap == CAP_SASL) {
-        const char *mechs = get_effective_sasl_mechanisms();
+        const char *mechs = cap_sasl_mechanisms();
         if (mechs)
           val_len = ircd_snprintf(0, valbuf, sizeof(valbuf), "=%s", mechs);
       } else if (capab_list[i].cap == CAP_DRAFT_MULTILINE) {
@@ -658,26 +980,61 @@ send_caplist(struct Client *sptr, const struct CapSet *set,
     }
 
     len = capab_list[i].namelen + pfx_len + val_len; /* how much we'd add... */
-    if (msgq_bufleft(mb) < loc + len + 2) { /* would add too much; must flush */
-      /* For CAP 302+, use * continuation marker */
-      if (cap_version >= 302) {
-        sendcmdto_one(&me, CMD_CAP, sptr, "%s %s * :%s",
-                      BadPtr(cli_name(sptr)) ? "*" : cli_name(sptr), subcmd, capbuf);
-      } else {
-        sendcmdto_one(&me, CMD_CAP, sptr, "%s %s :%s",
-                      BadPtr(cli_name(sptr)) ? "*" : cli_name(sptr), subcmd, capbuf);
+    if (msgq_bufleft(mb) < loc + len + reserve) { /* would add too much; must flush */
+      if (!multiline) {
+        /* One line only: an LS is sent again without the vendor and
+         * draft capabilities; past that (or for a LIST), the line ends
+         * with the last capability that fits. */
+        if (is_ls && !narrow) {
+          msgq_clean(mb);
+          return -1;
+        }
+        Debug((DEBUG_INFO, "CAP %s for %s: list cut to one line at %s",
+               subcmd, cli_name(sptr), capab_list[i].name));
+        break;
       }
+      /* A 302 client's LS or LIST line is marked "* " to continue */
+      if (nlines == CAP_REPLY_LINES - 1) {   /* cannot happen with today's list */
+        cap_reply(sptr, lines, nlines);
+        nlines = 0;
+      }
+      ircd_snprintf(0, lines[nlines++], BUFSIZE, MSG_CAP " %s %s %s:%s",
+                    BadPtr(cli_name(sptr)) ? "*" : cli_name(sptr), subcmd,
+                    reserve ? "* " : "", capbuf);
       capbuf[(loc = 0)] = '\0'; /* re-terminate the buffer... */
     }
 
+    /* A line just flushed: this capability starts the next one, without
+     * the separator built while it was still going to follow another. */
     loc += ircd_snprintf(0, capbuf + loc, sizeof(capbuf) - loc, "%s%s%s",
-                         pfx, capab_list[i].name, valbuf);
+                         (!loc && pfx[0] == ' ') ? pfx + 1 : pfx,
+                         capab_list[i].name, valbuf);
   }
 
-  msgq_append(0, mb, "%s", capbuf); /* append capabilities to the final cmd */
-  send_buffer(sptr, mb, 0); /* send them out... */
-  msgq_clean(mb); /* and release the buffer */
+  msgq_clean(mb); /* the buffer only measured the room per line */
+  ircd_snprintf(0, lines[nlines++], BUFSIZE, MSG_CAP " %s %s :%s",
+                BadPtr(cli_name(sptr)) ? "*" : cli_name(sptr), subcmd, capbuf);
+  cap_reply(sptr, lines, nlines);   /* labeled: one line or one batch */
 
+  return 0;
+}
+
+/** Send a CAP \a subcmd list of capabilities to \a sptr.  A 302
+ * client's LS or LIST may take several lines, each before the last with
+ * an added "*" parameter before its capability list; any other client's
+ * LS or LIST is one line (cap_line.h).  Other replies split unmarked.
+ * @param[in] sptr Client receiving capability list.
+ * @param[in] set Capabilities to show as set (with ack and sticky modifiers).
+ * @param[in] rem Capabalities to show as removed (with no other modifier).
+ * @param[in] subcmd Name of capability subcommand.
+ * @return Zero.
+ */
+static int
+send_caplist(struct Client *sptr, const struct CapSet *set,
+             const struct CapSet *rem, const char *subcmd)
+{
+  if (send_caplist_lines(sptr, set, rem, subcmd, 0) < 0)
+    send_caplist_lines(sptr, set, rem, subcmd, 1);
   return 0; /* convenience return */
 }
 
@@ -687,12 +1044,12 @@ cap_ls(struct Client *sptr, const char *caplist)
   if (IsUnknown(sptr) && cli_auth(sptr)) /* registration hasn't completed; suspend it... */
     auth_cap_start(cli_auth(sptr));
 
-  /* Parse CAP version from CAP LS 302 */
-  if (caplist && *caplist) {
-    int version = atoi(caplist);
-    if (version > 0)
-      cli_capab_version(sptr) = version;
-  }
+  /* The CAP version: the highest this connection ever sent.  A client that
+   * sent CAP LS 302 stays a 302 client for the life of the connection (the
+   * capability-negotiation spec); a later CAP LS with no version or a lower
+   * one does not make it an older client again. */
+  cli_capab_version(sptr) = cap_version_after_ls(cli_capab_version(sptr),
+                                                 caplist);
 
   return send_caplist(sptr, 0, 0, "LS"); /* send list of capabilities */
 }
@@ -714,10 +1071,14 @@ cap_req(struct Client *sptr, const char *caplist)
   memset(&rem, 0, sizeof(rem));
   while (cl) { /* walk through the capabilities list... */
     if (!(cap = find_cap(&cl, &neg)) /* look up capability... */
-        || (!neg && (cap->flags & CAPFL_PROHIBIT)) /* is it prohibited? */
-        || (neg && (cap->flags & CAPFL_STICKY))) { /* is it sticky? */
-      sendcmdto_one(&me, CMD_CAP, sptr, "%s NAK :%s",
+        || cap_req_refused(cap->flags, neg, /* prohibited, not offered, sticky? */
+                           neg || CapHas(cli_capab(sptr), cap->cap)
+                           || cap_offered_to(sptr, cap))
+        || (neg && cap_kept_on(cap->cap, cli_capab_version(sptr)))) {
+      static char nak[1][BUFSIZE];
+      ircd_snprintf(0, nak[0], BUFSIZE, MSG_CAP " %s NAK :%s",
                     BadPtr(cli_name(sptr)) ? "*" : cli_name(sptr), caplist);
+      cap_reply(sptr, nak, 1);
       return 0; /* can't complete requested op... */
     }
 
@@ -737,9 +1098,18 @@ cap_req(struct Client *sptr, const char *caplist)
   }
 
   /* Notify client of accepted changes and copy over results. */
+  cap_dependents_drop(sptr, cli_active_own(sptr), &as);   /* before the ACK */
   send_caplist(sptr, &set, &rem, "ACK");
   *cli_capab(sptr) = cs;
   *cli_active_own(sptr) = as;
+  /* A client that removes draft/metadata-2 or batch is no longer
+   * metadata-aware (MetadataAware()): its subscription list goes, as
+   * cap_ack() and cap_clear() drop it ("If a client removes this
+   * capability or the batch capability from themselves, servers MUST
+   * clear that client's subscription list", draft/metadata-3, PR #613).
+   * This, the common path, used to keep it. */
+  if (MetadataCapIn(&rem) || CapHas(&rem, CAP_BATCH))
+    metadata_sub_free(sptr);
   bounce_recompute_session_caps(sptr);
   bounce_emit_alias_caps(sptr);
 
@@ -752,6 +1122,7 @@ cap_ack(struct Client *sptr, const char *caplist)
   const char *cl = caplist;
   struct capabilities *cap;
   int neg;
+  struct CapSet before = *cli_active_own(sptr);
 
   /* Coming from the client, this generally indicates that the client
    * is using a new backwards-incompatible protocol feature.  As such,
@@ -763,12 +1134,17 @@ cap_ack(struct Client *sptr, const char *caplist)
       continue;
 
     if (neg) { /* set or clear the active capability... */
-      if (cap->flags & CAPFL_STICKY)
+      if ((cap->flags & CAPFL_STICKY)
+          || cap_kept_on(cap->cap, cli_capab_version(sptr)))
         continue; /* but don't clear sticky capabilities */
       CapClr(cli_active_own(sptr), cap->cap);
 
-      /* Clean up metadata subscriptions when metadata-2 is disabled */
-      if (cap->cap == CAP_DRAFT_METADATA2) {
+      /* Clean up metadata subscriptions when metadata-2 is disabled, or
+       * batch, without which the client is not metadata-aware
+       * (MetadataAware()): "If a client removes this capability or the
+       * batch capability from themselves, servers MUST clear that client's
+       * subscription list" (draft/metadata-3, PR #613). */
+      if (MetadataAwareCap(cap->cap)) {
         metadata_sub_free(sptr);
       }
     } else {
@@ -778,6 +1154,7 @@ cap_ack(struct Client *sptr, const char *caplist)
     }
   }
 
+  cap_dependents_drop(sptr, &before, cli_active_own(sptr));
   bounce_recompute_session_caps(sptr);
   bounce_emit_alias_caps(sptr);
   return 0;
@@ -789,6 +1166,7 @@ cap_clear(struct Client *sptr, const char *caplist)
   struct CapSet cleared;
   struct capabilities *cap;
   unsigned int ii;
+  struct CapSet before = *cli_active_own(sptr);
 
   /* XXX: If we ever add a capab list sorted by capab value, it would
    * be good cache-wise to use it here. */
@@ -796,18 +1174,21 @@ cap_clear(struct Client *sptr, const char *caplist)
   for (ii = 0; ii < CAPAB_LIST_LEN; ++ii) {
     cap = &capab_list[ii];
     /* Only clear active non-sticky capabilities. */
-    if (!HasCap(sptr, cap->cap) || (cap->flags & CAPFL_STICKY))
+    if (!HasCap(sptr, cap->cap) || (cap->flags & CAPFL_STICKY)
+        || cap_kept_on(cap->cap, cli_capab_version(sptr)))
       continue;
     CapSet(&cleared, cap->cap);
     CapClr(cli_capab(sptr), cap->cap);
     if (!(cap->flags & CAPFL_PROTO))
       CapClr(cli_active_own(sptr), cap->cap);
 
-    /* Clean up metadata subscriptions when metadata-2 is cleared */
-    if (cap->cap == CAP_DRAFT_METADATA2) {
+    /* Clean up metadata subscriptions when metadata-2 or batch is
+     * cleared (as for CAP REQ -cap, above) */
+    if (MetadataAwareCap(cap->cap)) {
       metadata_sub_free(sptr);
     }
   }
+  cap_dependents_drop(sptr, &before, cli_active_own(sptr));   /* before the ACK */
   send_caplist(sptr, 0, &cleared, "ACK");
   bounce_recompute_session_caps(sptr);
   bounce_emit_alias_caps(sptr);

@@ -66,6 +66,19 @@ struct HistoryRowFilter {
   int scan_max;    /**< raw rows examined before giving up; 0 = default */
   int scanned;     /**< out: raw rows examined (kept + skipped) */
   int truncated;   /**< out: scan_max hit -- page may be incomplete */
+  /** A walk that runs later than it was asked for (a store job on a
+   * thread pool worker, store_job.h) reads the store as it was when it
+   * was asked: its caller opens a view (history_view_open) on the main
+   * thread and sets it here, and the walk reads the message rows and
+   * their multiline content through it.  NULL: the walk takes its own
+   * snapshot, as every walk on the main thread does. */
+  struct HistoryView *view;
+  /** Such a walk cannot read the channel table either: its caller reads
+   * the target's live incarnation (history_live_incarnation) on the main
+   * thread and sets it here with @a live_inc_set.  Unset (0), the walk
+   * reads it itself. */
+  int live_inc_set;
+  time_t live_inc;  /**< the live incarnation, when @a live_inc_set */
 };
 
 /** Default raw-row scan cap for a filtered walk.  Boundary seeks keep
@@ -119,6 +132,22 @@ enum HistoryMessageType {
   ,HISTORY_TYPE_COUNT       /**< one past the last type (for masks) */
 };
 
+/** Is @a type a row type this server knows?  A row's type can come from
+ * another server (CH R / B) or from stored data: it is checked where a
+ * row comes in (hm_leg_add(), add_fed_child(), the record decoder) and
+ * before it is ever used as a shift count or an index. */
+static inline int history_type_valid(int type)
+{
+  return (unsigned int)type < (unsigned int)HISTORY_TYPE_COUNT;
+}
+
+/** Does a row of @a type pass the type mask @a mask (0 = every type)?  A
+ * type out of range never does -- shifting by it is undefined. */
+static inline int history_type_wanted(unsigned int mask, int type)
+{
+  return history_type_valid(type) && (!mask || (mask & (1u << type)));
+}
+
 /** Stored message for chathistory retrieval.
  * This structure is used both for storage and for returning
  * query results to the caller.
@@ -145,6 +174,11 @@ struct HistoryMessage {
   struct HistoryMessage *next;         /**< Next in linked list (for results) */
   int is_context;                      /**< Non-zero if draft/chathistory-context message */
   char ctx_parent[HISTORY_MSGID_LEN];  /**< Federated context child: parent msgid (else empty) */
+  /** history_attach_context could not read one of this row's children (a
+   * read error, an undecodable record, a walk cut short): it may be
+   * redacted, so the page's redaction filter hides it (fail closed; W5
+   * Task 15 fix round 1).  In memory only, never stored. */
+  int ctx_unread;
   /** Channel incarnation the row belongs to: the channel's creationtime
    * at store time (0 = stamped before 2026-09-08, counts as current).
    * A channel recreated on the losing side of a split is a different
@@ -289,6 +323,135 @@ typedef void (*history_coverage_cb)(void);
 /** Register the coverage callback (NULL = none). */
 extern void history_set_coverage_callback(history_coverage_cb cb);
 
+/* ---------------------------------------------------------------- */
+/* Receive windows (W5 Task 9, D2 = B)                                */
+/*                                                                    */
+/* P10 relays a channel's messages only toward links with members     */
+/* behind them, so this server holds a channel's messages only for    */
+/* the time it had a local member there.  Per channel, the recv_windows */
+/* CF (key: the folded name, as the targets CF) holds those windows   */
+/* (chathistory_recv.h's rcv_* record), and a channel page federates  */
+/* when the span it claims is not inside one of them.                 */
+/* ---------------------------------------------------------------- */
+
+struct Channel;
+
+/** "Now" for the receive windows, epoch ms: the HLC's physical time, never
+ * behind the wall clock (the time every stored row is stamped against). */
+extern uint64_t history_recv_now_ms(void);
+
+/** A local member joined or left @a chptr, or changed what it is relayed
+ * (+d, its first or last positive SILENCE mask) (channel.c's hooks, called
+ * only for a member with MyConnect: a remote member, a remote alias
+ * membership included, never changes what this server receives), or an
+ * input of the storage rule's channel half changed (W5 Task 13, R43: the
+ * authenticated-member count crossing 0, ±H, ±P, the
+ * CHATHISTORY_REQUIRE_AUTH feature).  Opens or closes the channel's window
+ * when channel_has_local_member() AND channel_store_open() changed against
+ * chptr->recv_open -- a read-modify-write of its record, clipped at the
+ * local floor; nothing else is written.  An open starts at the channel's
+ * creation when this very join created it, only the joiner's session is
+ * there (nobody could have spoken there before) and the store has kept the
+ * channel's rows since (chptr->recv_shut clear), else RCV_CLOSE_SLACK_MS
+ * after now (a relay in flight before the JOIN reached its sender is not
+ * routed here); a close ends RCV_CLOSE_SLACK_MS before now.  Does nothing
+ * before history_recv_link_up() but note a refusing store (recv_shut). */
+extern void history_recv_update(struct Channel *chptr);
+
+/** history_recv_update() over every channel, every changed record in one
+ * write batch: CHATHISTORY_REQUIRE_AUTH was set or reset (its feature
+ * notify; R43). */
+extern void history_recv_recheck_all(void);
+
+/** The first storage peer's burst after boot has ended (m_chathistory.c's
+ * ad_store_back): open, RCV_CLOSE_SLACK_MS after now, the window of every
+ * channel with a local member.  Until then this server has not received
+ * that peer's side and no window opens.  Later calls do nothing. */
+extern void history_recv_link_up(void);
+
+/** How many storage peers are linked and caught up here right now
+ * (m_chathistory.c, at every change: a store back after its burst, a store
+ * gone).  While one is, the receive windows' meta row recv_peer (W5 Push F,
+ * I-1) holds now: written at once when the count turns non-zero, then with
+ * every heartbeat. */
+extern void history_recv_peers_linked(int n);
+
+/** W5 Push F, I-1: a storage peer this server has had is not back yet since
+ * it started.  1 before the first storage peer's burst after boot has ended
+ * (history_recv_link_up) when the recv_peer meta row says this server had
+ * one linked at some time, and that time is still within this store's
+ * floor as it is now (history_live_floor_ms(); none: always) -- the absence
+ * table lives in memory, so after a restart this is the only sign that a
+ * page over a span never received here may be missing a peer's rows.  0
+ * for a server that never had a storage peer, once one is back, and once
+ * that time is older than the stale-data limit (STALE_AFTER: the peer is
+ * forgotten, as an open absence is). */
+extern int history_recv_peer_missing(void);
+
+/** @a chptr took another incarnation's TS -- it lost its TS in a burst
+ * (m_burst.c's incarnation prune), arrived new in a burst, or a CREATE,
+ * JOIN or MODE moved it: the history of that incarnation was never received
+ * here.  Delete the record; reopen it RCV_CLOSE_SLACK_MS after now when a
+ * window was open (local members stay). */
+extern void history_recv_reset(struct Channel *chptr);
+
+/** @a chptr was renamed in place from @a oldname (channel.c's
+ * rename_channel; rows stay under the old name): close the old name's
+ * window and open the new name's. */
+extern void history_recv_rename(struct Channel *chptr, const char *oldname);
+
+/** Did this server receive channel @a chname's traffic over the whole of
+ * [@a lo_ms, @a hi_ms] (epoch ms)?  1 when one window holds it (a closed
+ * interval of the record, or this run's open window as memory has it:
+ * chptr->recv_open from chptr->recv_open_since -- never the record's own
+ * open_since, which a failed write can leave stale); 0 when not,
+ * when nothing is recorded or the record cannot be read, and when @a lo_ms
+ * is at or below history_local_floor_ms() (rows there may be gone,
+ * whatever the record says). */
+extern int history_recv_covers(const char *chname, uint64_t lo_ms, uint64_t hi_ms);
+
+/** The newest time whose rows this store may no longer hold, epoch ms
+ * (rcv_clip's "at or before"): the later of the trim's coverage floor
+ * (htrim_coverage_floor_ms(): the newest ms oldest-overall and emergency
+ * eviction deleted) and, when CHATHISTORY_RETENTION is set, one ms before
+ * now minus that many days (age-out deletes what is strictly older;
+ * CurrentTime-based) -- never lower than the highest such floor this store
+ * has applied (its high-water mark, kept across restarts: R40), so a
+ * raised retention, retention 0 or a clock stepped back never lowers it
+ * below rows already deleted.  A run never raises it past now (R41/R42: a
+ * floor past now raises it only to now, logged once per episode), and a
+ * stored mark beyond the last run's heartbeat (plus slack) and this run's
+ * now is cut at boot as corrupt; one above a clock that is behind is kept;
+ * 0 = no floor yet. */
+extern uint64_t history_local_floor_ms(void);
+
+/** The floor as it is now, without the high-water mark: the later of the
+ * trim's coverage floor and the live retention's horizon (the pre-R40
+ * history_local_floor_ms()).  Only for the absence age-out
+ * (m_chathistory.c): the mark can sit above what was really deleted, and
+ * an absence kept longer only adds fan-out (R41). */
+extern uint64_t history_live_floor_ms(void);
+
+/** Boot (ircd.c, before any client or link): every window the last run left
+ * open -- a crash, or a clean DIE/RESTART, which closes the stores before
+ * clients leave -- is closed at the windows' heartbeat (the last time a
+ * build that keeps them was running) less RCV_CLOSE_SLACK_MS, or dropped
+ * when there is no heartbeat; every record is clipped at the local floor,
+ * and one left with no interval is deleted. */
+extern void history_recv_boot(void);
+
+/** The receive windows' heartbeat (a meta row in recv_windows): ircd.c's
+ * minute timer, and history_shutdown. */
+extern void history_recv_alive_tick(void);
+
+/** STATS chathistory: "Federation: started N (unreceived N, short N,
+ * absence N, context N), slot misses N, window misses N" (m_chathistory.c;
+ * window misses: pages federated for their context only whose peers held
+ * a row inside the page's own received span that this store lacks -- a
+ * sign, not proof, of a wrong window; not counted when the peers' walks
+ * were wider: strict presence with a requester that has no account). */
+extern void chathistory_fed_report(struct Client *to);
+
 #ifdef USE_ROCKSDB
 struct db_env;
 /** Get the history storage environment (for subsystems that share it). */
@@ -363,19 +526,25 @@ extern int history_query_latest_after(const char *target, int limit,
                                        struct HistoryMessage **result,
                                        struct HistoryRowFilter *filter);
 
-/** Query messages around a reference point.
- * Returns limit/2 messages before and limit/2 messages after.
+/** Query messages around a reference point: up to limit/2 rows before
+ * it, the reference row itself when it is a msgid this target holds (and
+ * the filter keeps), and the rest of the limit after it.
  * @param[in] target Channel or nick to query.
  * @param[in] ref_type Type of reference.
  * @param[in] reference Timestamp or msgid string.
  * @param[in] limit Maximum messages to return.
  * @param[out] result Pointer to result list head (caller must free).
+ * @param[out] exhausted If non-NULL: 1 when both walks ran out before
+ *             their limits -- nothing more lies on either side, the page
+ *             is the last one -- else 0 (a full side may have more).  The
+ *             filter's scan cap is not included.
  * @return Number of messages returned, or -1 on error.
  */
 extern int history_query_around(const char *target, enum HistoryRefType ref_type,
                                  const char *reference, int limit,
                                  struct HistoryMessage **result,
-                                 struct HistoryRowFilter *filter);
+                                 struct HistoryRowFilter *filter,
+                                 int *exhausted);
 
 /** Direction BETWEEN would walk for these selectors: 1 = descending
  * (first selector newer), 0 = ascending, -1 = a msgid selector could not
@@ -403,26 +572,37 @@ extern int history_query_between(const char *target,
                                   int limit, struct HistoryMessage **result,
                                   struct HistoryRowFilter *filter);
 
-/** Query targets with recent message activity.
- * Used for CHATHISTORY TARGETS command.
- * @param[in] timestamp1 Start of time range (Unix timestamp).
- * @param[in] timestamp2 End of time range (Unix timestamp).
- * @param[in] limit Maximum targets to return.
- * @param[out] result Pointer to result list head (caller must free).
- * @return Number of targets returned, or -1 on error.
- */
-/** Per-target keep/skip hook for history_query_targets: 1 keeps the
- * target (it counts toward the limit), 0 skips it.  The walk is in key
- * order, not recency, so any filtering the caller would do afterwards
- * (access, presence) must happen HERE or a server with more active
- * targets than the limit crowds the caller's own targets out. */
+/** Per-target keep/skip hook for history_identity_pm_targets: 1 keeps
+ * the target, 0 skips it (it then never counts toward the limit). */
 typedef int (*history_target_filter_fn)(const char *target, const char *last_ts,
                                         void *ctx);
 
-extern int history_query_targets(const char *timestamp1, const char *timestamp2,
-                                 int include_newer,
-                                 int limit, struct HistoryTarget **result,
-                                 history_target_filter_fn filter, void *filter_ctx);
+/** The latest stamp held for one target (the targets index; W5 Task 11:
+ * TARGETS reads the requester's own targets one by one instead of walking
+ * every target on the server).
+ * @param[in] target Channel name or PM pair key (any case).
+ * @param[out] ts Its stamp, "sec.mmm".
+ * @return 0 found, 1 none, -1 on a storage error. */
+extern int history_target_latest(const char *target, char *ts, size_t tslen);
+
+/** Did this start's PM pair index rebuild complete (pm_pair_index.h)?
+ * When not, the index may lack pairs until a later start's rebuild does,
+ * and TARGETS answers partial wherever it lists PM conversations.
+ * @return 1 whole, 0 not (or no store). */
+extern int history_pm_index_whole(void);
+
+/** The PM pairs @a identity (an account, or a session id) is a half of,
+ * through the pair index (pm_pair_index.h), with their stamps: those whose
+ * stamp is above @a lo_ms (exclusive) and -- unless @a include_newer --
+ * below @a hi_ms (exclusive), compared as integers; @a filter applied;
+ * newest first; at most @a max (<= 0: all).  A pair whose targets row is
+ * gone (an orphan index row) is skipped.
+ * @return The count, or -1 on a storage error (nothing returned). */
+extern int history_identity_pm_targets(const char *identity, uint64_t lo_ms,
+                                       uint64_t hi_ms, int include_newer, int max,
+                                       struct HistoryTarget **result,
+                                       history_target_filter_fn filter,
+                                       void *filter_ctx);
 
 /** Find the most recent JOIN event for a nick in a channel.
  * Scans backward through the channel's history looking for a JOIN
@@ -450,13 +630,36 @@ extern void history_free_messages(struct HistoryMessage *list);
  */
 extern void history_free_targets(struct HistoryTarget *list);
 
-/** Get timestamp for a given message ID.
- * Useful for converting msgid references to timestamps.
+/** Get timestamp for a given message ID, in whatever target the store
+ * holds it, else the time the id itself carries (decoded without the
+ * forward bound selectors get: an id this server minted while its clock
+ * ran ahead is still that message's time).  For this server's own reads
+ * that are not about one target (a bouncer ATTACH cursor, a stored
+ * REDACT's target); a CHATHISTORY selector
+ * is resolved against its target with history_msgid_ref_timestamp().
  * @param[in] msgid Message ID to look up.
  * @param[out] timestamp Buffer for timestamp (at least HISTORY_TIMESTAMP_LEN).
  * @return 0 on success, -1 if not found.
  */
 extern int history_msgid_to_timestamp(const char *msgid, char *timestamp);
+
+/** Resolve a msgid REFERENCE on @a target (a CHATHISTORY selector) to the
+ * key timestamp a walk is positioned at -- the one rule every subcommand
+ * and both BETWEEN bounds follow (#214):
+ *   - a row of @a target's history: that row's stamp (the walk then
+ *     positions on the row itself, the msgid breaking same-ms ties);
+ *   - not a row of @a target's, but an id of exactly the form this server
+ *     family mints (msgid_decode_ref_time_ms): the time the id carries --
+ *     it reveals no more than the id itself says, whichever conversation
+ *     it came from;
+ *   - anything else (a legacy id this target does not hold, garbage): no
+ *     timestamp -- the caller answers FAIL ... Unknown message id.
+ * @param[in] target Store key (channel, or PM pair key).
+ * @param[in] msgid The reference's msgid.
+ * @param[out] timestamp Buffer of HISTORY_TIMESTAMP_LEN.
+ * @return 0 a row of @a target, 1 the id's own time, -1 unknown. */
+extern int history_msgid_ref_timestamp(const char *target, const char *msgid,
+                                       char *timestamp);
 
 /** Check whether any PM record under @a target carries
  * `+evilnet.github.io/sid=<sessid>` in its client_tags (legacy
@@ -498,6 +701,34 @@ extern int history_redact_message(const char *target, const char *msgid);
  * REDACT context row reference it?
  * @return 1 if redacted, 0 if not, -1 on error. */
 extern int history_message_is_redacted(const char *target, const char *msgid);
+
+struct HistoryView;
+/** history_message_is_redacted() for a walk through @a view
+ * (history_view_open): redacted when the view says so OR the store as it
+ * is now does.  Both are needed.  The store as it is now knows a REDACT
+ * that arrived after the view was opened.  The view knows a redaction the
+ * store has since forgotten: a trim deletes a redacted message together
+ * with its REDACT row and the index entry that links them, and the view
+ * still holds the message.  A NULL @a view is history_message_is_redacted().
+ * @return 1 if redacted in either, else -1 if either could not be read,
+ * else 0. */
+extern int history_message_is_redacted_view(struct HistoryView *view,
+                                            const char *target,
+                                            const char *msgid);
+
+/** One page's redaction lookups in one snapshot (W5 Task 15 fix round 1:
+ * a page checks each context reaction it shows).  NULL with no store, or
+ * when no snapshot could be taken. */
+struct HistoryRedactLookup;
+extern struct HistoryRedactLookup *history_redact_lookup_open(void);
+/** history_message_is_redacted, read in @a h's snapshot.  A child whose
+ * index entry carries its link type (ri_link_kind) is read off the index,
+ * never fetched or counted; at most @a max_children legacy (untyped)
+ * children are fetched (0 = all): past them, with no REDACT found, the
+ * answer is unknown (-1).  -1 for a NULL @a h. */
+extern int history_redact_lookup(struct HistoryRedactLookup *h, const char *target,
+                                 const char *msgid, int max_children);
+extern void history_redact_lookup_close(struct HistoryRedactLookup *h);
 /* Redaction catch-up index (design B; redact_index.h): rows since @a since_ms
  * in time order, at most @a limit (0 = all); *truncated set when cut short. */
 struct rdx_val;
@@ -524,6 +755,28 @@ extern int history_attach_context(const char *target,
  * @return 1 if available, 0 if not.
  */
 extern int history_is_available(void);
+
+/** The store as it is now, for a walk that runs later, off the main
+ * thread (HistoryRowFilter.view).  Main thread.
+ *
+ * What a thread pool worker may do with the store is this and no more:
+ * history_query_before() with a filter that carries a view and the live
+ * incarnation, history_message_is_redacted() and its _view form, and
+ * history_view_close().
+ * Those read the store's handles and nothing else of history.c's state,
+ * RocksDB serves reads from any thread, and the thread's logging is muted
+ * (log_thread_mute) so the walk's log lines and the backend's last-error
+ * text are dropped, not raced for.  The handles stay valid because
+ * history_shutdown() first waits for every store job (store_jobs_quiesce).
+ * Every other entry point reads or writes main-thread state (the channel
+ * table, features, the trim and receive-window bookkeeping) and stays on
+ * the main thread.
+ * @return the view, or NULL when the store is not open or the snapshot
+ * failed. */
+extern struct HistoryView *history_view_open(void);
+/** Give a view back (NULL-safe).  The main thread, or the worker that
+ * walked through it; the store must still be open. */
+extern void history_view_close(struct HistoryView *view);
 
 /*
  * Timestamp Conversion API
@@ -578,6 +831,19 @@ extern int history_unix_to_iso(const char *unix_ts, char *iso_buf, size_t iso_bu
  */
 extern int history_iso_to_unix(const char *iso_ts, char *unix_buf, size_t unix_buflen);
 
+/** Convert a TIMESTAMP reference to the store's "sec.mmm" form: an ISO
+ * 8601 UTC time (read more leniently than history_iso_to_unix(), for an
+ * older server passing a client's text on: the fraction may be missing
+ * or of any length, the Z may be missing), or a value already in that
+ * form (digits, optionally a dot and more digits), copied.
+ * @param[in] ref Reference value.
+ * @param[out] unix_buf Buffer for the result.
+ * @param[in] unix_buflen Size of the buffer.
+ * @return 0 on success, -1 for anything else (an ISO time with an
+ * offset or before 1970, junk), which no walk may be keyed from.
+ */
+extern int history_ref_to_unix(const char *ref, char *unix_buf, size_t unix_buflen);
+
 /* Read Marker API moved to metadata.h (metadata_readmarker_get/set) */
 
 /** Lookup a message by ID and verify sender.
@@ -589,6 +855,17 @@ extern int history_iso_to_unix(const char *iso_ts, char *unix_buf, size_t unix_b
  */
 extern int history_lookup_message(const char *target, const char *msgid,
                                    struct HistoryMessage **msg);
+
+/** history_lookup_message() for a row a client may act on: a row of the
+ * channel's previous incarnation (destroyed and created again) is hidden
+ * from every history walk, and is "not found" here too.  For CHATHISTORY
+ * AROUND's centre row, the federated exact lookup (CH Q X), REDACT's
+ * lookup, and the judging of a redaction that reached this server from
+ * elsewhere (redact_row_judge, m_redact.c).
+ * @return 0 on success, -1 on error, 1 if not found (or not live).
+ */
+extern int history_lookup_live_message(const char *target, const char *msgid,
+                                       struct HistoryMessage **msg);
 
 /** Callback type for channel enumeration.
  * @param[in] channel Channel name.
@@ -688,14 +965,34 @@ extern int chathistory_page_since(struct Client *sptr, const char *target,
                                   const char *since_msgid,
                                   struct HistoryMessage **out, int *complete);
 
+/** The bouncer catch-up's leg for channel @a channame on a store (W5 Push
+ * F, I-2; replay.c's replay_next_channel): chathistory_page_since's walk,
+ * then the on-demand LATEST page's receive-window and absence decision
+ * (federation_wanted).  A leg this store did not wholly receive, or that
+ * crosses a storage peer's absence, is federated -- the local rows with
+ * the request, as an on-demand page's -- and its page arrives later
+ * through replay_leg_done(@a sptr, @a seq, ...): REPLAY_LEG_PENDING.  A leg
+ * that cannot be federated while a storage peer that may hold the rest is
+ * linked (no request slot, federation off here), or while one is away, is
+ * the local rows, REPLAY_PARTIAL.
+ * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
+ * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
+ * @return Row count (0 = nothing to replay), -1 on error, or
+ *   REPLAY_LEG_PENDING. */
+extern int chathistory_replay_channel_leg(struct Client *sptr, const char *channame,
+                                          int limit, const char *since_timestamp,
+                                          const char *since_msgid, unsigned long seq,
+                                          struct HistoryMessage **out, int *flags);
+
 /** Free partial federation chunk reassembly buffers (CH B read responses and
  *  CH WB writes) that arrived from a server link that is now exiting, so they
  *  don't leak when a peer squits mid-stream. Call from exit_one_client. */
 extern void chathistory_fed_cleanup_link(struct Client *link);
 
 /** Start a federated REDACT query (exact message lookup via CH Q X).
- * Used by m_redact on non-storing servers to look up message metadata
- * from storage servers for authorization before propagating REDACT.
+ * Used by m_redact when this server does not hold the message (no store,
+ * or a local miss) to look up its metadata on the storage servers for
+ * authorization before showing and propagating the REDACT.
  * @param[in] sptr Client requesting the redaction.
  * @param[in] chptr Channel containing the message.
  * @param[in] target Channel name.
@@ -703,7 +1000,9 @@ extern void chathistory_fed_cleanup_link(struct Client *link);
  * @param[in] reason Redaction reason (may be NULL).
  * @param[in] is_chanop Whether requester is chanop.
  * @param[in] is_oper Whether requester is oper.
- * @return 0 on success (query started), -1 on failure.
+ * @return 0 on success (query started), -1 when there is nobody to ask,
+ *   -2 when the client has its share of lookups in flight or the shared
+ *   federation slots are down to their reserve (busy: try again).
  */
 extern int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                                   const char *target, const char *msgid,
@@ -719,5 +1018,10 @@ extern int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
  */
 extern int chathistory_auto_replay_fed(struct Client *sptr, time_t since_time,
                                        int limit);
+
+/** A bouncer revive replaces @a sptr's socket: its federated requests in
+ * flight (keyed by its numeric) go with the old one -- the queries and the
+ * catch-up legs dropped, a REDACT's label dropped (m_chathistory.c). */
+extern void chathistory_forget_client(struct Client *sptr);
 
 #endif /* INCLUDED_history_h */

@@ -14,6 +14,9 @@
 
 #include "bouncer_rebind_auth.h"   /* enum BounceKcJoin (pure) */
 
+#include <stddef.h>                /* size_t */
+#include <stdint.h>                /* uint64_t */
+
 /** May a direct server link know a face as a user it learned by N from
  * us?
  *
@@ -40,6 +43,42 @@
  */
 extern int bounce_legacy_link_knows(int link_aware, int link_gated,
                                     int face_behind_link);
+
+/** May a line go out to a link whose burst is still gated?
+ *
+ * While a link's burst is gated (bouncer convergence in flight,
+ * server_estab), the two plain serv_butone senders
+ * (sendcmdto_serv_butone, sendcmdto_flag_serv_butone) hold back every
+ * line toward it but these: the burst at release carries the state the
+ * others change, and the link cannot attribute a line from a client it
+ * has not been introduced to.  (The IRCv3-only and legacy-only senders
+ * send a gated link nothing.)
+ *
+ * What passes acts on what the gated link already has, and the burst
+ * never re-sends it:
+ *  - KILL (D): the link's own users; a KILL of one of our users is
+ *    nothing to it (it has never heard of the user).  A stock server
+ *    takes a KILL even from a prefix it does not know yet (an oper of
+ *    ours).
+ *  - SQUIT (SQ): our servers, which went out before the gate.
+ *  - END_OF_BURST (EB), its ACK (EA): another server's, relayed.  No
+ *    SERVER line is ever gated, so the link knows the server; the burst
+ *    tail carries only our own EB and EA.  Held, the server stayed
+ *    "bursting" on the link and on everything behind it until it split
+ *    (X3 skips its users' automode, DNSBL, sockcheck and OpServ checks);
+ *    and the EB of the burst that held the gate is relayed just before
+ *    that gate releases (ms_end_of_burst), so it was always lost.
+ *
+ * Ban changes (GL, ZL, SU, JU) stay held: an oper's carries the oper's
+ * numeric, which a stock server drops while it does not know it.  The
+ * ban bursts are sent again when the gate releases instead
+ * (server_release_burst_gate()); one the link already has is a no-op
+ * there (same lastmod).
+ *
+ * @param[in] tok The P10 token of the line (TOK_*), as the sender has it.
+ * @return 1 if the line goes to a gated link, else 0.
+ */
+extern int bounce_burst_gate_passes(const char *tok);
 
 /** Where a live primary's demote into an alias of a new primary stands.
  *
@@ -773,6 +812,65 @@ bounce_forced_exit_action(enum bounce_forced_exit why, int is_alias,
                           int session_primary, int primary_ours,
                           int primary_remote);
 
+/** Does a KILL take its KILLer along with the session it ends?  An opered
+ * device of a session (OPER on any device opers the session, #14) that
+ * KILLs its own nick KILLs its session's primary, and the session's end
+ * exits every device on the roster (#12): bounce_kill_session() under the
+ * KILL of a primary of ours, exit_one_client()'s KILLED cascade under the
+ * relayed KILL of another server's.  That would free the connection whose
+ * KILL is being handled while do_kill() and parse_client() still read it
+ * (race survey #8, 2026-11-06: SIGSEGV at parse.c:1744 or s_misc.c:998).
+ * Such a KILLer leaves the roster before the end and exits last, after
+ * the victim, as BOUNCER RESET's caller does.  Only a device of ours: a
+ * KILL from another server's device arrives on a server link, and that
+ * device's own server spares it.
+ *
+ * @param[in] killer_device_here The KILLer is a device (alias) of ours.
+ * @param[in] killer_is_victim   The KILLer KILLs itself.
+ * @param[in] killer_in_session  The KILLer is on the roster of the
+ *                               victim's session, or follows the victim as
+ *                               its primary.
+ * @param[in] victim_is_primary  The victim is its session's primary (live
+ *                               or held): its exit ends the session.
+ */
+extern int bounce_kill_takes_killer(int killer_device_here,
+                                    int killer_is_victim,
+                                    int killer_in_session,
+                                    int victim_is_primary);
+
+/** What a KILL of a session's device does, here, to the session's
+ * primary.  The KILL of any device ends the whole session (#6, #12); the
+ * KILL on the wire names the device only (a server KILL by numeric). */
+enum bounce_device_kill {
+  BOUNCE_DEVICE_KILL_ELSEWHERE, /**< no primary of ours: another server's
+                                 *   (the KILL, relayed everywhere, reaches
+                                 *   that server, which ends the session
+                                 *   there; nothing of another server's is
+                                 *   exited here, B-2), or none */
+  BOUNCE_DEVICE_KILL_UNDER_WAY, /**< ours, and already leaving: KILLed
+                                 *   itself (its own KILL is on the wire and
+                                 *   its exit ends the session) or mid-exit;
+                                 *   a second exit would free it twice */
+  BOUNCE_DEVICE_KILL_END_HERE   /**< ours: the session ends here (every
+                                 *   other device, everywhere; BS X; the
+                                 *   record), then the primary leaves with
+                                 *   its QUIT toward every link.  Never
+                                 *   under FLAG_KILLED, which suppresses the
+                                 *   QUIT: no KILL named the primary, so
+                                 *   every other server would keep it (race
+                                 *   survey #8, section 3, 2026-11-06) */
+};
+
+/** What a KILL of a device does to its session's primary here.
+ *
+ * @param[in] primary_ours    The device's primary is a user of ours (live
+ *                            or a held ghost).
+ * @param[in] primary_leaving That primary is already leaving: FLAG_KILLED,
+ *                            or mid-exit (FLAG_CLOSING).
+ */
+extern enum bounce_device_kill bounce_device_kill_action(int primary_ours,
+                                                         int primary_leaving);
+
 /** How a member's end of a session ends it.  On the wire (BS E) a letter:
  * bounce_member_end_letter(), bounce_member_end_parse().  The kinds differ
  * in what the end does besides ending the session (its side effects,
@@ -1075,7 +1173,8 @@ enum bounce_bxp_unknown {
  *                                 not ours, introduced by the line's
  *                                 direction, and the primary of a record
  *                                 of ours.
- * @param[in] new_numeric_ok       The new numeric is a full YYXXX.
+ * @param[in] new_numeric_ok       The new numeric is a full YYXXX
+ *                                 (bounce_bx_numeric_ok()).
  * @param[in] old_is_crossed_face  The old numeric is the face noted for a
  *                                 record of ours.
  */
@@ -1085,17 +1184,29 @@ extern enum bounce_bxp_unknown bounce_bxp_unknown_action(int old_known,
                                                          int new_numeric_ok,
                                                          int old_is_crossed_face);
 
+/** Is @a numeric a full user numeric as a BX line must carry it: exactly
+ * five characters (YYXXX), every one of the numnick alphabet (A-Z a-z 0-9
+ * [ ])?  findNUser() checks only the length, and reads a character
+ * outside the alphabet as 'A': "AB_AA" would name ABAAA.  Every numeric
+ * a server assigns or accepts (SetLocalNumNick(), an N or BX C checked by
+ * ValidUserNumNick()) passes, so only a malformed line is refused.
+ *
+ * @param[in] numeric A numeric from the line (NULL: not one).
+ * @return 1 when well formed, else 0.
+ */
+extern int bounce_bx_numeric_ok(const char *numeric);
+
 /** May a BX P that names a client this server does not know be passed
- * on?  Only when both numerics are full five-character YYXXX ones.  A
- * stock server reads a shorter one as a one-character server and a
- * two-character client: an older fork peer's oper RESUME sent a BX P of
- * three-character numerics, and a stock receiver could renumber an
- * unrelated user.  Such a line is dropped here, never forwarded (W3 final
- * fix wave, lens-1 M2).
+ * on?  Only when both numerics are full YYXXX ones (bounce_bx_numeric_ok()).
+ * A stock server reads a shorter one as a one-character server and a
+ * two-character client, and a character outside the alphabet as 'A': an
+ * older fork peer's oper RESUME sent a BX P of three-character numerics,
+ * and a stock receiver could renumber an unrelated user.  Such a line is
+ * dropped here, never forwarded (W3 final fix wave, lens-1 M2).
  *
  * @param[in] old_numeric The line's old numeric (NULL: not forwardable).
  * @param[in] new_numeric The line's new numeric (NULL: not forwardable).
- * @return 1 when both are five characters long, else 0.
+ * @return 1 when both are well formed, else 0.
  */
 extern int bounce_bxp_forwardable(const char *old_numeric,
                                   const char *new_numeric);
@@ -1289,8 +1400,9 @@ struct bounce_choose_row {
                           *   for this login: not a user of the session's
                           *   account, or another Keycloak id than the
                           *   login's (its account changed under the
-                          *   session, e.g. an OAUTHBEARER re-auth;
-                          *   ruling W3-T12c-2b-f1b) */
+                          *   session, e.g. a services rename, AC M --
+                          *   SASL no longer can, #223; ruling
+                          *   W3-T12c-2b-f1b) */
   int announced;         /**< a peer's BS C made this live record a moment
                           *   ago and no BS A has named its primary yet:
                           *   the primary's N and BS A are on their way
@@ -1465,7 +1577,8 @@ struct bounce_hold_on_facts {
   int foreign_member;        /**< it is some session's primary or device by
                               *   itself -- the record holds it -- but that
                               *   session is not its account's (its account
-                              *   changed under it: an OAUTHBEARER re-auth) */
+                              *   changed under it: a services rename, AC M;
+                              *   SASL no longer can, #223) */
   int burst;                 /**< a server link of ours is mid-burst */
   struct bounce_choice choice; /**< the chooser's answer for the client */
   int primary_user;          /**< the chosen session's primary is a user,
@@ -1585,5 +1698,380 @@ extern int bounce_hold_on_tells(int asker_device, int target_ours,
  */
 extern int bounce_wait_entry_stays(long wait_until, long now, int waiting,
                                    int *rearm_in);
+
+/** A session member's own away state, as the away aggregation reads it
+ * (W3 Task 16): a connection of the deciding server from its own
+ * connection, another server's from what that server replicated
+ * (BX U aw=). */
+enum bounce_away_state {
+  BOUNCE_AWAY_UNKNOWN = -1, /**< never reported: an older server's device,
+                             *   or its aw= is not here yet */
+  BOUNCE_AWAY_PRESENT = 0,  /**< looking */
+  BOUNCE_AWAY_AWAY = 1,     /**< away, with its own text when known */
+  BOUNCE_AWAY_STAR = 2      /**< AWAY * (draft/pre-away): "treated as
+                             *   though the connection did not exist" */
+};
+
+/** The away text for an away with no text known when the configured word
+ * (FEAT_AWAY_STAR_MSG) is empty: the feature's own default, the word
+ * away_send_to_servers() gives a legacy link for a star.  Never "*": a fork
+ * server takes that for a star (W3 Task 16 fix round 1, M-3). */
+#define BOUNCE_AWAY_WORD "Away"
+
+/** The form of a report of a connection's own away state. */
+enum bounce_away_form {
+  BOUNCE_AWAY_FORM_REPORT, /**< a BX U aw= value: "<0|1|2>[ <text>]" */
+  BOUNCE_AWAY_FORM_LINE    /**< an AWAY line's text: none present, "*" a
+                            *   star, anything else away with that text */
+};
+
+/** A connection's own away state, as bounce_away_parse() reads it. */
+struct bounce_away_report {
+  int state;         /**< enum bounce_away_state; BOUNCE_AWAY_UNKNOWN when
+                      *   the value is no report */
+  const char *text;  /**< its own text (BOUNCE_AWAY_AWAY), pointing into the
+                      *   value; NULL when it has none */
+  size_t len;        /**< the text's length, capped at the limit given */
+};
+
+/** Read a report of a connection's own away state: the value of a BX U aw=
+ * (`<0|1|2>[ <text>]`: one digit, alone or followed by a space; for 1,
+ * everything after that space is the text, a leading space or colon
+ * included; text on 0 or 2 means nothing) or an AWAY line's text (none
+ * present, `*` alone a star, else away with it).  The one parse of both
+ * (W3 Task 16 fix round 1).
+ *
+ * @param[in]  value  The value (NULL is no report, or present for a line).
+ * @param[in]  form   Which of the two it is.
+ * @param[in]  maxlen The text's limit (AWAYLEN).
+ * @param[out] out    The state, and the text when it has one.
+ * @return out->state. */
+extern int bounce_away_parse(const char *value, enum bounce_away_form form,
+                             size_t maxlen, struct bounce_away_report *out);
+
+/** One member of a session for bounce_away_aggregate(). */
+struct bounce_away_member {
+  int state;         /**< enum bounce_away_state; any other value is unknown */
+  const char *text;  /**< its own away text (BOUNCE_AWAY_AWAY); NULL or ""
+                      *   when none is known */
+  uint64_t ms;       /**< the time of the event that set it (epoch ms, the
+                      *   HLC's); 0 when none is known (ranks below every
+                      *   timed one) */
+};
+
+/** A session's away state over its members' own states (draft/pre-away;
+ * W3 Task 16, user decisions 2026-11-07; fix round 2: the newest explicit
+ * event wins):
+ *  - a star does not count; an unknown member counts as looking (an error
+ *    toward present, never a presence the user did not give);
+ *  - any member looking: present (*msg "");
+ *  - else any member away: away, with the text of the newest event among
+ *    the away members that have text (time order, ties to the lower index;
+ *    an untimed member ranks below every timed one); among untimed ones
+ *    only, @a prev while a member still has it, else the last in order;
+ *    with no text anywhere, @a fallback (the configured word; "*" counts as
+ *    none), else BOUNCE_AWAY_WORD.  Never "" (an empty away text on the
+ *    wire is "back", defect (a)) and never "*" (a star);
+ *  - else (every member a star, or none): BOUNCE_AWAY_STAR, *msg "*".
+ * The member the outcome comes from goes to @a winner (the text's, else
+ * the newest of the state's members; -1 for none): its event's msgid and
+ * time go on the decision's line on its first showing
+ * (bounce_away_first_showing()).
+ *
+ * @param[in]  members  The session's members, the primary first.
+ * @param[in]  n        How many.
+ * @param[in]  prev     The text the session shows now, or NULL.
+ * @param[in]  fallback The text for away with none known (FEAT_AWAY_STAR_MSG).
+ * @param[out] msg      The session's away text (points into the members,
+ *                      @a prev, @a fallback or a literal).
+ * @param[out] winner   The member the outcome comes from, or -1.
+ * @return BOUNCE_AWAY_PRESENT, BOUNCE_AWAY_AWAY or BOUNCE_AWAY_STAR. */
+extern int bounce_away_aggregate(const struct bounce_away_member *members,
+                                 int n, const char *prev,
+                                 const char *fallback, const char **msg,
+                                 int *winner);
+
+/** Does a decision's line carry its winner's event (msgid and time)?  Only
+ * the first time that event is shown: when its time is newer than the
+ * session's shown-event mark (hs_effective_away_ms).  A leave, a merge, an
+ * older winner surfacing again and a restatement mint their own: a later,
+ * different line under an old msgid could be dropped as a duplicate.
+ * @param[in] winner_ms The winner's event time (0: none).
+ * @param[in] shown_ms  The session's shown-event mark. */
+extern int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms);
+
+/** The event time a report of a member's own away state stands for: its
+ * S2S time tag; with none, now while its server is live (a report as it
+ * happens), 0 while its server bursts (an older server's re-report of an
+ * event whose time it never had; ranks below every timed one).
+ * @param[in] tag_ms   The report's time tag, or 0.
+ * @param[in] bursting Its server is bursting.
+ * @param[in] now_ms   The HLC's time now. */
+extern uint64_t bounce_away_report_ms(uint64_t tag_ms, int bursting,
+                                      uint64_t now_ms);
+
+/** The holder's away barrier toward a link (W3 Task 16 fix round 4).
+ *
+ * At a relink the holder restates its sessions' away decisions to the link,
+ * since AWAY is not in the P10 burst.  The far side's merge lines (its D.2
+ * demote or swap, the BX C convert, its re-filed devices and their aw=
+ * reports, a retired held ghost's Q) are made while it reads OUR burst, so
+ * they reach us after its end of burst: restated then, the decision would
+ * be the one from before the merge, and the far side would see the user's
+ * away flap.  So once our burst to the link is out and its end of burst
+ * has come, the holder sends the link a PING on the normal queue (a
+ * priority one could overtake our burst) whose origin is this token; the
+ * far side reads it after our whole burst and answers PONG on its normal
+ * queue, behind every line it made reading our burst.  At that PONG the
+ * holder restates each decision it has -- it never decides again there.
+ *
+ * The token names the link's establishment (struct Server link_serial):
+ * "bxaway.<serial>".  It never starts with '!' (m_pong.c's AsLL reply) and
+ * is never a server's name (check_pings' PING carries ours). */
+#define BOUNCE_AWAY_BARRIER_PREFIX "bxaway."
+/** Room for a barrier token: the prefix, an unsigned long, the NUL. */
+#define BOUNCE_AWAY_BARRIER_TOKENLEN 32
+
+/** Write the barrier token for a link's establishment @a serial.
+ * @param[out] buf  Where it goes.
+ * @param[in]  size Its size (BOUNCE_AWAY_BARRIER_TOKENLEN is enough).
+ * @param[in]  serial The link's link_serial.
+ * @return 1, or 0 when it did not fit (@a buf is then "" when it has room). */
+extern int bounce_away_barrier_token(char *buf, size_t size,
+                                     unsigned long serial);
+
+/** Does a PONG's destination end the holder's away barrier toward a link?
+ * Only while the barrier is armed (@a pending), and only for the barrier
+ * token it was armed with (@a expected): an AsLL reply ('!'), check_pings'
+ * reply (our name), another establishment's token or none never does.
+ * @param[in] pending  The barrier toward the link is armed.
+ * @param[in] token    The PONG's destination (the PING's origin echoed).
+ * @param[in] expected The token the barrier was armed with.
+ * @return 1 on a match (the caller clears the barrier and restates). */
+extern int bounce_away_barrier_match(int pending, const char *token,
+                                     const char *expected);
+
+/** A relink's merge is decided once, at the barrier (W3 Task 16 fix round
+ * 5).  The holder decides a session's away on each member change; during a
+ * relink the far side's merge lines (the demoted face's report, then each
+ * re-filed device's BX C and report) arrive one at a time, and deciding on
+ * each showed every server an away and back (B-5c).  So each direct link
+ * has a merge window, from its registration until its barrier PONG: a
+ * decision due on a line from that link is deferred (the record is marked
+ * pending on the link), and at the PONG -- after every line the link made
+ * reading our burst -- each pending record is decided once, from the whole
+ * merged membership, before the restatement.  That is the relink
+ * reconciliation the user allowed, not a recompute. */
+enum bounce_away_merge_event {
+  BOUNCE_AWAY_MERGE_LINK_UP,   /**< a direct link registered (server_estab) */
+  BOUNCE_AWAY_MERGE_LINE,      /**< a decision due on a line from a direct
+                                *   link in its merge window */
+  BOUNCE_AWAY_MERGE_LOCAL,     /**< a decision due on anything else: our own
+                                *   client (explicit actions show), a timer,
+                                *   a link out of its window */
+  BOUNCE_AWAY_MERGE_PROMOTE,   /**< a promote or install that recomputes
+                                *   nothing (no recompute at a promote) */
+  BOUNCE_AWAY_MERGE_PONG,      /**< the link's barrier PONG */
+  BOUNCE_AWAY_MERGE_LINK_GONE  /**< the link went before its PONG */
+};
+
+/** What happens to a record's away decision. */
+enum bounce_away_merge_action {
+  BOUNCE_AWAY_MERGE_NOTHING,       /**< nothing for this record */
+  BOUNCE_AWAY_MERGE_DEFER,         /**< mark it pending on the link; do not
+                                    *   decide */
+  BOUNCE_AWAY_MERGE_DECIDE_NOW,    /**< decide now (the whole current
+                                    *   state): any pending mark goes */
+  BOUNCE_AWAY_MERGE_FLUSH_THEN_PROMOTE, /**< decide the pending merge with the
+                                    *   membership before the promote, clear
+                                    *   the mark, then promote */
+  BOUNCE_AWAY_MERGE_DECIDE_PENDING /**< decide the record once, clear the
+                                    *   mark */
+};
+
+/** Which event a decision due now is: a line from a direct link whose
+ * merge window is open defers; anything else decides at once (nothing to
+ * defer before a link registers).
+ * @param[in] from_link   The line being handled came from a direct server
+ *                        link (the current inbound link).
+ * @param[in] window_open That link's merge window is open. */
+extern enum bounce_away_merge_event bounce_away_merge_decide_event(int from_link,
+                                                                   int window_open);
+
+/** A direct link's merge window after an event on that link: open at its
+ * registration when it is IRCv3-aware (a legacy link -- a stock server,
+ * services -- sends no merge line, and one that never echoes the barrier
+ * PING would keep it open for good); closed at its PONG and when it goes.
+ * @param[in] ev         The event (LINK_UP, PONG, LINK_GONE; any other
+ *                       leaves it).
+ * @param[in] open       The window is open now.
+ * @param[in] link_aware The link is IRCv3-aware. */
+extern int bounce_away_merge_window(enum bounce_away_merge_event ev, int open,
+                                    int link_aware);
+
+/** One record's step for an event.
+ * - LINE: defer (mark pending on the link; a record pending on another
+ *   link moves to this one -- with 3+ fork links it decides at that
+ *   link's PONG).
+ * - LOCAL: decide now; that computed the whole current state, so any
+ *   pending mark goes.
+ * - PROMOTE: a pending record is decided first, with the membership before
+ *   the promote, then promoted (nothing recomputed because of the promote,
+ *   the merge's effect not lost) -- unless the promote is itself a step of
+ *   that merge (it came on a line from the link the record is pending on):
+ *   the PONG then decides the merged whole.
+ * - PONG / LINK_GONE of a link: a record pending on that link is decided
+ *   once.
+ * - LINK_UP: nothing for any record (the window opens).
+ *
+ * @param[in] ev           The event.
+ * @param[in] pending      The record's merge decision is pending.
+ * @param[in] pending_here It is pending on the event's link (PONG,
+ *                         LINK_GONE: that link; PROMOTE: the link whose line
+ *                         is being handled).
+ * @return The action. */
+extern enum bounce_away_merge_action bounce_away_merge_step(enum bounce_away_merge_event ev,
+                                                            int pending,
+                                                            int pending_here);
+
+/** What a server does with a member's away change (W3 Task 16, design B:
+ * one writer per session). */
+enum bounce_away_role {
+  BOUNCE_AWAY_REPORTS, /**< not the holder: it sets the member's own state,
+                        *   answers it (305/306) and tells the network
+                        *   (BX U aw=) -- nothing else */
+  BOUNCE_AWAY_DECIDES  /**< the holder: it aggregates the session and, on a
+                        *   change, broadcasts AWAY from the primary and
+                        *   tells its channels */
+};
+
+/** The role of a server in a session's away: the holder is the server of
+ * the session's primary, a held ghost included.
+ *
+ * @param[in] primary_is_ours The session's primary is a client of ours. */
+extern enum bounce_away_role bounce_away_role(int primary_is_ours);
+
+/* ---- One writer of a session user's nick (BX W, SERVER flag N) ---- */
+
+/** Whether a route carries a device's nick request (BX W) to the
+ * primary's server: every server from the primary's (included) to our
+ * own link announced flag N, and the walk reached us.
+ * @param[in] hops       Servers walked, the primary's included.
+ * @param[in] hops_ok    Of those, IRCv3-aware ones that announced N.
+ * @param[in] reached_us The walk ended at our own link (no broken tree).
+ * @return 1 when BX W may be sent, else 0 (the device's server then
+ *   renames at once and sends the alias-numeric N, the fallback). */
+extern int nick_writer_route_path(int hops, int hops_ok, int reached_us);
+
+/** What a server knows about a BX W it is handed (nick_request_action()). */
+struct nick_request_facts {
+  int found;          /**< the device numeric names a user here */
+  int is_return;      /**< the line carries the return mark (R) */
+  int device_ours;    /**< that user is ours */
+  int is_alias;       /**< it is a bouncer device with a primary */
+  int primary_ours;   /**< (a device) its primary is ours */
+  int primary_dir_is_link; /**< (a device) its primary is behind the link
+                            *   the line came over */
+  int device_dir_is_link;  /**< the user is behind the link the line came
+                            *   over */
+  int source_is_device_server; /**< the line's source is the server the user
+                                *   is on */
+  int session_primary_ours;    /**< (ours) a session record names it as
+                                *   the session's primary */
+  int asked_here;     /**< (ours) its own last request, not yet answered
+                       *   and still recent, names the same nick and TS */
+  int return_link_ok; /**< (ours) the line came over the link that request
+                       *   went out on */
+};
+
+/** What a server does with a device's nick request (BX W). */
+enum nick_request_action {
+  NICK_REQUEST_DROP,         /**< a race (the device is gone, the primary is
+                              *   back the way it came): drop and log */
+  NICK_REQUEST_REJECT,       /**< not a request this link can make: a
+                              *   protocol violation, dropped, opers told */
+  NICK_REQUEST_WRITE_DEVICE, /**< the device's primary is ours: judge it */
+  NICK_REQUEST_WRITE_OWN,    /**< our own device's request came back: it was
+                              *   promoted meanwhile and is ours; its own
+                              *   NICK */
+  NICK_REQUEST_FORWARD,      /**< pass it on toward the writer (or, a
+                              *   returned one, toward the device) */
+  NICK_REQUEST_RETURN        /**< send it back over the link it came by,
+                              *   marked R: the device was promoted and is
+                              *   now the primary on that side */
+};
+
+/** Decide a BX W.  A request (no R) must come from the device's own
+ * server, over the device's direction, and names another server's
+ * device; a returned one (R) travels toward the device and is applied
+ * only by the device's own server, for a session primary of ours that
+ * itself asked for that very nick at that TS.  A return naming a session
+ * primary of ours that does not match its last request (superseded, or
+ * past the window) is a race: dropped quietly.  A return naming a client
+ * of ours that no session names as its primary is a violation. */
+extern enum nick_request_action
+nick_request_action(const struct nick_request_facts *f);
+
+/** The event a session echo line (BX E, or the start line of a BX M
+ * batch) delivers to a device: its time and the sender's client-only
+ * tags (#229). */
+struct bounce_bx_event {
+  uint64_t time_ms;          /**< the message's time, epoch ms; 0 = none
+                              *   known (the receiver's clock then) */
+  const char *client_tags;   /**< the sender's client-only tags, or NULL */
+};
+
+/** Pick the event of a session echo line from the line's own msgid
+ * parameter and the compact tag region it may have come with.
+ *
+ * The region (the link's S2S stash, or the copy a deferred line kept) is
+ * used only when it is the region of THIS line: current (the link's line
+ * being handled, or the deferred line's own copy) and naming the same
+ * msgid as the line's msgid parameter.  A deferred BX E replays while
+ * another line (the BX C) is being handled, so a current stash can belong
+ * to another line; the msgid match is what tells.  Otherwise the time is
+ * the one the msgid itself carries and there are no client tags: the
+ * message's exact time from any sender, old or new.
+ *
+ * @param[in] region_current Nonzero when the region is the current one.
+ * @param[in] region_msgid   The region's msgid (NULL/"" = none).
+ * @param[in] region_time_ms The region's time (0 = none).
+ * @param[in] region_ctags   The region's ,C client tags (NULL/"" = none).
+ * @param[in] line_msgid     The line's msgid parameter ("*" = none).
+ * @param[in] line_msgid_ms  The time \a line_msgid carries (its decode;
+ *                           0 for "*" or an id of another shape).
+ * @param[out] ev            The event. */
+extern void bounce_bx_event_pick(int region_current, const char *region_msgid,
+                                 uint64_t region_time_ms,
+                                 const char *region_ctags,
+                                 const char *line_msgid,
+                                 uint64_t line_msgid_ms,
+                                 struct bounce_bx_event *ev);
+
+/** The client tags a BX M batch keeps from its start line: the region's
+ * (picked by bounce_bx_event_pick()) ahead of the start line's body
+ * "@<ctags>" parameter, which an older sender sends and a newer one sends
+ * beside the region only for older receivers.  NULL when neither has any.
+ * @param[in] ev         The start line's event.
+ * @param[in] body_ctags The body parameter without its '@', or NULL. */
+extern const char *bounce_bxm_start_ctags(const struct bounce_bx_event *ev,
+                                          const char *body_ctags);
+
+/** The most client-tag bytes a BX M start line's body "@<ctags>"
+ * parameter may carry: an older receiver copies it into a 512-byte
+ * buffer (511 bytes and the NUL), so a longer one would reach its
+ * devices cut mid-tag. */
+#define BX_M_BODY_CTAGS_MAX 511
+
+/** Whether a sender puts its client tags in a BX M start line's body
+ * "@<ctags>" parameter as well as in the tag region (#229 transition, for
+ * receivers that do not read the region): only whole -- at most
+ * BX_M_BODY_CTAGS_MAX bytes, and the untagged line with them fits the
+ * 510-byte cut, so the text parameter is not lost.  Otherwise the
+ * parameter is left out and an older receiver delivers the batch
+ * untagged.
+ * @param[in] ctags_len  strlen of the client tags (0 = none).
+ * @param[in] line_fits  The untagged start line with the parameter fits. */
+extern int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits);
 
 #endif /* INCLUDED_bouncer_wire_h */

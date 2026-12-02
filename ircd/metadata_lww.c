@@ -187,6 +187,66 @@ int md_stamp_ahead(const struct md_stamp *s, uint64_t now_ms,
 /* LWW rule                                                             */
 /* ------------------------------------------------------------------ */
 
+int md_version_same_content(const struct md_version *a,
+                            const struct md_version *b)
+{
+  if (!a || !b)
+    return 0;
+  if (a->tombstone || b->tombstone)
+    return a->tombstone && b->tombstone;
+  return a->vis == b->vis && a->vlen == b->vlen
+         && (a->vlen == 0 || memcmp(a->value, b->value, a->vlen) == 0);
+}
+
+int md_row_unchanged(const struct md_version *local,
+                     const struct md_version *in)
+{
+  if (!in)
+    return 0;
+  if (!local)
+    return in->tombstone;
+  return md_version_same_content(local, in);
+}
+
+int md_notify_vis(const struct md_version *old, const struct md_version *in,
+                  int vis)
+{
+  if (in && in->tombstone && old && !old->tombstone)
+    return old->vis;
+  return vis;
+}
+
+int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
+                      uint64_t ttl_s)
+{
+  if (!floor)
+    return 0;
+  return ttl_s == 0 || floor->ms / 1000 + ttl_s >= now_s;
+}
+
+int md_floor_converts(const struct md_stamp *floor,
+                      const struct md_version *in, int clearable,
+                      uint64_t now_s, uint64_t ttl_s)
+{
+  if (!in || in->tombstone || !clearable)
+    return 0;
+  if (!md_floor_in_force(floor, now_s, ttl_s))
+    return 0;
+  /* Older than the CLEAR by more than the accepted clock skew (review c1;
+   * MD_FLOOR_MARGIN_MS).  A floor nearer the epoch than the margin
+   * converts nothing. */
+  if (floor->ms < MD_FLOOR_MARGIN_MS)
+    return 0;
+  return in->st.ms < floor->ms - MD_FLOOR_MARGIN_MS;
+}
+
+int md_floor_raises(const struct md_stamp *floor, const struct md_stamp *tc)
+{
+  if (!tc)
+    return 0;
+  return !floor || md_stamp_cmp(tc, floor) > 0;
+}
+
 int md_lww_take(const struct md_version *local,
                  const struct md_version *incoming)
 {
@@ -377,6 +437,10 @@ enum md_target_kind md_target_classify(const char *parv1)
     return len == 1 ? MD_T_INVALID : MD_T_ACCOUNT;
   if (parv1[0] == '=')
     return len == 1 ? MD_T_INVALID : MD_T_ACCOUNT_STAMPED;
+  /* "%" and a channel's name (one character past its prefix at least). */
+  if (parv1[0] == '%')
+    return (len > 2 && (parv1[1] == '#' || parv1[1] == '&'))
+           ? MD_T_CHANNEL_STAMPED : MD_T_INVALID;
   if (parv1[0] == '!')
     return len == 1 ? MD_T_INVALID : MD_T_SESSION;
   if (parv1[0] == '?')

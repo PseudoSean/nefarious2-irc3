@@ -56,8 +56,10 @@
 #include "sys.h"
 #include "whowas.h"
 #include "history.h"
+#include "chathistory_recv.h"
 #include "history_trim_codec.h"
 #include "metadata.h"
+#include "metadata_sync.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <stdio.h>
@@ -114,26 +116,23 @@ static void store_channel_event(struct Client *sptr, struct Channel *chptr,
   if (chptr->mode.exmode & EXMODE_NOSTORAGE)
     return;
 
-  /* Events store UNCONDITIONALLY (send-time filtering per client cap
-   * happens in should_send_message_type): every delivered msgid must
-   * be indexable, or event msgids become unusable anchors -- briefly
-   * shipped feature-gated and it broke ATTACH cursors on prod. */
-
-  /* Storage gate: when CHATHISTORY_REQUIRE_AUTH is on, unauthed
-   * clients can never query, so storing into a channel with no
-   * authed member would be dead bytes nobody can read.  Skip in that
-   * case (unless +H makes the channel public-history).  When
-   * REQUIRE_AUTH is off, store unconditionally — admin has chosen
-   * open history.  STRICT_PRESENCE only filters at replay, never
-   * gates storage.  Mirrors store_channel_history (ircd_relay.c).
+  /* Events are not filtered by the client caps here (send-time
+   * filtering per client cap happens in should_send_message_type):
+   * briefly shipped feature-gated, it broke ATTACH cursors on prod.
+   *
+   * The storage gate (W5 Task 13), the one every channel row passes:
+   * the event is ours -- a local user's own JOIN/PART/MODE/reveal, or
+   * this server's own MODE -- or a member of ours is in the channel at
+   * this moment (a remote subject never counts: a hub stores no event
+   * for a channel it only relays or merely knows); and, with
+   * CHATHISTORY_REQUIRE_AUTH on, the channel has an authenticated member
+   * or is +H.  An unstored event's msgid still resolves to its time
+   * intrinsically (2026-09 repack); no anchor row is needed.
    *
    * Note: +Y user mode only blocks message storage (PRIVMSG/NOTICE),
    * not channel events (JOIN/PART/etc) which are metadata. */
-  if (feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH)
-      && chptr->authusers == 0
-      && !(chptr->mode.exmode & EXMODE_PUBLICHISTORY))
-    return;  /* msgid resolves intrinsically (2026-09 repack); no
-              * anchor row needed */
+  if (!channel_store_wanted(chptr, MyUser(sptr) || IsMe(sptr)))
+    return;
 
   /* Use provided msgid or generate a new one -- BEFORE reading the time:
    * minting advances the HLC and the row time must be the mint time. */
@@ -610,22 +609,23 @@ struct Ban *find_ban(struct Client *cptr, struct Ban *banlist, int extbantype, i
             found = find_ban(cptr, chptr->banlist, extbantype, level + 1);
         }
       } else if (banlist->extban.nu_len) {
-        /* Compare nick!user portion of ban. */
+        /* Both parts of a nick!user@host mask must match, as for a
+         * plain ban below: the nick!user part ... */
         banlist->extban.mask[banlist->extban.nu_len] = '\0';
         res = match(banlist->extban.mask, nu);
         banlist->extban.mask[banlist->extban.nu_len] = '@';
-        if (!res)
-          ismatch = 1;
-        /* Compare host portion of ban. */
+        /* ... and the host part, against any of the user's addresses
+         * and host names. */
         hostmask = banlist->extban.mask + banlist->extban.nu_len + 1;
-        if (((banlist->flags & BAN_IPMASK)
-             && ipmask_check(&cli_ip(cptr), &banlist->address, banlist->addrbits))
-            && !match(hostmask, cli_user(cptr)->host)
-            && !match(hostmask, cli_user(cptr)->realhost)
-            && (IsCloakIP(cptr) && !match(hostmask, cli_user(cptr)->cloakip))
-            && (IsCloakHost(cptr) && !match(hostmask, cli_user(cptr)->cloakhost))
-            && (sr && !match(hostmask, sr)))
-            ismatch = 1;
+        if (!res
+            && (((banlist->flags & BAN_IPMASK)
+                 && ipmask_check(&cli_ip(cptr), &banlist->address, banlist->addrbits))
+                || !match(hostmask, cli_user(cptr)->host)
+                || !match(hostmask, cli_user(cptr)->realhost)
+                || (IsCloakIP(cptr) && !match(hostmask, cli_user(cptr)->cloakip))
+                || (IsCloakHost(cptr) && !match(hostmask, cli_user(cptr)->cloakhost))
+                || (sr && !match(hostmask, sr))))
+          ismatch = 1;
       }
       if ((banlist->extban.flags & extbantype) || !(banlist->extban.flags & EBAN_ACTIVITY)) {
         if ((banlist->extban.flags & EBAN_NEGATEMASK) && !ismatch)
@@ -660,6 +660,44 @@ struct Ban *find_ban(struct Client *cptr, struct Ban *banlist, int extbantype, i
   return found;
 }
 
+/** Whether a verdict on @a list may be kept in a member's ban cache: not
+ * when the list holds a ~c or ~j entry.  Those match by the user's other
+ * channels (and its status there) and by another channel's lists, which
+ * change without anything happening in this channel or to the user, so
+ * nothing would clear the verdict.  Such a list is matched afresh at
+ * every check.
+ * @param[in] list A channel's ban or exception list.
+ * @return Non-zero when a verdict on @a list may be cached. */
+static int ban_list_cacheable(const struct Ban *list)
+{
+  for (; list; list = list->next)
+    if ((list->flags & BAN_EXTENDED)
+        && (list->extban.flags & (EBAN_CHANNEL | EBAN_JOIN)))
+      return 0;
+  return 1;
+}
+
+/** Forget @a member's cached verdicts when its user's oper status is not
+ * the one they were found under.  find_ban() also matches an account
+ * holder by "<account>.<hidden host>" under HOST_HIDING_STYLE 1 and 3,
+ * and that hidden host is HIDDEN_OPERHOST for an oper (OPERHOST_HIDING).
+ * The status changes on several paths (OPER, MODE -o, a bouncer session's
+ * grant), and not all of them change the host the user shows, which is
+ * what clears the cache otherwise (hide_hostmask()).
+ * @param[in] member A local member about to read its cache. */
+static void ban_cache_check_oper(struct Membership *member)
+{
+  unsigned int oper = IsAnOper(member->user) ? MBFL_BANCACHE_OPER : 0;
+
+  if ((member->banflags & MBFL_BANCACHE_OPER) == oper)
+    return;
+  member->banflags &= ~(MBFL_BANVALID | MBFL_BANVALID_QUIET
+                        | MBFL_BANVALID_NICK | MBFL_EXCEPTVALID
+                        | MBFL_EXCEPTVALID_QUIET | MBFL_EXCEPTVALID_NICK
+                        | MBFL_BANCACHE_OPER);
+  member->banflags |= oper;
+}
+
 /**
  * This function returns true if the user is banned on the said channel.
  * This function will check the ban cache if applicable, otherwise will
@@ -671,6 +709,10 @@ struct Ban *find_ban(struct Client *cptr, struct Ban *banlist, int extbantype, i
  */
 static int is_banned(struct Membership* member, int extbantype)
 {
+  if (!ban_list_cacheable(member->channel->banlist))
+    return find_ban(member->user, member->channel->banlist, extbantype, 0) != NULL;
+  ban_cache_check_oper(member);
+
   if (extbantype) {
     if (extbantype == EBAN_NICK) {
       if (IsBanValidNick(member))
@@ -723,6 +765,11 @@ static int is_banned(struct Membership* member, int extbantype)
  */
 static int is_excepted(struct Membership* member, int extbantype)
 {
+  if (!ban_list_cacheable(member->channel->exceptlist))
+    return find_ban(member->user, member->channel->exceptlist,
+                    extbantype | EBAN_EXCEPTLIST, 0) != NULL;
+  ban_cache_check_oper(member);
+
   if (extbantype) {
     if (extbantype == EBAN_NICK) {
       if (IsExceptValidNick(member))
@@ -821,7 +868,7 @@ void add_user_to_channel(struct Channel* chptr, struct Client* who,
       if (!IsSSL(who) && !IsChannelService(who))
         ++chptr->nonsslusers;
       if (IsAccount(who))
-        ++chptr->authusers;
+        channel_authusers_add(chptr, 1);   /* any member: an input of the window */
       ++((cli_user(who))->joined);
       /* Auto-sync: add local aliases of this user to the channel */
       bounce_sync_alias_join(chptr, who);
@@ -833,7 +880,134 @@ void add_user_to_channel(struct Channel* chptr, struct Client* who,
      * client's anchor in this channel (no-op if a sibling connection
      * was already a member, or if the feature is disabled). */
     presence_on_channel_add(who, chptr);
+
+    /* Receive windows (W5 Task 9): a local member -- a user, a local
+     * alias, a local held ghost -- may open this server's window for the
+     * channel.  A remote member never changes what this server receives;
+     * a remote alias membership (a BX V receiver's) included. */
+    if (MyConnect(who))
+      history_recv_update(chptr);
   }
+}
+
+/* Who counts (W5 Task 9; fix round 1, R30): a member a channel message
+ * is actually relayed toward.  The relay (sendcmdto_channel_butone,
+ * SKIP_DEAF) skips a deaf member and one that SILENCEs the sender, on the
+ * sender's own server (positive silence masks reach every server), so a
+ * deaf member never counts, nor one with any positive SILENCE mask: which
+ * senders it silences is not something a window can record.
+ *
+ * Topology assumption: a local alias (a bouncer device) is relayed the
+ * channel only through BX-aware hops.  Aliases are never introduced to a
+ * legacy server (bouncer-architecture #10), so behind a legacy hop a
+ * server whose only local member is an alias is not routed the channel's
+ * messages while counting here as receiving them.  Prod's shape (every
+ * fork server linked to the others through BX-aware servers, or holding
+ * the session's primary) keeps that from happening.
+ *
+ * Paired with channel_has_local_interest() below (the storage gate, W5
+ * Task 13), which must never be narrower than this: a server whose window
+ * is open stores every channel row it is routed. */
+int channel_has_local_member(const struct Channel *chptr)
+{
+  const struct Membership *member;
+
+  for (member = chptr->members; member; member = member->next_member)
+    if (!IsZombie(member) && MyConnect(member->user)
+        && !IsDeaf(member->user) && !has_positive_silence(member->user))
+      return 1;
+  return 0;
+}
+
+/* Local interest (W5 Task 13): what a store keeps a channel's rows for --
+ * any non-zombie member with MyConnect: a user, a local bouncer device, a
+ * local held ghost (it stores for its replay), deaf, silencing and +D
+ * members included, since each of them is shown events and the lines it
+ * does not silence.  A remote alias membership (a device on another
+ * server, mirrored here as CHFL_ALIAS) is not: its own server stores.
+ *
+ * NEVER narrower than channel_has_local_member() above: a row this server
+ * is routed while its window is open must be stored, or a page answered
+ * locally from that window misses it.  This predicate is that one without
+ * the deaf and SILENCE conditions; the window and the gate both AND it
+ * with channel_store_open() (R43), so the gate covers the window. */
+int channel_has_local_interest(const struct Channel *chptr)
+{
+  const struct Membership *member;
+
+  for (member = chptr->members; member; member = member->next_member)
+    if (!IsZombie(member) && MyConnect(member->user))
+      return 1;
+  return 0;
+}
+
+/* The channel half of the storage rule (W5 Task 13, R43): +P refuses
+ * every row; with CHATHISTORY_REQUIRE_AUTH on, so does a channel with no
+ * authenticated member that is not +H -- unauthenticated clients can never
+ * query, so its rows would be dead bytes.  Channel state every server
+ * holds, but each judges a row against its own view on arrival, and a row
+ * crossing a change from another server (its first authenticated member
+ * arriving, its last leaving, ±H, ±P) is judged on either side of it.  So
+ * the receive window reads this too (history_recv_update): it is open only
+ * while this holds, with the 30 s slack on both edges, and a row refused
+ * here never falls inside a window. */
+int channel_store_open(const struct Channel *chptr)
+{
+  return rcv_store_open(feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH),
+                        chptr->authusers,
+                        (chptr->mode.exmode & EXMODE_PUBLICHISTORY) != 0,
+                        (chptr->mode.exmode & EXMODE_NOSTORAGE) != 0);
+}
+
+/* The one storage gate for a channel row a store keeps (W5 Task 13):
+ * PRIVMSG/NOTICE, TAGMSG, multiline, JOIN/PART/MODE (the reveal JOIN and
+ * the burst MODE included), TOPIC, KICK, QUIT and NICK.  A row is stored
+ * when it is ours (made here) or a member of ours is in the channel now,
+ * AND the channel's own storage rule holds (channel_store_open).
+ * STRICT_PRESENCE only filters at replay, never here; per-user exclusions
+ * (+Y) are their sites' own.
+ *
+ * Not for the CH W write-forward (process_write_forward stores what a
+ * storeless server sends it), REDACT rows and tombstones, PM stores, or
+ * the forwarding side of any store. */
+int channel_store_wanted(const struct Channel *chptr, int ours)
+{
+  if (!ours && !channel_has_local_interest(chptr))
+    return 0;
+  return channel_store_open(chptr);
+}
+
+/* Every change of the authenticated-member count (R43): it is an input of
+ * channel_store_open(), so the receive window is re-decided when it
+ * crosses 0 -- a remote member's arrival or departure included, which
+ * changes nothing else this server receives. */
+void channel_authusers_add(struct Channel *chptr, int delta)
+{
+  unsigned int before = chptr->authusers;
+
+  if (delta > 0)
+    ++chptr->authusers;
+  else if (delta < 0 && chptr->authusers > 0)
+    --chptr->authusers;
+  if ((before == 0) != (chptr->authusers == 0))
+    history_recv_update(chptr);
+}
+
+void channel_store_modes_changed(struct Channel *chptr, unsigned int old_exmode)
+{
+  if ((old_exmode ^ chptr->mode.exmode)
+      & (EXMODE_PUBLICHISTORY | EXMODE_NOSTORAGE))
+    history_recv_update(chptr);
+}
+
+void channel_recv_member_changed(struct Client *cptr)
+{
+  struct Membership *member;
+
+  if (!cptr || !MyConnect(cptr) || !cli_user(cptr))
+    return;
+  for (member = cli_user(cptr)->channel; member; member = member->next_channel)
+    history_recv_update(member->channel);
 }
 
 /** Remove a person from a channel, given their Membership*
@@ -845,8 +1019,10 @@ void add_user_to_channel(struct Channel* chptr, struct Client* who,
 static int remove_member_from_channel(struct Membership* member)
 {
   struct Channel* chptr;
+  int was_local;
   assert(0 != member);
   chptr = member->channel;
+  was_local = MyConnect(member->user);
   /*
    * unlink channel member list
    */
@@ -881,6 +1057,11 @@ static int remove_member_from_channel(struct Membership* member)
      * Skip joined/nonssl/auth decrements. */
     if (chptr->aliases > 0)
       --chptr->aliases;
+    /* Receive windows (W5 Task 9): the last local member leaving closes
+     * this server's window.  Before the return below: sub1_from_channel()
+     * may free chptr. */
+    if (was_local)
+      history_recv_update(chptr);
     /* If this was the last alias and no real users remain,
      * the channel is truly empty — destroy it. */
     if (chptr->aliases == 0 && chptr->users == 0)
@@ -892,8 +1073,16 @@ static int remove_member_from_channel(struct Membership* member)
 
   if (!IsSSL(member->user) && !IsChannelService(member->user))
     --chptr->nonsslusers;
-  if (IsAccount(member->user) && chptr->authusers > 0)
-    --chptr->authusers;
+  /* The channel's last authenticated member leaving -- a remote one too --
+   * re-decides the window (R43), after the count moved. */
+  if (IsAccount(member->user))
+    channel_authusers_add(chptr, -1);
+
+  /* Receive windows (W5 Task 9): the last local member leaving closes
+   * this server's window.  Here, with the member unlinked and the counts
+   * moved, and before the return: sub1_from_channel() may free chptr. */
+  if (was_local)
+    history_recv_update(chptr);
 
   return sub1_from_channel(chptr);
 }
@@ -927,10 +1116,7 @@ void channel_account_adjust(struct Client *cptr, int delta)
   for (member = cli_user(cptr)->channel; member; member = member->next_channel) {
     if (IsMemberAlias(member))
       continue;
-    if (delta > 0)
-      ++member->channel->authusers;
-    else if (member->channel->authusers > 0)
-      --member->channel->authusers;
+    channel_authusers_add(member->channel, delta > 0 ? 1 : -1);
   }
 }
 
@@ -966,9 +1152,24 @@ void remove_user_from_channel(struct Client* cptr, struct Channel* chptr)
   assert(0 != chptr);
 
   if ((member = find_member_link(chptr, cptr))) {
-    /* Auto-sync: remove aliases of this user from the channel first */
-    if (!IsMemberAlias(member))
+    /* Auto-sync: remove aliases of this user from the channel first.
+     * The member counts as live while they go.  A kick marks it a zombie
+     * before it is removed (make_zombie()), and a device's removal that
+     * found only zombies left swept it as well: the membership this call
+     * holds was unlinked there and again below, and the channel was
+     * destroyed twice (a session primary kicked -- by itself, by a
+     * server, as a Net Rider -- from a channel it shared only with its
+     * own devices).  Each device's removal reads the cleared flag twice:
+     * channel_all_zombies() sees a live member and sweeps nothing (the
+     * fix), and the device's presence_on_channel_remove() sees a live
+     * sibling of its anchor (anchor_sibling_in_channel()) and closes
+     * nothing -- this member's own hook below closes the interval once,
+     * at the same armed time, where a zombie used to let both close it.
+     * The member itself is removed right after. */
+    if (!IsMemberAlias(member)) {
+      member->status &= ~CHFL_ZOMBIE;
       bounce_sync_alias_part(chptr, cptr);
+    }
     /* Strict-presence chathistory: close the presence interval for this
      * client's anchor in this channel (no-op if a sibling connection
      * is still a member, or if the feature is disabled).  Called
@@ -1086,19 +1287,208 @@ int has_voice(struct Client* cptr, struct Channel* chptr)
   return 0;
 }
 
-/** Can this member send to a channel
- *
- * A user can speak on a channel iff:
+/** Is @a cptr silenced in @a chptr by a ban, judged by a scan of the ban
+ * and exception lists (no cache): a plain ban, or an extended ban of the
+ * quiet kind or of no activity, with no exception.  Reads only the
+ * client's own user fields, so @a cptr may be another server's client
+ * (it reads no Connection), and writes nothing.
+ * @param[in] cptr The client whose identity is matched.
+ * @param[in] chptr The channel.
+ * @return Non-zero when a ban silences @a cptr there. */
+static int client_quiet_banned(struct Client *cptr, struct Channel *chptr)
+{
+  struct Ban *ban;
+  int isbanned = 0;
+
+  if ((ban = find_ban(cptr, chptr->banlist, EBAN_QUIET, 0))) {
+    if (ban->flags & BAN_EXTENDED) {
+      if ((ban->extban.flags & EBAN_QUIET) || !(ban->extban.flags & EBAN_ACTIVITY))
+        isbanned = 1;
+    } else
+      isbanned = 1;
+  }
+  return isbanned && !find_ban(cptr, chptr->exceptlist, EBAN_QUIET | EBAN_EXCEPTLIST, 0);
+}
+
+/** The speak rules for a member of a channel:
  * <ol>
  *  <li> They didn't use the Apass to gain ops.
  *  <li> They are op'd or voice'd.
- *  <li> You aren't banned.
- *  <li> The channel isn't +m
- *  <li> The channel isn't +n or you are on the channel.
+ *  <li> The channel isn't +m.
+ *  <li> The channel isn't +M, +a, +O or +r, or they qualify.
+ *  <li> The channel isn't +Z, or @a tls (the connection whose transport
+ *       counts) is TLS; with @a tls NULL the caller has judged +Z.
+ *  <li> They aren't banned (quiet), or an exception lets them.
  * </ol>
+ * @param[in] member The membership judged: its status, its user's
+ *            identity.
+ * @param[in] tls The connection +Z is judged by, or NULL.
+ * @param[in] cached Non-zero to read and keep the membership's ban cache
+ *            (a member of ours: the cache is maintained only for local
+ *            members), zero to scan the lists and write nothing.
+ * @return Non-zero when the member may speak. */
+static int member_speak_rules(struct Membership *member, struct Client *tls,
+                              int cached)
+{
+  struct Client *who = member->user;
+  struct Channel *chptr = member->channel;
+
+  /* Discourage using the Apass to get op.  They should use the Upass. */
+  if (IsChannelManager(member) && chptr->mode.apass[0] &&
+      !feature_bool(FEAT_APASS_CANSEND))
+    return 0;
+
+  /* If you have voice or ops, you can speak. */
+  if (IsVoicedOrOpped(member))
+    return 1;
+
+  /*
+   * If it's moderated, and you aren't a privileged user, you can't
+   * speak.
+   */
+  if (chptr->mode.mode & MODE_MODERATED)
+    return 0;
+
+  /* Same as above but includes logged in users as priviledged too */
+  if (chptr->mode.exmode & EXMODE_REGMODERATED && !IsAccount(who))
+    return 0;
+
+  /* If only IRC admins may join and you're not one, you can't speak. */
+  if (chptr->mode.exmode & EXMODE_ADMINONLY && !IsAdmin(who))
+    return 0;
+
+  /* If only IRC operators may join and you're not one, you can't speak. */
+  if (chptr->mode.exmode & EXMODE_OPERONLY && !IsAnOper(who))
+    return 0;
+
+  /* If only SSL users may join and you're not one, you can't speak.
+   * Judged by the connection's own transport (+Z per device, user
+   * 2026-11-06): a TLS primary speaks whatever its devices use; its
+   * plaintext device is kept out of the channel (bouncer invariant #17)
+   * and refused by its own connection when it is a member anyway
+   * (device_can_send_to_channel()). */
+  if (tls && (chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(tls))
+    return 0;
+
+  /* If only logged in users may join and you're not one, you can't speak. */
+  if (chptr->mode.mode & MODE_REGONLY && !IsAccount(who))
+    return 0;
+
+  /* If you're banned then you can't speak either. */
+  if (cached ? (is_banned(member, EBAN_QUIET) && !is_excepted(member, EBAN_QUIET))
+             : client_quiet_banned(who, chptr))
+    return 0;
+
+  return 1;
+}
+
+/** The speak rules for a client that is not a member of a channel: +n
+ * and +m refuse; +a, +O, +M and +r by @a who's identity; +Z by @a tls's
+ * transport (NULL: judged by the caller); bans and exceptions by a scan
+ * against @a who (no cache: there is no membership to keep one on).
+ * @param[in] who The client whose identity is judged.
+ * @param[in] tls The connection +Z is judged by, or NULL.
+ * @param[in] chptr The channel.
+ * @return Non-zero when @a who may speak there. */
+static int nonmember_speak_rules(struct Client *who, struct Client *tls,
+                                 struct Channel *chptr)
+{
+  if ((chptr->mode.mode & (MODE_NOPRIVMSGS|MODE_MODERATED)) ||
+      ((chptr->mode.exmode & EXMODE_ADMINONLY) && !IsAdmin(who)) ||
+      ((chptr->mode.exmode & EXMODE_OPERONLY) && !IsAnOper(who)) ||
+      ((chptr->mode.exmode & EXMODE_REGMODERATED) && !IsAccount(who)) ||
+      (tls && (chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(tls)) ||
+      ((chptr->mode.mode & MODE_REGONLY) && !IsAccount(who)))
+    return 0;
+  return !client_quiet_banned(who, chptr);
+}
+
+/** May a bouncer device of ours speak in a channel?  A device speaks
+ * where, and only where, its primary may: everyone else sees only the
+ * primary's face (nick, user, host, account), and the device's own host
+ * is seen by nobody, so no ban could be written to match it; and its
+ * mirrored membership is not kept in step with the primary's status
+ * everywhere.  So every identity check is the primary's, at the device's
+ * own server:
+ *
+ * - +Z is the device's own (a plaintext device does not speak in a +Z
+ *   channel, voiced or not; a TLS device of a plaintext primary does);
+ * - a device with no primary (an orphan: a promote or the session's end
+ *   is on its way) does not speak -- its input is held while it is one
+ *   (s_bsd.c), so this answers only past that hold's bound;
+ * - a device that is a member, of a primary that is a member here (not a
+ *   zombie): the member rules on the PRIMARY's membership -- its Apass
+ *   rule, voice and ops, +m, +M, +a, +O, +r, its bans and exceptions --
+ *   with the primary's ban cache when the primary is ours (a held ghost
+ *   too: what it would be told if it spoke itself), and a scan that
+ *   writes nothing when it is another server's (the cache is kept only
+ *   for local members);
+ * - otherwise -- the device is not in the channel (a profile filter, a
+ *   +Z channel it was kept out of, a channel its primary was hidden in at
+ *   attach), or the primary is not (or is a zombie): the non-member
+ *   rules, with the primary's identity.
+ *
+ * Pure: reveals no delayed join (the callers reveal the sender's own
+ * membership, as before), writes no cache of another server's client,
+ * reads no Connection but the device's own, and never removes a member
+ * or exits anyone (bouncer invariant #21).
+ *
+ * @param[in] device The local alias that is speaking.
+ * @param[in] dmember Its membership in @a chptr, or NULL (not a member,
+ *            or a zombie).
+ * @param[in] chptr The channel.
+ * @return Non-zero when the device may speak there. */
+static int device_can_send_to_channel(struct Client *device,
+                                      struct Membership *dmember,
+                                      struct Channel *chptr)
+{
+  struct Client *primary = cli_alias_primary(device);
+  struct Membership *pmember;
+
+  if ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(device))
+    return 0;
+  if (!primary || !cli_user(primary))
+    return 0;
+  pmember = find_member_link(chptr, primary);
+  if (dmember && pmember && !IsZombie(pmember))
+    return member_speak_rules(pmember, NULL, MyUser(primary));
+  return nonmember_speak_rules(primary, NULL, chptr);
+}
+
+/** Forget every ban verdict cached on @a cptr's memberships (all six:
+ * plain, ~n and ~q bans and their exceptions), so the next check matches
+ * its bans afresh.  For a change of what a ban can match that does not go
+ * through the paths that already clear them (set_nick_name(), the host
+ * hiding, the alias face).
+ * @param[in] cptr A user. */
+void member_ban_cache_clear(struct Client *cptr)
+{
+  struct Membership *m;
+
+  if (!cli_user(cptr))
+    return;
+  for (m = cli_user(cptr)->channel; m; m = m->next_channel) {
+    ClearBanValid(m);
+    ClearBanValidNick(m);
+    ClearBanValidQuiet(m);
+    ClearExceptValid(m);
+    ClearExceptValidNick(m);
+    ClearExceptValidQuiet(m);
+  }
+}
+
+/** Can this member send to a channel
+ *
+ * A user can speak on a channel iff the member rules allow it
+ * (member_speak_rules(): Apass, voice/op, +m, +M, +a, +O, +Z by the
+ * member's own connection, +r, bans); a bouncer device of ours is judged
+ * by its primary (device_can_send_to_channel()).
  *
  * This function will optionally reveal a user on a delayed join channel if
- * they are allowed to send to the channel.
+ * they are allowed to send to the channel.  It has no other side effect:
+ * callers (m_part, m_quit, the relays) go on using @a member and its
+ * channel after it returns, so it must never remove a member or destroy
+ * a channel.
  *
  * @param member	The membership of the user
  * @param reveal	If true, the user will be "revealed" on a delayed
@@ -1117,97 +1507,21 @@ int member_can_send_to_channel(struct Membership* member, int reveal)
   if (!MyUser(member->user))
   {
     if (IsDelayedJoin(member) && reveal)
-      RevealDelayedJoin(member);
+      RevealDelayedJoin(member, NULL);
     return 1;
   }
 
-  /* Alias inherits primary's send rights — same trust as remote users. */
+  /* A device of ours speaks where its primary may; only +Z is its own. */
   if (IsBouncerAlias(member->user))
-    return 1;
+    return device_can_send_to_channel(member->user,
+                                      IsZombie(member) ? NULL : member,
+                                      member->channel);
 
-  /* Discourage using the Apass to get op.  They should use the Upass. */
-  if (IsChannelManager(member) && member->channel->mode.apass[0] &&
-      !feature_bool(FEAT_APASS_CANSEND))
-    return 0;
-
-  /* If you have voice or ops, you can speak. */
-  if (IsVoicedOrOpped(member))
-    return 1;
-
-  /*
-   * If it's moderated, and you aren't a privileged user, you can't
-   * speak.
-   */
-  if (member->channel->mode.mode & MODE_MODERATED)
-    return 0;
-
-  /* Same as above but includes logged in users as priviledged too */
-  if (member->channel->mode.exmode & EXMODE_REGMODERATED && !IsAccount(member->user))
-    return 0;
-
-  /* If only IRC admins may join and you're not one, you can't speak. */
-  if (member->channel->mode.exmode & EXMODE_ADMINONLY && !IsAdmin(member->user))
-    return 0;
-
-  /* If only IRC operators may join and you're not one, you can't speak. */
-  if (member->channel->mode.exmode & EXMODE_OPERONLY && !IsAnOper(member->user))
-    return 0;
-
-  /* If only SSL users may join and you're not one, you can't speak.
-   * For bouncer sessions: if ANY connection is non-TLS, the session
-   * is treated as non-TLS.  If this invariant is violated (user is
-   * somehow in a +Z channel with a plaintext session), kick them
-   * rather than silently muting — makes the bug visible. */
-  if ((member->channel->mode.exmode & EXMODE_SSLONLY) &&
-      (!IsSSL(member->user) || bounce_session_has_plaintext(member->user))) {
-    if (IsSSL(member->user) && bounce_session_has_plaintext(member->user)) {
-      /* Invariant violation: TLS primary in +Z but session has plaintext.
-       * Kick from channel — this shouldn't happen with gates A/B working. */
-      char ssl_kick_msgid[64] = "";
-      int64_t ssl_kick_ms = history_event_time_ms(NULL);
-      if (feature_bool(FEAT_MSGID)) {
-        generate_msgid(ssl_kick_msgid, sizeof(ssl_kick_msgid));
-        sendcmdto_set_client_event(ssl_kick_msgid, ssl_kick_ms);
-      }
-      sendcmdto_serv_butone(&me, CMD_KICK, NULL,
-                            "%H %C :SSL-only channel (insecure session)",
-                            member->channel, member->user);
-      sendcmdto_channel_butserv_butone(&me, CMD_KICK, member->channel, NULL, 0,
-                                       "%H %C :SSL-only channel (insecure session)",
-                                       member->channel, member->user);
-      sendcmdto_set_client_msgid(NULL);
-#ifdef USE_ROCKSDB
-      {
-        char kick_text[512];
-        ircd_snprintf(0, kick_text, sizeof(kick_text), "%s :SSL-only channel (insecure session)",
-                      cli_name(member->user));
-        store_channel_event(&me, member->channel, kick_text,
-                            HISTORY_KICK, ssl_kick_msgid[0] ? ssl_kick_msgid : NULL,
-                            0);
-      }
-#endif
-      /* The victim's presence interval closes at the kick's time, the
-       * same stamp every peer closes at from the KICK's msgid, not at
-       * whatever make_zombie's removal runs at (P2; every m_kick.c site
-       * already arms this -- re-review 2026-09-07 R16). */
-      presence_set_event_time(ssl_kick_msgid[0]
-                              ? presence_event_time(ssl_kick_msgid, ssl_kick_ms) : 0);
-      make_zombie(member, member->user, &me, &me, member->channel);
-      presence_set_event_time(0);
-    }
-    return 0;
-  }
-
-  /* If only logged in users may join and you're not one, you can't speak. */
-  if (member->channel->mode.mode & MODE_REGONLY && !IsAccount(member->user))
-    return 0;
-
-  /* If you're banned then you can't speak either. */
-  if (is_banned(member, EBAN_QUIET) && !is_excepted(member, EBAN_QUIET))
+  if (!member_speak_rules(member, member->user, 1))
     return 0;
 
   if (IsDelayedJoin(member) && reveal)
-    RevealDelayedJoin(member);
+    RevealDelayedJoin(member, NULL);
 
   return 1;
 }
@@ -1239,31 +1553,18 @@ int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr, int r
 
   member = find_channel_member(cptr, chptr);
 
+  /* A device of ours speaks where its primary may, a member or not (a
+   * device that is not in the channel is held to the non-member rules,
+   * with its primary's identity); only +Z is its own. */
+  if (IsBouncerAlias(cptr) && MyUser(cptr))
+    return device_can_send_to_channel(cptr, member, chptr);
+
   /*
    * You can't speak if you're off channel, and it is +n (no external messages)
    * or +m (moderated).
    */
-  if (!member) {
-    if ((chptr->mode.mode & (MODE_NOPRIVMSGS|MODE_MODERATED)) ||
-        ((chptr->mode.exmode & EXMODE_ADMINONLY) && !IsAdmin(cptr)) ||
-        ((chptr->mode.exmode & EXMODE_OPERONLY) && !IsAnOper(cptr)) ||
-        ((chptr->mode.exmode & EXMODE_REGMODERATED) && !IsAccount(cptr)) ||
-        ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(cptr)) ||
-	((chptr->mode.mode & MODE_REGONLY) && !IsAccount(cptr)))
-      return 0;
-    else {
-      struct Ban *ban = NULL;
-      int isbanned = 0;
-      if ((ban = find_ban(cptr, chptr->banlist, EBAN_QUIET, 0))) {
-        if (ban->flags & BAN_EXTENDED) {
-          if ((ban->extban.flags & EBAN_QUIET) || !(ban->extban.flags & EBAN_ACTIVITY))
-            isbanned = 1;
-        } else
-          isbanned = 1;
-      }
-      return !(isbanned && !find_ban(cptr, chptr->exceptlist, EBAN_QUIET | EBAN_EXCEPTLIST, 0));
-    }
-  }
+  if (!member)
+    return nonmember_speak_rules(cptr, cptr, chptr);
   return member_can_send_to_channel(member, reveal);
 }
 
@@ -1424,6 +1725,38 @@ void channel_modes(struct Client *cptr, char *mbuf, char *pbuf, int buflen,
     }
   }
   *mbuf = '\0';
+}
+
+/** A channel that lost on TS keeps no metadata (owner, 2026-11-24;
+ * metadata audit 2026-11-23 item 1), as it keeps none of its modes or
+ * its topic: each key goes, its local subscribers told, and its
+ * tombstones and stored rows with them (metadata_channel_forget(), which
+ * leaves no tombstone to beat the winner's rows).
+ * @param[in] chptr The channel, which existed here before the TS loss. */
+void channel_metadata_ts_lost(struct Channel *chptr)
+{
+  struct MetadataEntry *md;
+
+  if (!chptr)
+    return;
+  for (md = chptr->metadata; md; md = md->next)
+    metadata_notify_subscribers(chptr->chname, md->key, NULL, md->visibility);
+  metadata_channel_forget(chptr);
+}
+
+/** send_channel_modes()'s metadata walk: the link, the channel. */
+struct burst_md_ctx {
+  struct Client *link;
+  const char *chname;
+};
+
+/** One channel row (or tombstone) to the bursting link. */
+static int burst_md_row(const char *key, const struct md_version *v, void *arg)
+{
+  struct burst_md_ctx *ctx = arg;
+
+  metadata_emit_channel_versioned(&me, ctx->link, NULL, ctx->chname, key, v);
+  return 0;
 }
 
 /** Compare two members oplevel
@@ -1709,14 +2042,15 @@ void send_channel_modes(struct Client *cptr, struct Channel *chptr)
 
   /* Burst channel metadata if enabled.  MD is an IRCv3-aware extension —
    * legacy peers (X3, vanilla ircu) log PARSE ERROR on receipt. */
+  /* Every row with its stamp, and every tombstone still in force, so a
+   * peer converges by the LWW rule and learns a delete it missed
+   * (metadata audit 2026-11-23 item 1). */
   if (feature_bool(FEAT_METADATA_BURST) && IsIRCv3Aware(cptr)) {
-    struct MetadataEntry *entry;
-    for (entry = chptr->metadata; entry; entry = entry->next) {
-      sendcmdto_one(&me, CMD_METADATA, cptr, "%s %s %s :%s",
-                    chptr->chname, entry->key,
-                    entry->visibility == METADATA_VIS_PRIVATE ? "P" : "*",
-                    entry->value ? entry->value : "");
-    }
+    struct burst_md_ctx ctx;
+
+    ctx.link = cptr;
+    ctx.chname = chptr->chname;
+    metadata_channel_foreach_version(chptr, burst_md_row, &ctx);
   }
 }
 
@@ -2067,8 +2401,11 @@ int SetAutoChanModes(struct Channel *chptr)
 
   } /* for (; *modestr; modestr++) { */
 
-  if (t_exmode != 0)
+  if (t_exmode != 0) {
+    unsigned int old_exmode = chptr->mode.exmode;
     chptr->mode.exmode = t_exmode;
+    channel_store_modes_changed(chptr, old_exmode);   /* an auto +P/+H */
+  }
 
   return 0;
 }
@@ -2137,6 +2474,7 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
   struct Channel *newchptr;
   struct Membership *member;
   struct SLink *link;
+  char oldname[CHANNELLEN + 1];
 
   if (!chptr_p || !*chptr_p || !newname || !*newname)
     return -1;
@@ -2152,11 +2490,19 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
     return -2;
 
   oldlen = strlen(chptr->chname);
+  /* The receive window moves to the new name (W5 Task 9): the rows stay
+   * under the old one, and so must what it says was received.  Strict
+   * presence is kept by name too: the members' open intervals close
+   * under the old name and open under the new one
+   * (presence_on_channel_rename). */
+  ircd_strncpy(oldname, chptr->chname, sizeof(oldname));
 
   /* If new name fits in existing allocation, just update in place */
   if (newlen <= oldlen) {
     hChangeChannel(chptr, newname);
     strcpy(chptr->chname, newname);
+    history_recv_rename(chptr, oldname);
+    presence_on_channel_rename(chptr, oldname);
     return 0;
   }
 
@@ -2208,6 +2554,8 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
   /* Update caller's pointer */
   *chptr_p = newchptr;
 
+  history_recv_rename(newchptr, oldname);
+  presence_on_channel_rename(newchptr, oldname);
   return 0;
 }
 
@@ -2453,7 +2801,7 @@ show_delayed_joins(const struct Channel *chan)
   struct Membership *memb;
   for (memb = chan->members; memb; memb = memb->next_member)
     if (IsDelayedJoin(memb))
-      RevealDelayedJoin(memb);
+      RevealDelayedJoin(memb, NULL);
 }
 
 /** Flush out the modes
@@ -2610,6 +2958,18 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
       rembuf_local[rembuf_local_i++] = flag_p[1];
   }
 
+  /* The status changes go out in this MODE, whatever else has to wait
+   * for the next: their room is taken first (MAXMODEPARAMS nicks always
+   * fit).  A hidden member given a status was shown under a JOIN named
+   * after the first msgid minted since (RevealDelayedJoin()), and that
+   * is this MODE's; another server names its JOIN after the MODE line
+   * that carries the status. */
+  for (i = 0; i < mbuf->mb_count; i++)
+    if (MB_TYPE(mbuf, i) & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE)) {
+      tmp = strlen(cli_name(MB_CLIENT(mbuf, i)));
+      totalbuflen -= IRCD_MAX(9, tmp) + 1;
+    }
+
   /* Now go through the modes with arguments... */
   for (i = 0; i < mbuf->mb_count; i++) {
     if (MB_TYPE(mbuf, i) & MODE_ADD) { /* adding or removing? */
@@ -2621,15 +2981,8 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
     }
 
     if (MB_TYPE(mbuf, i) & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE)) {
-      tmp = strlen(cli_name(MB_CLIENT(mbuf, i)));
-
-      if ((totalbuflen - IRCD_MAX(9, tmp)) <= 0) /* don't overflow buffer */
-	MB_TYPE(mbuf, i) |= MODE_SAVE; /* save for later */
-      else {
-	bufptr[(*bufptr_i)++] = MB_TYPE(mbuf, i) & MODE_CHANOP ? 'o' :
-                                (MB_TYPE(mbuf, i) & MODE_HALFOP ? 'h' : 'v');
-	totalbuflen -= IRCD_MAX(9, tmp) + 1;
-      }
+      bufptr[(*bufptr_i)++] = MB_TYPE(mbuf, i) & MODE_CHANOP ? 'o' :
+                              (MB_TYPE(mbuf, i) & MODE_HALFOP ? 'h' : 'v');
     } else if (MB_TYPE(mbuf, i) & (MODE_BAN | MODE_EXCEPT | MODE_APASS | MODE_UPASS)) {
       tmp = strlen(MB_STRING(mbuf, i));
 
@@ -2803,13 +3156,17 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
         sendcmdto_set_client_event(mode_msgid, mode_time_ms);
       }
 
-      sendcmdto_channel_butserv_butone(app_source, CMD_MODE, mbuf->mb_channel, NULL, 0,
-                                       "%H %s%s%s%s%s%s%s%s", mbuf->mb_channel,
-                                       rembuf_i || rembuf_local_i ? "-" : "",
-                                       rembuf, rembuf_local,
-                                       addbuf_i || addbuf_local_i ? "+" : "",
-                                       addbuf, addbuf_local,
-                                       remstr, addstr);
+      /* The copy to the connection whose MODE (or OPMODE, CLEARMODE)
+       * this is answers that command: its label. */
+      sendcmdto_channel_butserv_respond(app_source, CMD_MODE, mbuf->mb_channel,
+                                        (mbuf->mb_connect && MyUser(mbuf->mb_connect))
+                                        ? mbuf->mb_connect : NULL, 0,
+                                        "%H %s%s%s%s%s%s%s%s", mbuf->mb_channel,
+                                        rembuf_i || rembuf_local_i ? "-" : "",
+                                        rembuf, rembuf_local,
+                                        addbuf_i || addbuf_local_i ? "+" : "",
+                                        addbuf, addbuf_local,
+                                        remstr, addstr);
 
       sendcmdto_set_client_msgid(NULL);
 
@@ -3203,7 +3560,8 @@ modebuf_flush(struct ModeBuf *mbuf)
  *
  * @param mbuf		The mode buffer to extract the modes from.
  * @param buf		The string buffer to write the modes into.
- * @param oplevels	Include oplevels modes (+AU)?
+ * @param oplevels	Include oplevels modes (+AU)?  The other modes,
+ *			extended ones included, are always there.
  */
 void
 modebuf_extract(struct ModeBuf *mbuf, char *buf, int oplevels)
@@ -3291,11 +3649,10 @@ modebuf_extract(struct ModeBuf *mbuf, char *buf, int oplevels)
     }
   }
 
+  /* The extended modes go to every peer: only +A/+U depend on oplevels. */
   for (flag_p = exflags; flag_p[0]; flag_p += 2) {
-    if (*flag_p & exadd) {
-      if (!(!oplevels)) /* Nothing like a double negative to wake you up in the morning */
-        buf[bufpos++] = flag_p[1];
-    }
+    if (*flag_p & exadd)
+      buf[bufpos++] = flag_p[1];
   }
 
   for (i = 0, len = bufpos; i < len; i++) {
@@ -3512,6 +3869,12 @@ mode_parse_redir(struct ParseState *state, int *flag_p)
       *state->chptr->mode.redir = '\0';
     else
       ircd_strncpy(state->chptr->mode.redir, t_str, CHANNELLEN + 1);
+
+    /* A relocation tombstone whose redirect is removed or changed is over
+     * at once.  Not for a BURST's merge: ms_burst() settles that when the
+     * BURST has been taken in. */
+    if (!(state->flags & MODE_PARSE_BURST))
+      relocate_tombstone_marks_changed(state->chptr);
   }
 }
 
@@ -4776,7 +5139,7 @@ mode_process_clients(struct ParseState *state)
     if (state->flags & MODE_PARSE_SET) {
       if (state->cli_change[i].flag & MODE_ADD) {
         if (IsDelayedJoin(member) && !IsZombie(member))
-          RevealDelayedJoin(member);
+          RevealDelayedJoin(member, NULL);
 	member->status |= (state->cli_change[i].flag &
 			   (MODE_CHANOP | MODE_HALFOP | MODE_VOICE));
 	if (state->cli_change[i].flag & MODE_CHANOP)
@@ -4941,13 +5304,8 @@ mode_channel_registered_hook(struct Channel *chptr, struct Client *cptr,
     return;
 
   if (adding) {
-    struct MetadataEntry *md;
-    /* Persist the channel's current ephemeral memory permanently
-     * (memory -> store), then hydrate any store-only rows back into
-     * memory. */
-    for (md = chptr->metadata; md; md = md->next)
-      metadata_account_set_permanent(chptr->chname, md->key, md->value,
-                                     md->visibility);
+    /* Memory -> store under each row's own stamp, then the store's rows
+     * back into memory, both by the LWW rule (metadata_channel_load). */
     metadata_channel_load(chptr);
   } else {
     /* Store wipe; memory cleared below. */
@@ -4975,6 +5333,23 @@ mode_channel_registered_hook(struct Channel *chptr, struct Client *cptr,
       metadata_notify_subscribers(chptr->chname, mkey, NULL, vis);
     }
   }
+}
+
+/** Whether a plaintext bouncer alias is in a channel.  An alias is on the
+ * member list but not in nonsslusers.
+ * @param[in] chptr Channel to check.
+ * @return Non-zero if a member is an alias with no TLS connection.
+ */
+static int channel_has_plaintext_alias(const struct Channel *chptr)
+{
+  struct Membership *member;
+
+  if (!chptr->aliases)
+    return 0;
+  for (member = chptr->members; member; member = member->next_member)
+    if (IsMemberAlias(member) && !IsSSL(member->user))
+      return 1;
+  return 0;
 }
 
 /**
@@ -5203,8 +5578,14 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
       case 'Z': /* deal with oper only */
         /* If they're not an SSL user, they can't +/- EXMODE_SSLONLY. */
         if (feature_bool(FEAT_CHMODE_Z_STRICT) && (state.dir == MODE_ADD) &&
-            (chptr->nonsslusers > 0) && MyUser(sptr))
-          send_reply(sptr, ERR_CANNOTCHANGECHANMODE, chptr->chname, "Z", "Mode cannot be set while non-SSL members are present");
+            (chptr->nonsslusers > 0 || channel_has_plaintext_alias(chptr)) &&
+            MyUser(sptr))
+          /* An alias is hidden from NAMES and WHO, so say when one is the
+           * reason: the op sees only TLS users otherwise. */
+          send_reply(sptr, ERR_CANNOTCHANGECHANMODE, chptr->chname, "Z",
+                     chptr->nonsslusers > 0
+                     ? "Mode cannot be set while non-SSL members are present"
+                     : "Mode cannot be set while a member has a non-SSL bouncer connection");
         else if ((feature_bool(FEAT_CHMODE_Z) && IsSSL(sptr)) ||
             IsOper(sptr) || IsServer(sptr) || IsChannelService(sptr))
           mode_parse_exmode(&state, flag_p);
@@ -5277,8 +5658,18 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
 
 	recv_ts = atoi(modestr);
 
-	if (recv_ts && recv_ts < state.chptr->creationtime)
+	if (recv_ts && recv_ts < state.chptr->creationtime) {
+	  time_t old_ts = state.chptr->creationtime;
+
 	  state.chptr->creationtime = recv_ts; /* respect earlier TS */
+	  /* An older incarnation: what this server received was not its
+	   * traffic (receive windows, W5 Task 9 fix round 1, M6). */
+	  history_recv_reset(state.chptr);
+	  /* The channel is re-stamped to an OLDER timestamp, not wiped: the
+	   * same channel, corrected.  A relocation tombstone's record
+	   * follows. */
+	  relocate_channel_restamped(state.chptr, old_ts);
+	}
         else if (recv_ts > state.chptr->creationtime) {
           struct Client *sserv;
 
@@ -5376,7 +5767,18 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
       mode_invite_clear(state.chptr);
 
     state.chptr->mode.mode = t_mode;
-    state.chptr->mode.exmode = t_exmode;
+    {
+      unsigned int old_exmode = state.chptr->mode.exmode;
+      state.chptr->mode.exmode = t_exmode;
+      /* ±H / ±P (MODE, OPMODE, a burst, a TS loss) re-decide the
+       * receive window (R43). */
+      channel_store_modes_changed(state.chptr, old_exmode);
+      /* -z on a relocation tombstone ends it at once (a BURST only ever
+       * adds the flag). */
+      if (((old_exmode ^ t_exmode) & EXMODE_PERSIST)
+          && !(state.flags & MODE_PARSE_BURST))
+        relocate_tombstone_marks_changed(state.chptr);
+    }
 
     /* B3: fire the channel-metadata ±R hook AFTER the flip (so the persist
      * leg observes the new bit).  See mode_channel_registered_hook. */
@@ -5492,6 +5894,9 @@ joinbuf_init(struct JoinBuf *jbuf, struct Client *source,
   jbuf->jb_create = create;
   jbuf->jb_count = 0;
   jbuf->jb_alias_source = NULL;
+  /* A local user's own JOIN/PART: connect is the connection that sent it
+   * (the user, or a bouncer device of the session's primary). */
+  jbuf->jb_asker = MyUser(connect) ? connect : NULL;
   memset(jbuf->jb_msgids, 0, sizeof(jbuf->jb_msgids));
   jbuf->jb_msgid_time_ms = 0;
   jbuf->jb_strlen = (((type == JOINBUF_TYPE_JOIN ||
@@ -5560,15 +5965,35 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
                     sizeof(jbuf->jb_msgids[0]));
       jbuf->jb_msgid_time_ms = part_ms;
 
-      /* Send notification to channel */
+      /* Send notification to channel.  The parting connection's own copy
+       * (jb_asker: the user, or the bouncer device that typed the PART
+       * for its primary) is the answer to its PART: it carries the PART's
+       * label, or the labeled batch m_part/m_join opened. */
       if (!(flags & (CHFL_ZOMBIE | CHFL_DELAYED)))
-        sendcmdto_channel_butserv_butone(jbuf->jb_source, CMD_PART, chan, NULL, 0,
-                                         (flags & CHFL_BANNED || !jbuf->jb_comment) ?
-                                         ":%H" : "%H :%s", chan, jbuf->jb_comment);
-      else if (MyUser(jbuf->jb_source))
-        sendcmdto_one_tags(jbuf->jb_source, CMD_PART, jbuf->jb_source,
-                           (flags & CHFL_BANNED || !jbuf->jb_comment) ?
-                           ":%H" : "%H :%s", chan, jbuf->jb_comment);
+        sendcmdto_channel_butserv_respond(jbuf->jb_source, CMD_PART, chan,
+                                          jbuf->jb_asker, 0,
+                                          (flags & CHFL_BANNED || !jbuf->jb_comment) ?
+                                          ":%H" : "%H :%s", chan, jbuf->jb_comment);
+      else {
+        /* Hidden (+D, or a zombie): the channel never saw the JOIN, so
+         * only the parter's own local connections hear of the PART -- the
+         * user, and the session's devices here, which leave with their
+         * primary (bounce_sync_alias_part()).  The parting connection's
+         * copy answers its PART (jb_asker). */
+        struct Membership *pm;
+
+        for (pm = chan->members; pm; pm = pm->next_member) {
+          struct Client *to = pm->user;
+
+          if (!MyUser(to) || (to != jbuf->jb_source
+                              && !(IsBouncerAlias(to)
+                                   && cli_alias_primary(to) == jbuf->jb_source)))
+            continue;
+          sendcmdto_one_event(jbuf->jb_source, CMD_PART, to, to == jbuf->jb_asker,
+                              (flags & CHFL_BANNED || !jbuf->jb_comment) ?
+                              ":%H" : "%H :%s", chan, jbuf->jb_comment);
+        }
+      }
 
 #ifdef USE_ROCKSDB
       /* Store PART event in history -- receiver-side like the message
@@ -5635,10 +6060,14 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
 
     /* Add user to channel (presence opens at the JOIN's own stamp) */
     presence_set_event_time(presence_event_time(join_msgid, join_ms));
+    /* The session's local devices this files in the channel hear of the
+     * JOIN below, from this joinbuf, not from bounce_sync_alias_join(). */
+    bounce_alias_join_echo_quiet(1);
     if ((chan->mode.mode & MODE_DELJOINS) && !(flags & CHFL_VOICED_OR_OPPED))
       add_user_to_channel(chan, jbuf->jb_source, flags | CHFL_DELAYED, oplevel);
     else
       add_user_to_channel(chan, jbuf->jb_source, flags, oplevel);
+    bounce_alias_join_echo_quiet(0);
     presence_set_event_time(0);
 
       /* Stamp membership for bouncer replay with the same time; it
@@ -5682,13 +6111,15 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
     }
 
     if (!((chan->mode.mode & MODE_DELJOINS) && !(flags & CHFL_VOICED_OR_OPPED))) {
-      /* When the joiner has a labeled-response batch active, skip them from
-       * the channel send and send a separate tagged message. The channel send
-       * functions use format_message_tags_ex() which only supports network
-       * batches, not per-client labeled-response batches (cli_batch_id). */
+      /* When the joining connection (jb_asker: the user, or the bouncer
+       * device whose JOIN this is) has a labeled-response batch active,
+       * skip it in the channel send and send it a separate tagged message.
+       * The channel send functions use format_message_tags_ex() which only
+       * supports network batches, not per-client labeled-response batches
+       * (cli_batch_id: the batch open on the joiner's current answer). */
       struct Client *skip_one = NULL;
-      if (MyUser(jbuf->jb_source) && has_active_batch(jbuf->jb_source))
-        skip_one = jbuf->jb_source;
+      if (jbuf->jb_asker && has_active_batch(jbuf->jb_asker))
+        skip_one = jbuf->jb_asker;
 
       /* Send the notification to the channel */
       sendcmdto_channel_capab_butserv_butone(jbuf->jb_source, CMD_JOIN, chan, skip_one, 0,
@@ -5700,12 +6131,12 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
 
       /* Send tagged JOIN echo to joiner separately (for labeled-response batch) */
       if (skip_one) {
-        if (CapRecipientHas(jbuf->jb_source, CAP_EXTJOIN))
-          sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, jbuf->jb_source, "%H %s :%s", chan,
+        if (CapRecipientHas(skip_one, CAP_EXTJOIN))
+          sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, skip_one, "%H %s :%s", chan,
                         IsAccount(jbuf->jb_source) ? cli_account(jbuf->jb_source) : "*",
                         cli_info(jbuf->jb_source));
         else
-          sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, jbuf->jb_source, ":%H", chan);
+          sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, skip_one, ":%H", chan);
       }
 
 #ifdef USE_ROCKSDB
@@ -5727,20 +6158,42 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
 	sendcmdto_channel_butserv_butone((chan->mode.apass[0] ? &his : jbuf->jb_source),
                                          CMD_MODE, chan, NULL, 0, "%H +o %C",
 					 chan, jbuf->jb_source);
-    } else if (MyUser(jbuf->jb_source)) {
-      /* Use tag-aware send so batch=/label=/time= tags are included */
-      if (CapRecipientHas(jbuf->jb_source, CAP_EXTJOIN))
-        sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, jbuf->jb_source, "%H %s :%s", chan,
-                      IsAccount(jbuf->jb_source) ? cli_account(jbuf->jb_source) : "*",
-                      cli_info(jbuf->jb_source));
-      else
-        sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, jbuf->jb_source, ":%H", chan);
+    } else {
+      /* +D: the JOIN is hidden from the channel; the joiner's own local
+       * connections are told -- the user, and the session's devices here
+       * (bounce_sync_alias_join() filed them and, this joinbuf being the
+       * caller, sent them nothing).  The joining connection's copy is
+       * tag-aware (its batch=/label=), the others' are tagged as events. */
+      struct Membership *dm;
+
+      for (dm = chan->members; dm; dm = dm->next_member) {
+        struct Client *to = dm->user;
+
+        if (!MyUser(to) || (to != jbuf->jb_source
+                            && !(IsBouncerAlias(to)
+                                 && cli_alias_primary(to) == jbuf->jb_source)))
+          continue;
+        if (to == jbuf->jb_asker || (!jbuf->jb_asker && to == jbuf->jb_source)) {
+          if (CapRecipientHas(to, CAP_EXTJOIN))
+            sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, to, "%H %s :%s", chan,
+                          IsAccount(jbuf->jb_source) ? cli_account(jbuf->jb_source) : "*",
+                          cli_info(jbuf->jb_source));
+          else
+            sendcmdto_one_tags(jbuf->jb_source, CMD_JOIN, to, ":%H", chan);
+        } else if (CapRecipientHas(to, CAP_EXTJOIN))
+          sendcmdto_one_event(jbuf->jb_source, CMD_JOIN, to, 0, "%H %s :%s", chan,
+                              IsAccount(jbuf->jb_source) ? cli_account(jbuf->jb_source) : "*",
+                              cli_info(jbuf->jb_source));
+        else
+          sendcmdto_one_event(jbuf->jb_source, CMD_JOIN, to, 0, ":%H", chan);
+      }
 
 #ifdef USE_ROCKSDB
       /* Store DELJOINS JOIN event in history (receiver-side) */
-      store_channel_event(jbuf->jb_source, chan, "", HISTORY_JOIN, join_msgid,
-                          memb ? (uint64_t)memb->join_tv.tv_sec * 1000
-                                 + memb->join_tv.tv_usec / 1000 : 0);
+      if (MyUser(jbuf->jb_source))
+        store_channel_event(jbuf->jb_source, chan, "", HISTORY_JOIN, join_msgid,
+                            memb ? (uint64_t)memb->join_tv.tv_sec * 1000
+                                   + memb->join_tv.tv_usec / 1000 : 0);
 #endif
     }
 
@@ -5903,15 +6356,65 @@ int IsInvited(struct Client* cptr, const void* chptr)
 
 /* RevealDelayedJoin: sends a join for a hidden user */
 
-void RevealDelayedJoin(struct Membership *member)
+/** The msgid and time of the JOIN that shows @a who, hidden until now.
+ *
+ * One JOIN on every server (N067).  Every server reveals the member
+ * itself, on the event that causes it (a message, a TOPIC, a MODE), and
+ * every server has that event's msgid.  So the JOIN's msgid is made from
+ * the event's, the channel's name and the member's numeric
+ * (msgid_derive_join()): the same everywhere, with nothing more on the
+ * wire, for every member one event shows and every channel one line
+ * names, and 1 ms before the event, which it precedes.
+ *
+ * The event's msgid is @a event when the caller has it; else the one
+ * the line being handled arrived with; else -- the event starts here, or
+ * came untagged, and its code mints its id after the reveal -- the id
+ * that mint will get, taken now (generate_msgid_ahead()).  An event id
+ * that is not a minted one (another implementation's) gives a JOIN id
+ * minted here, as before. */
+static void reveal_msgid_for(struct Client *who, const struct Channel *chan,
+                             const char *event, char *out, size_t outlen,
+                             uint64_t *ms_out)
+{
+  struct Client *link = sendcmdto_inbound_link();
+  uint64_t line_ms = 0;
+
+  if (!event && link && cli_s2s_msgid(link)[0]) {
+    event = cli_s2s_msgid(link);
+    line_ms = cli_s2s_time_ms(link);
+  }
+  if (!event)
+    event = generate_msgid_ahead();
+  if (cli_user(who) && cli_user(who)->server
+      && msgid_derive_join(out, outlen, event, chan->chname,
+                           cli_yxx(cli_user(who)->server), cli_yxx(who))) {
+    /* The event's time less 1 ms, as in the id.  Not decoded back from
+     * the id: an event at the decoder's lower bound gives an id below it. */
+    *ms_out = msgid_decode_time_ms(event) - 1;
+  } else {
+    generate_msgid(out, outlen);
+    *ms_out = history_event_time_ms(NULL);
+  }
+  /* A line's time is not always its msgid's: parse.c replaces one too
+   * far ahead of our clock, and the event is shown and stored at that
+   * time.  A line whose msgid is not a minted one gives a JOIN minted
+   * here, at our time, which can be after the line's.  Either way the
+   * JOIN still comes before the event. */
+  if (line_ms && *ms_out >= line_ms)
+    *ms_out = line_ms - 1;
+}
+
+void RevealDelayedJoin(struct Membership *member, const char *event_msgid)
 {
   char reveal_msgid[64] = "";
+  uint64_t reveal_ms = 0;
 
   ClearDelayedJoin(member);
 
   if (feature_bool(FEAT_MSGID)) {
-    generate_msgid(reveal_msgid, sizeof(reveal_msgid));
-    sendcmdto_set_client_event(reveal_msgid, history_event_time_ms(NULL));
+    reveal_msgid_for(member->user, member->channel, event_msgid,
+                     reveal_msgid, sizeof(reveal_msgid), &reveal_ms);
+    sendcmdto_set_client_event(reveal_msgid, reveal_ms);
   }
 
   sendcmdto_channel_capab_butserv_butone(member->user, CMD_JOIN, member->channel,
@@ -5931,7 +6434,7 @@ void RevealDelayedJoin(struct Membership *member)
 
 #ifdef USE_ROCKSDB
   store_channel_event(member->user, member->channel, "", HISTORY_JOIN,
-                      reveal_msgid[0] ? reveal_msgid : NULL, 0);
+                      reveal_msgid[0] ? reveal_msgid : NULL, reveal_ms);
 #endif
 
   CheckDelayedJoins(member->channel);
@@ -5954,7 +6457,7 @@ void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr)
 {
   struct Membership *member = find_member_link(chptr, sptr);
   if (member && IsDelayedJoin(member))
-    RevealDelayedJoin(member);
+    RevealDelayedJoin(member, NULL);
 }
 
 /* Returns the number of common channels between two users, upto max. */

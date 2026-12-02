@@ -123,7 +123,15 @@ struct reslist
   char *name;              /**< Hostname for this request. */
   dns_callback_f callback; /**< Callback function on completion. */
   void *callback_ctx;      /**< Context pointer for callback. */
+  char want_all;           /**< gethost_byname_a(): A records only, every one */
+  int naddrs;              /**< The A records of the answer (want_all) */
+  struct irc_in_addr addrs[RES_MAXADDRS]; /**< ...the first RES_MAXADDRS */
 };
+
+/** The addresses of the answer whose callback is running
+ * (res_last_addrs()); none outside a callback of gethost_byname_a(). */
+static const struct irc_in_addr *res_addrs;
+static int res_naddrs;
 
 /** Base of request list. */
 static struct dlink request_list;
@@ -239,7 +247,13 @@ restart_resolver(void)
                     "Resolver UDPv6 socket", AF_INET6);
 #endif
 
-  if (s_active(&res_socket_v4) || s_active(&res_socket_v6))
+  /* The timeout timer is armed by the first lookup (check_resolver_timeout())
+   * and stays queued: a restart (every REHASH but -s) must not
+   * timer_init() it then -- gen_init() would zero the flags, callback and
+   * queue links of a timer still on the queue.  A timer never added, or
+   * destroyed since (GEN_ACTIVE clear), is initialised. */
+  if ((s_active(&res_socket_v4) || s_active(&res_socket_v6))
+      && !t_active(&res_timeout))
     timer_init(&res_timeout);
 }
 
@@ -332,13 +346,34 @@ check_resolver_timeout(time_t when)
   if (when > CurrentTime + AR_TTL)
     when = CurrentTime + AR_TTL;
   /* TODO after 2.10.12: Rewrite the timer API because there should be
-   * no need for clients to know this kind of implementation detail. */
-  if (when > t_expire(&res_timeout))
-    /* do nothing */;
-  else if (t_onqueue(&res_timeout) && !(res_timeout.t_header.gh_flags & GEN_MARKED))
-    timer_chg(&res_timeout, TT_ABSOLUTE, when);
-  else
+   * no need for clients to know this kind of implementation detail.
+   *
+   * Queued (and not running its own expiry): moved earlier if need be.
+   * Anything else -- never added (its t_expire is 0), destroyed after it
+   * last fired (its t_expire is in the past), or running its expiry now
+   * (GEN_MARKED: timer_add() re-queues it after the callback) -- is
+   * added.  The test used to be "when > t_expire" first, which held for
+   * a timer that was not queued at all: the timer was never armed, and no
+   * lookup ever timed out or was resent. */
+  if (t_onqueue(&res_timeout) && !(res_timeout.t_header.gh_flags & GEN_MARKED)) {
+    if (when < t_expire(&res_timeout))
+      timer_chg(&res_timeout, TT_ABSOLUTE, when);
+  } else
     timer_add(&res_timeout, timeout_resolver, NULL, TT_ABSOLUTE, when);
+}
+
+/** What the callback being called now reports (res_last_outcome()). */
+static enum ResOutcome res_outcome;
+
+/** The outcome of the lookup whose callback is running: whether a call
+ * with no address means "no such name" (NXDOMAIN) or a failure (timeout,
+ * SERVFAIL...).  Meaningful only inside a dns_callback_f.
+ * @return The outcome.
+ */
+enum ResOutcome
+res_last_outcome(void)
+{
+  return res_outcome;
 }
 
 /** Drop pending DNS lookups which have timed out.
@@ -365,9 +400,19 @@ timeout_resolver(struct Event *ev)
     {
       if (--request->retries <= 0)
       {
+        dns_callback_f callback = request->callback;
+        void *ctx = request->callback_ctx;
+
         Debug((DEBUG_DNS, "Request %p out of retries; destroying", request));
-        (*request->callback)(request->callback_ctx, NULL, NULL);
+        /* Off the list before its callback runs: the callback can
+         * register or exit clients, which can start or delete other
+         * lookups (delete_resolver_queries()), next_ptr among them.  The
+         * walk starts again after it; the requests already looked at have
+         * a deadline ahead of them now, and are only counted again. */
         rem_request(request);
+        res_outcome = RES_OUT_FAILURE;
+        (*callback)(ctx, NULL, NULL);
+        next_ptr = request_list.next;
         continue;
       }
       else
@@ -375,6 +420,9 @@ timeout_resolver(struct Event *ev)
         request->sentat = CurrentTime;
         request->timeout += request->timeout;
         resend_query(request);
+        /* Its next deadline, not the one that has just passed (that
+         * would leave the timer an AR_TTL away below). */
+        timeout = request->sentat + request->timeout;
       }
     }
 
@@ -467,6 +515,40 @@ find_id(int id)
 
   Debug((DEBUG_DNS, "find_id(%d) -> NULL", id));
   return(NULL);
+}
+
+/** Look up the IPv4 addresses of a name: A records only (no AAAA query),
+ * and every A record of the answer -- the first in the callback's
+ * address, all of them in res_last_addrs() during the callback.  For a
+ * DNSBL, which answers in A records, one per listing, and whose AAAA
+ * answers (if any) mean nothing.
+ * @param[in] name Name to look up.
+ * @param[in] callback Callback function.
+ * @param[in] ctx Callback context.
+ */
+void
+gethost_byname_a(const char *name, dns_callback_f callback, void *ctx)
+{
+  struct reslist *request = make_request(callback, ctx);
+
+  request->want_all = 1;
+  DupString(request->name, name);
+  request->state = REQ_A;
+  request->type = T_A;
+  Debug((DEBUG_DNS, "Requesting DNS A (all) %s as %p", name, request));
+  query_name(request->name, C_IN, T_A, request);
+}
+
+/** The A records of the answer whose gethost_byname_a() callback is
+ * running.
+ * @param[out] addrs Set to the addresses (IPv4-mapped).
+ * @return How many (0 outside such a callback, or for a failure).
+ */
+int
+res_last_addrs(const struct irc_in_addr **addrs)
+{
+  *addrs = res_addrs;
+  return res_naddrs;
 }
 
 /** Try to look up address for a hostname, trying IPv6 (T_AAAA) first.
@@ -618,6 +700,10 @@ query_name(const char *name, int query_class, int type,
     request->sent += send_res_msg(buf, request_len, request->sends);
     check_resolver_timeout(request->sentat + request->timeout);
   }
+  else
+    /* A name the query cannot hold: nothing is sent (never a cut name),
+     * and the request fails when its time is up, as an unanswered one. */
+    check_resolver_timeout(request->sentat + request->timeout);
 }
 
 /** Send a failed DNS lookup request again.
@@ -635,7 +721,14 @@ resend_query(struct reslist *request)
       do_query_number(NULL, NULL, &request->addr, request);
       break;
     case T_A:
-      do_query_name(NULL, NULL, request->name, request, request->type);
+      /* A gethost_byname_a() request asks again with its whole name, as
+       * the first time: do_query_name() would cut it at HOSTLEN (an IPv6
+       * DNSBL name is about 80 characters and more) and append the local
+       * domain. */
+      if (request->want_all)
+        query_name(request->name, C_IN, T_A, request);
+      else
+        do_query_name(NULL, NULL, request->name, request, request->type);
       break;
     case T_AAAA:
       /* didn't work, try A */
@@ -732,6 +825,21 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
          */
         if (rd_length != sizeof(struct in_addr))
           return(0);
+        if (request->want_all) {
+          /* Every A record (a DNSBL answers with one per listing); the
+           * first is the request's address as for any lookup. */
+          if (request->naddrs < RES_MAXADDRS) {
+            struct irc_in_addr *a = &request->addrs[request->naddrs++];
+
+            memset(a, 0, sizeof(*a));
+            a->in6_16[5] = 0xffff;
+            memcpy(&a->in6_16[6], current, sizeof(struct in_addr));
+            if (request->naddrs == 1)
+              memcpy(&request->addr, a, sizeof(request->addr));
+          }
+          current += rd_length;
+          break;
+        }
         memset(&request->addr, 0, sizeof(request->addr));
         memcpy(&request->addr.in6_16[6], current, sizeof(struct in_addr));
         return(1);
@@ -790,7 +898,8 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
     }
   }
 
-  return(1);
+  /* A gethost_byname_a() answer counts only with an A record in it. */
+  return request->want_all ? request->naddrs > 0 : 1;
 }
 
 /** Read a DNS reply from the nameserver and process it.
@@ -845,6 +954,7 @@ res_readreply(struct Event *ev)
          * send any more (no retries granted).
          */
         Debug((DEBUG_DNS, "Request %p has bad response (state %d type %d rcode %d)", request, request->state, request->type, header->rcode));
+        res_outcome = (NXDOMAIN == header->rcode) ? RES_OUT_NXDOMAIN : RES_OUT_FAILURE;
         (*request->callback)(request->callback_ctx, NULL, NULL);
 	rem_request(request);
     }
@@ -888,6 +998,7 @@ res_readreply(struct Event *ev)
          * don't bother trying again, the client address doesn't resolve
          */
         Debug((DEBUG_DNS, "Request %p PTR had empty name", request));
+        res_outcome = RES_OUT_FAILURE;
         (*request->callback)(request->callback_ctx, NULL, NULL);
         rem_request(request);
         return;
@@ -911,7 +1022,12 @@ res_readreply(struct Event *ev)
       /*
        * got a name and address response, client resolved
        */
+      res_outcome = RES_OUT_ANSWER;
+      res_addrs = request->addrs;
+      res_naddrs = request->want_all ? request->naddrs : 0;
       (*request->callback)(request->callback_ctx, &request->addr, request->name);
+      res_addrs = NULL;
+      res_naddrs = 0;
       Debug((DEBUG_DNS, "Request %p got forward resolution", request));
       rem_request(request);
     }

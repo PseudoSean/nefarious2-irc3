@@ -228,6 +228,300 @@ static void test_rdx_reply_parse(void **state)
   assert_int_equal(-1, rdx_reply_parse(10, pv, &r)); /* no time */
 }
 
+static void test_ch_e_flags(void **state)
+{
+  (void)state;
+  assert_int_equal(0, ch_e_flags(NULL));
+  assert_int_equal(0, ch_e_flags(""));
+  assert_int_equal(CH_E_TRUNCATED, ch_e_flags("T"));
+  assert_int_equal(CH_E_UNANSWERED, ch_e_flags("U"));
+  assert_int_equal(CH_E_TRUNCATED | CH_E_UNANSWERED, ch_e_flags("TU"));
+  assert_int_equal(CH_E_TRUNCATED | CH_E_UNANSWERED, ch_e_flags("UT"));
+  assert_int_equal(0, ch_e_flags("x"));
+}
+
+/* CH A S <days> [<features>]: the letters a store advertises (W5 Task 14). */
+static void test_ch_ad_features(void **state)
+{
+  (void)state;
+  assert_int_equal(0, ch_ad_features(NULL));
+  assert_int_equal(0, ch_ad_features(""));
+  assert_int_equal(CH_AD_CHILDREN, ch_ad_features("K"));
+  assert_int_equal(CH_AD_CHILDREN, ch_ad_features("xK"));
+  assert_int_equal(0, ch_ad_features("x"));
+}
+
+/* The letters a CH A S relay and re-flood pass on (fix round 1): every
+ * letter the store sent, known or not, so a later feature survives a hop
+ * that does not know it -- [A-Za-z] only, at most CH_AD_LETTERS_MAX. */
+static void test_ch_ad_letters(void **state)
+{
+  char out[CH_AD_LETTERS_MAX + 1];
+
+  (void)state;
+  assert_int_equal(2, ch_ad_letters("KZ", out, sizeof out));
+  assert_string_equal(out, "KZ");
+  assert_int_equal(CH_AD_CHILDREN, ch_ad_features(out));
+  assert_int_equal(1, ch_ad_letters("Z", out, sizeof out));
+  assert_string_equal(out, "Z");
+  assert_int_equal(0, ch_ad_features(out));
+  assert_int_equal(2, ch_ad_letters("K!z9:", out, sizeof out));
+  assert_string_equal(out, "Kz");
+  assert_int_equal(CH_AD_LETTERS_MAX, ch_ad_letters("ABCDEFGHIJKL", out, sizeof out));
+  assert_string_equal(out, "ABCDEFGH");
+  assert_int_equal(0, ch_ad_letters(NULL, out, sizeof out));
+  assert_string_equal(out, "");
+  assert_int_equal(0, ch_ad_letters("", out, sizeof out));
+  assert_string_equal(out, "");
+  assert_int_equal(1, ch_ad_letters("KZ", out, 2));
+  assert_string_equal(out, "K");
+}
+
+/* W5 Task 15 fix round 1 (S2): the reply index's one-byte entry value.  A
+ * REDACT link reads "R", any other child "C"; an older build's entry is
+ * empty and the lookup must read the child row, as it must for any value
+ * but "R" and "C". */
+static void test_ri_link_kind(void **state)
+{
+  char v;
+
+  (void)state;
+  v = ri_link_value(1);
+  assert_int_equal(v, RI_LINK_REDACT);
+  assert_int_equal(ri_link_kind(&v, 1), RI_LINK_IS_REDACT);
+  v = ri_link_value(0);
+  assert_int_equal(v, RI_LINK_CHILD);
+  assert_int_equal(ri_link_kind(&v, 1), RI_LINK_NOT_REDACT);
+  assert_int_equal(ri_link_kind("", 0), RI_LINK_LEGACY);
+  assert_int_equal(ri_link_kind(NULL, 0), RI_LINK_LEGACY);
+  /* Only "C" is a known non-REDACT (fix round 2): any other value is read
+   * as an older build's -- the row is fetched (fail closed). */
+  assert_int_equal(ri_link_kind("X", 1), RI_LINK_LEGACY);
+  assert_int_equal(ri_link_kind("Rx", 2), RI_LINK_LEGACY);
+  assert_int_equal(ri_link_kind("Cx", 2), RI_LINK_LEGACY);
+}
+
+/* ========== applying a redaction: rdx_row_decide / rdx_watermark_decide ========== */
+
+static void test_rdx_row_decide(void **state)
+{
+  (void)state;
+  assert_int_equal(RDX_ROW_APPLY, rdx_row_decide(0, 0));
+  assert_int_equal(RDX_ROW_SKIP_APPLIED, rdx_row_decide(0, 1));
+  assert_int_equal(RDX_ROW_SKIP_ORPHAN, rdx_row_decide(1, 0));
+  assert_int_equal(RDX_ROW_RETRY, rdx_row_decide(-1, 0));
+  /* the redacted check could not read: never guess either way */
+  assert_int_equal(RDX_ROW_RETRY, rdx_row_decide(0, -1));
+  assert_int_equal(RDX_ROW_RETRY, rdx_row_decide(1, -1));
+  /* a tombstone already annotates the missing message: no second one */
+  assert_int_equal(RDX_ROW_SKIP_APPLIED, rdx_row_decide(1, 1));
+  assert_int_equal(RDX_ROW_RETRY, rdx_row_decide(-1, 1));
+}
+
+static void test_rdx_wm_cut_keeps(void **state)
+{
+  uint64_t wm = 7;
+  (void)state;
+  assert_int_equal(RDX_WM_KEEP, rdx_watermark_decide(1, 0, 1, 8, 500, 900, &wm));
+  assert_int_equal(RDX_WM_KEEP, rdx_watermark_decide(1, 1, 1, 8, 500, 900, &wm));
+  assert_int_equal(RDX_WM_KEEP, rdx_watermark_decide(1, 1, 8, 8, 500, 900, &wm));
+  assert_int_equal(7, wm);   /* untouched on KEEP */
+}
+
+static void test_rdx_wm_truncated_continues(void **state)
+{
+  uint64_t wm = 7;
+  (void)state;
+  assert_int_equal(RDX_WM_SET_CONTINUE, rdx_watermark_decide(0, 1, 1, 8, 500, 900, &wm));
+  assert_int_equal(500, wm);
+  wm = 7;
+  assert_int_equal(RDX_WM_SET_CONTINUE, rdx_watermark_decide(0, 1, 7, 8, 500, 900, &wm));
+  assert_int_equal(500, wm);
+}
+
+/* Review Focus 3: still truncated after the last round, the watermark stops
+ * at the newest row fetched (it used to jump to the round's start, past the
+ * rows it never fetched). */
+static void test_rdx_wm_round_cap_keeps_last(void **state)
+{
+  uint64_t wm = 7;
+  (void)state;
+  assert_int_equal(RDX_WM_SET, rdx_watermark_decide(0, 1, 8, 8, 500, 900, &wm));
+  assert_int_equal(500, wm);
+  assert_int_equal(RDX_WM_SET, rdx_watermark_decide(0, 1, 8, 8, 500, 900, NULL));   /* NULL-safe */
+}
+
+static void test_rdx_wm_complete_sets_start(void **state)
+{
+  uint64_t wm = 7;
+  (void)state;
+  assert_int_equal(RDX_WM_SET, rdx_watermark_decide(0, 0, 1, 8, 500, 900, &wm));
+  assert_int_equal(900, wm);
+  wm = 7;   /* a complete round with no rows: nothing was missed before it */
+  assert_int_equal(RDX_WM_SET, rdx_watermark_decide(0, 0, 1, 8, 0, 900, &wm));
+  assert_int_equal(900, wm);
+  wm = 7;   /* the last round of a continuation */
+  assert_int_equal(RDX_WM_SET, rdx_watermark_decide(0, 0, 8, 8, 500, 900, &wm));
+  assert_int_equal(900, wm);
+}
+
+/* W5 Push F, I-3: a catch-up round that leaves the store's REDACTs not all
+ * fetched, while the store stays linked, is retried without waiting for the
+ * next relink.  A failure (KEEP: a cut, an unread row, truncated with no
+ * row; or a round that could not start) backs off; the last round's SET
+ * with more left progressed and retries at the first interval; a continue
+ * starts its next round itself; a complete round needs nothing. */
+static void test_rdx_retry_decide(void **state)
+{
+  (void)state;
+  assert_int_equal(RDX_RETRY_BACKOFF, rdx_retry_decide(RDX_WM_KEEP, 0));
+  assert_int_equal(RDX_RETRY_BACKOFF, rdx_retry_decide(RDX_WM_KEEP, 1));
+  assert_int_equal(RDX_RETRY_SOON, rdx_retry_decide(RDX_WM_SET, 1));
+  assert_int_equal(RDX_RETRY_NONE, rdx_retry_decide(RDX_WM_SET, 0));
+  assert_int_equal(RDX_RETRY_NONE, rdx_retry_decide(RDX_WM_SET_CONTINUE, 1));
+}
+
+/* The backoff: 30 s, doubling, capped at 10 min. */
+static void test_rdx_retry_next_delay(void **state)
+{
+  (void)state;
+  assert_int_equal(30, rdx_retry_next_delay(0));
+  assert_int_equal(30, rdx_retry_next_delay(-5));
+  assert_int_equal(60, rdx_retry_next_delay(30));
+  assert_int_equal(120, rdx_retry_next_delay(60));
+  assert_int_equal(480, rdx_retry_next_delay(240));
+  assert_int_equal(600, rdx_retry_next_delay(480));
+  assert_int_equal(600, rdx_retry_next_delay(600));
+  assert_int_equal(600, rdx_retry_next_delay(1 << 30));
+}
+
+static void test_rdx_wm_truncated_no_rows_keeps(void **state)
+{
+  uint64_t wm = 7;
+  (void)state;
+  assert_int_equal(RDX_WM_KEEP, rdx_watermark_decide(0, 1, 1, 8, 0, 900, &wm));
+  assert_int_equal(RDX_WM_KEEP, rdx_watermark_decide(0, 1, 8, 8, 0, 900, &wm));
+  assert_int_equal(7, wm);
+}
+
+/* ========== redact_authorize (redact_index.c): the one REDACT rule ========== */
+
+/* A plain member's request for a PRIVMSG row sent at t=1000; each case
+ * overrides what it tests.  "" = none, as the struct documents. */
+static struct redact_auth_in rda_base(long age)
+{
+  struct redact_auth_in in;
+  memset(&in, 0, sizeof in);
+  in.msg_type = HISTORY_PRIVMSG;
+  in.msg_time = 1000;
+  in.now = 1000 + age;
+  in.msg_account = "";
+  in.msg_sender = "s!u@h";
+  in.req_account = "";
+  in.req_mask = "r!u@h";
+  in.window = 60;
+  in.oper_window = 0;
+  return in;
+}
+
+static void test_redact_auth_owner_no_window(void **state)
+{
+  struct redact_auth_in in = rda_base(3600);
+  long w = -1;
+  (void)state;
+  in.msg_account = "w5a";
+  in.req_account = "W5A";   /* accounts compare case-insensitively */
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+}
+
+static void test_redact_auth_oper_window(void **state)
+{
+  struct redact_auth_in in = rda_base(601);
+  long w = -1;
+  (void)state;
+  in.is_oper = 1;
+  in.oper_window = 600;
+  assert_int_equal(REDACT_AUTH_EXPIRED, redact_authorize(&in, &w));
+  assert_int_equal(600, w);
+  in.now = 1000 + 600;      /* at the edge: still within */
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+  in.oper_window = 0;       /* 0 = no oper window */
+  in.now = 1000 + 1000000;
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+}
+
+static void test_redact_auth_chanop_others(void **state)
+{
+  struct redact_auth_in in = rda_base(10);
+  long w = -1;
+  (void)state;
+  in.is_chanop = 1;
+  in.chanop_others = 1;
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+  in.chanop_others = 0;
+  assert_int_equal(REDACT_AUTH_FORBIDDEN, redact_authorize(&in, &w));
+}
+
+static void test_redact_auth_not_message(void **state)
+{
+  struct redact_auth_in in = rda_base(10);
+  long w = -1;
+  (void)state;
+  in.msg_type = HISTORY_JOIN;
+  in.is_oper = 1;           /* not even an oper redacts a JOIN */
+  assert_int_equal(REDACT_AUTH_NOT_MESSAGE, redact_authorize(&in, &w));
+  in.msg_type = HISTORY_REDACT;
+  assert_int_equal(REDACT_AUTH_NOT_MESSAGE, redact_authorize(&in, &w));
+  in.msg_type = HISTORY_NOTICE;
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+  in.msg_type = HISTORY_TAGMSG;
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+  in.msg_type = HISTORY_MULTILINE;
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+}
+
+static void test_redact_auth_unauth_mask(void **state)
+{
+  struct redact_auth_in in = rda_base(10);
+  long w = -1;
+  (void)state;
+  in.msg_sender = "N!u@h";
+  in.req_mask = "n!u@h";
+  assert_int_equal(REDACT_AUTH_OK, redact_authorize(&in, &w));
+  in.req_mask = "m!u@h";
+  in.window = 0;
+  assert_int_equal(REDACT_AUTH_FORBIDDEN, redact_authorize(&in, &w));
+}
+
+static void test_redact_auth_header_repaired(void **state)
+{
+  struct redact_auth_in in = rda_base(10);
+  long w = -1;
+  (void)state;
+  in.msg_sender = "n!u@h";
+  in.req_mask = "n!u@h";
+  in.header_repaired = 1;   /* the mask proves nothing for a repaired row */
+  assert_int_equal(REDACT_AUTH_FORBIDDEN, redact_authorize(&in, &w));
+  in.now = 1000 + 61;
+  assert_int_equal(REDACT_AUTH_EXPIRED, redact_authorize(&in, &w));
+  assert_int_equal(60, w);
+}
+
+static void test_redact_auth_window_expired_other(void **state)
+{
+  struct redact_auth_in in = rda_base(61);
+  long w = -1;
+  (void)state;
+  assert_int_equal(REDACT_AUTH_EXPIRED, redact_authorize(&in, &w));
+  assert_int_equal(60, w);
+  in.is_chanop = 1;         /* the window binds a chanop too */
+  in.chanop_others = 1;
+  w = -1;
+  assert_int_equal(REDACT_AUTH_EXPIRED, redact_authorize(&in, &w));
+  assert_int_equal(60, w);
+  assert_int_equal(REDACT_AUTH_EXPIRED, redact_authorize(&in, NULL));   /* NULL-safe */
+}
+
 /* ========== build_key Tests ========== */
 
 static void test_build_key_target_only(void **state)
@@ -895,50 +1189,57 @@ static int ml_is_multiline_ref(int type, const char *content)
   return 0;
 }
 
-/* Mirror of ircd.c is_reserved_vendor_tag -- pure prefix test; the real
- * one uses ircd_strncmp (case-insensitive IRC casemap), available here
- * because the suite links ../ircd_string.o. */
-extern int ircd_strncmp(const char *a, const char *b, size_t n);
-static int is_reserved_vendor_tag(const char *tag, size_t tag_len)
-{
-  static const char *prefixes[] = { "+evilnet.github.io/", "+afternet.org/" };
-  size_t i;
-  if (!tag)
-    return 0;
-  for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-    size_t plen = strlen(prefixes[i]);
-    if (tag_len >= plen && 0 == ircd_strncmp(tag, prefixes[i], plen))
-      return 1;
-  }
-  return 0;
-}
+/* is_reserved_vendor_tag (ircd.c) is a thin wrapper over the real,
+ * pure ircd_reserved_vendor_tag() (ircd_string.c) -- call that one
+ * directly rather than keeping a second, driftable mirror; the suite
+ * already links ../ircd_string.o.  Hotfix 6, part 2 (2026-11-09):
+ * only specific NAMES are reserved under +evilnet.github.io/ now
+ * (Seance, an evilnet project, uses the rest of that namespace for
+ * ordinary client-only tags); +afternet.org/ stays reserved whole. */
+extern int ircd_reserved_vendor_tag(const char *tag, size_t tag_len);
 
 static void test_reserved_vendor_tag(void **state)
 {
   (void)state;
-  /* The org vendor namespace is reserved (case-insensitive vendor). */
-  assert_true(is_reserved_vendor_tag("+evilnet.github.io/sid=abc",
+  /* The specific server-written names are reserved (case-insensitive
+   * domain). */
+  assert_true(ircd_reserved_vendor_tag("+evilnet.github.io/sid=abc",
                                      strlen("+evilnet.github.io/sid=abc")));
-  assert_true(is_reserved_vendor_tag("+EvilNet.GitHub.IO/sid=abc",
+  assert_true(ircd_reserved_vendor_tag("+EvilNet.GitHub.IO/sid=abc",
                                      strlen("+EvilNet.GitHub.IO/sid=abc")));
-  assert_true(is_reserved_vendor_tag("+evilnet.github.io/anything",
+  assert_true(ircd_reserved_vendor_tag("+evilnet.github.io/ssid=abc",
+                                     strlen("+evilnet.github.io/ssid=abc")));
+  assert_true(ircd_reserved_vendor_tag("+evilnet.github.io/rsid=abc",
+                                     strlen("+evilnet.github.io/rsid=abc")));
+  assert_true(ircd_reserved_vendor_tag("+evilnet.github.io/chathistory-gap",
+                                     strlen("+evilnet.github.io/chathistory-gap")));
+  /* Anything else under the namespace is NOT reserved anymore --
+   * Seance's own tags live there now. */
+  assert_false(ircd_reserved_vendor_tag("+evilnet.github.io/anything",
                                      strlen("+evilnet.github.io/anything")));
-  /* The legacy namespace stays reserved (pre-2026-08-29 records carry
-   * the sid marker there and the auth check still honors it). */
-  assert_true(is_reserved_vendor_tag("+afternet.org/sid=abc",
+  assert_false(ircd_reserved_vendor_tag("+evilnet.github.io/machine-translated",
+                                     strlen("+evilnet.github.io/machine-translated")));
+  /* "sid" must not match "sidecar" (name-boundary, not a byte-prefix). */
+  assert_false(ircd_reserved_vendor_tag("+evilnet.github.io/sidecar",
+                                     strlen("+evilnet.github.io/sidecar")));
+  /* The legacy namespace stays reserved WHOLE (pre-2026-08-29 records
+   * carry the sid marker there and the auth check still honors it). */
+  assert_true(ircd_reserved_vendor_tag("+afternet.org/sid=abc",
                                      strlen("+afternet.org/sid=abc")));
-  assert_true(is_reserved_vendor_tag("+AfterNet.ORG/sid=abc",
+  assert_true(ircd_reserved_vendor_tag("+AfterNet.ORG/sid=abc",
                                      strlen("+AfterNet.ORG/sid=abc")));
+  assert_true(ircd_reserved_vendor_tag("+afternet.org/anything",
+                                     strlen("+afternet.org/anything")));
   /* Other client tags pass through untouched. */
-  assert_false(is_reserved_vendor_tag("+reply=abc", strlen("+reply=abc")));
-  assert_false(is_reserved_vendor_tag("+draft/react=x", strlen("+draft/react=x")));
-  assert_false(is_reserved_vendor_tag("+example.com/afternet.org",
+  assert_false(ircd_reserved_vendor_tag("+reply=abc", strlen("+reply=abc")));
+  assert_false(ircd_reserved_vendor_tag("+draft/react=x", strlen("+draft/react=x")));
+  assert_false(ircd_reserved_vendor_tag("+example.com/afternet.org",
                                       strlen("+example.com/afternet.org")));
   /* A lookalike shorter than the prefix cannot match. */
-  assert_false(is_reserved_vendor_tag("+afternet.org", strlen("+afternet.org")));
-  assert_false(is_reserved_vendor_tag("+evilnet.github.io",
+  assert_false(ircd_reserved_vendor_tag("+afternet.org", strlen("+afternet.org")));
+  assert_false(ircd_reserved_vendor_tag("+evilnet.github.io",
                                       strlen("+evilnet.github.io")));
-  assert_false(is_reserved_vendor_tag(NULL, 0));
+  assert_false(ircd_reserved_vendor_tag(NULL, 0));
 }
 
 static void test_multiline_ref_is_type_keyed(void **state)
@@ -1301,6 +1602,139 @@ static void test_stamp_newer_longer_seconds_wins(void **state)
   assert_true(history_stamp_newer("1792600200.5001", 15, "1792600200.500", 14));
 }
 
+/* ========== history_iso_to_unix / history_ref_to_unix (real, from
+ * ../history_record.o) ========== */
+
+static void test_iso_to_unix_accepts(void **state)
+{
+    char buf[HISTORY_TIMESTAMP_LEN];
+    (void)state;
+    /* the spec's form only: YYYY-MM-DDThh:mm:ss.sssZ */
+    assert_int_equal(history_iso_to_unix("2026-11-17T12:00:00.250Z", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800.250");
+    assert_int_equal(history_iso_to_unix("2026-11-17T12:00:00.000Z", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800.000");
+    /* the leap second server-time's example shows: the next second */
+    assert_int_equal(history_iso_to_unix("2026-11-17T11:59:60.419Z", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800.419");
+    assert_int_equal(history_iso_to_unix("2024-02-29T00:00:00.000Z", buf, sizeof(buf)), 0);
+}
+
+static void test_iso_to_unix_refuses(void **state)
+{
+    static const char *const bad[] = {
+        "2026-11-17T12:00:00.250+02:00",  /* an offset */
+        "2026-11-17T12:00:00.250+00:00",  /* even a zero one */
+        "2026-11-17T12:00:00.250z",       /* lowercase z */
+        "2026-11-17t12:00:00.250Z",       /* lowercase t */
+        "2026-11-17T12:00:00.250Zjunk",   /* text after Z */
+        "2026-11-17T12:00:00.250",        /* no Z */
+        "2026-11-17T12:00:00Z",           /* no fraction */
+        "2026-11-17T12:00:00",            /* neither */
+        "2026-11-17T12:00:00.5Z",         /* one fractional digit */
+        "2026-11-17T12:00:00.1234Z",      /* four */
+        "2026-11-17T12:00:00.123456Z",    /* six */
+        "2026-11-17 12:00:00.250Z",       /* no T */
+        "2026-1-17T12:00:00.250Z",        /* a short field */
+        "2026-11-17T+2:00:00.250Z",       /* a sign in a field */
+        "2026-11-17T 2:00:00.250Z",       /* a space in a field */
+        "2026-11-17T12:00:61.250Z",       /* seconds 61 */
+        "2026-11-17T24:00:00.250Z",       /* hour 24 */
+        "2026-13-17T12:00:00.250Z",       /* month 13 */
+        "2026-11-31T12:00:00.250Z",       /* no 31 November */
+        "2026-02-29T12:00:00.250Z",       /* no 29 February in 2026 */
+        "1969-12-31T23:59:59.000Z",       /* before 1970: a negative time */
+        "1969-12-31T23:59:00.000Z",
+        "0000-01-01T00:00:00.000Z",
+        "1794916800.250",                 /* unix form: not this converter's */
+        "",
+    };
+    char buf[HISTORY_TIMESTAMP_LEN];
+    size_t i;
+    (void)state;
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (history_iso_to_unix(bad[i], buf, sizeof(buf)) != -1)
+            fail_msg("accepted \"%s\"", bad[i]);
+    }
+}
+
+/* A walk is keyed from an ISO time that converts or a value already in
+ * sec.mmm form, never from ISO text that did not convert (review of
+ * #242: a tip requester's "+00:00" keyed the walk from the text). */
+static void test_ref_to_unix(void **state)
+{
+    char buf[HISTORY_TIMESTAMP_LEN];
+    (void)state;
+    assert_int_equal(history_ref_to_unix("2026-11-17T12:00:00.250Z", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800.250");
+    assert_int_equal(history_ref_to_unix("1794916800.250", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800.250");
+    assert_int_equal(history_ref_to_unix("1794916800", buf, sizeof(buf)), 0);
+    assert_string_equal(buf, "1794916800");
+    assert_int_equal(history_ref_to_unix("2026-11-17T12:00:00.250+00:00", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix("2026-11-17T12:00:00.250z", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix("", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix("1794916800.", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix(".250", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix("1794916800.250x", buf, sizeof(buf)), -1);
+    assert_int_equal(history_ref_to_unix("123456789012345678901", buf, sizeof(buf)), -1);
+}
+
+/* Between servers an ISO time is read leniently: an origin on an older
+ * build passes on whatever its parser took from the client (no
+ * fraction, a short or long one, no Z), and those worked end to end
+ * before clients were held to the spec.  Only what is ambiguous or not
+ * a time is refused: an offset, a lowercase z, junk, a day that does
+ * not exist, a time before 1970.  history_iso_to_unix() stays strict
+ * (test_iso_to_unix_refuses). */
+static void test_ref_to_unix_lenient_iso(void **state)
+{
+    static const struct { const char *in, *out; } good[] = {
+        { "2026-11-17T12:00:00Z",        "1794916800.000" },
+        { "2026-11-17T12:00:00",         "1794916800.000" },
+        { "2026-11-17T12:00:00.5Z",      "1794916800.500" },
+        { "2026-11-17T12:00:00.12Z",     "1794916800.120" },
+        { "2026-11-17T12:00:00.123456Z", "1794916800.123" },
+        { "2026-11-17T12:00:00.250",     "1794916800.250" },
+        { "2026-11-17T11:59:60.419Z",    "1794916800.419" },
+        { "1970-01-01T00:00:00Z",        "0.000" },
+    };
+    static const char *const bad[] = {
+        "2026-11-17T12:00:00+00:00",
+        "2026-11-17T12:00:00.5+02:00",
+        "2026-11-17T12:00:00.250-05:00",
+        "2026-11-17T12:00:00.Z",          /* a dot and no digit */
+        "2026-11-17T12:00:00.250z",
+        "2026-11-17t12:00:00.250Z",
+        "2026-11-17T12:00:00.250ZZ",
+        "2026-11-17T12:00:00.250Zjunk",
+        "2026-11-17 12:00:00Z",
+        "2026-11-17T+2:00:00Z",
+        "2026-11-31T12:00:00Z",
+        "2026-02-29T12:00:00Z",
+        "2026-11-17T24:00:00Z",
+        "1969-12-31T23:59:59Z",
+        "0000-01-01T00:00:00Z",
+        "2026-11-17T12:00",
+    };
+    char buf[HISTORY_TIMESTAMP_LEN];
+    size_t i;
+    (void)state;
+    for (i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        if (history_ref_to_unix(good[i].in, buf, sizeof(buf)) != 0)
+            fail_msg("refused \"%s\"", good[i].in);
+        assert_string_equal(buf, good[i].out);
+        /* and a client sending it is still refused */
+        if (strlen(good[i].in) != 24
+            && history_iso_to_unix(good[i].in, buf, sizeof(buf)) != -1)
+            fail_msg("client form accepted \"%s\"", good[i].in);
+    }
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (history_ref_to_unix(bad[i], buf, sizeof(buf)) != -1)
+            fail_msg("accepted \"%s\"", bad[i]);
+    }
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -1308,6 +1742,25 @@ int main(void)
         cmocka_unit_test(test_rdx_key_roundtrip_and_order),
     cmocka_unit_test(test_rdx_val_roundtrip),
     cmocka_unit_test(test_rdx_reply_parse),
+    cmocka_unit_test(test_ch_e_flags),
+    cmocka_unit_test(test_ch_ad_features),
+    cmocka_unit_test(test_ch_ad_letters),
+    cmocka_unit_test(test_ri_link_kind),
+    cmocka_unit_test(test_rdx_row_decide),
+    cmocka_unit_test(test_rdx_wm_cut_keeps),
+    cmocka_unit_test(test_rdx_wm_truncated_continues),
+    cmocka_unit_test(test_rdx_wm_round_cap_keeps_last),
+    cmocka_unit_test(test_rdx_wm_complete_sets_start),
+    cmocka_unit_test(test_rdx_wm_truncated_no_rows_keeps),
+    cmocka_unit_test(test_rdx_retry_decide),
+    cmocka_unit_test(test_rdx_retry_next_delay),
+    cmocka_unit_test(test_redact_auth_owner_no_window),
+    cmocka_unit_test(test_redact_auth_oper_window),
+    cmocka_unit_test(test_redact_auth_chanop_others),
+    cmocka_unit_test(test_redact_auth_not_message),
+    cmocka_unit_test(test_redact_auth_unauth_mask),
+    cmocka_unit_test(test_redact_auth_header_repaired),
+    cmocka_unit_test(test_redact_auth_window_expired_other),
     cmocka_unit_test(test_build_key_target_only),
         cmocka_unit_test(test_build_key_with_timestamp),
         cmocka_unit_test(test_build_key_with_msgid),
@@ -1373,6 +1826,10 @@ int main(void)
         cmocka_unit_test(test_parse_reference_null),
         cmocka_unit_test(test_parse_reference_invalid),
         cmocka_unit_test(test_parse_reference_case_sensitive),
+        cmocka_unit_test(test_iso_to_unix_accepts),
+        cmocka_unit_test(test_iso_to_unix_refuses),
+        cmocka_unit_test(test_ref_to_unix),
+        cmocka_unit_test(test_ref_to_unix_lenient_iso),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

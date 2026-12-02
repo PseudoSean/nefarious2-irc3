@@ -75,7 +75,7 @@ static struct {
   /* Statistics */
   unsigned long completed_count;    /**< Total tasks completed */
   unsigned int active_count;        /**< Tasks currently executing */
-} pool;
+} pool = { .signal_pipe = { -1, -1 } };  /* no pipe until init */
 
 /**
  * Set a file descriptor to non-blocking mode.
@@ -96,7 +96,14 @@ static void *worker_thread(void *arg)
 {
   (void)arg; /* Unused */
 
-  Debug((DEBUG_INFO, "thread_pool: worker thread started"));
+  /* Logging is the main thread's: log_vwrite() opens files, stamps with
+   * localtime(), reads features and sends server notices, and vdebug()
+   * keeps a static guard.  A worker is muted for its whole life, so no
+   * work function can log beside the main thread by accident -- what a
+   * task has to say goes back in its result and is logged from its
+   * callback.  (This function used to announce its start and exit
+   * through Debug(), unmuted.) */
+  log_thread_mute(1);
 
   while (1) {
     struct thread_task *task;
@@ -156,7 +163,6 @@ static void *worker_thread(void *arg)
     }
   }
 
-  Debug((DEBUG_INFO, "thread_pool: worker thread exiting"));
   return NULL;
 }
 
@@ -175,6 +181,12 @@ int thread_pool_init(int num_threads)
   /* Use default if not specified */
   if (num_threads <= 0)
     num_threads = THREAD_POOL_SIZE_DEFAULT;
+  else if (num_threads > THREAD_POOL_SIZE_MAX) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "thread_pool: THREAD_POOL_SIZE %d is more than %d; using %d",
+              num_threads, THREAD_POOL_SIZE_MAX, THREAD_POOL_SIZE_MAX);
+    num_threads = THREAD_POOL_SIZE_MAX;
+  }
 
   /* Create signal pipe */
   if (pipe(pool.signal_pipe) < 0) {
@@ -190,6 +202,7 @@ int thread_pool_init(int num_threads)
               strerror(errno));
     close(pool.signal_pipe[0]);
     close(pool.signal_pipe[1]);
+    pool.signal_pipe[0] = pool.signal_pipe[1] = -1;
     return -1;
   }
 
@@ -212,12 +225,17 @@ int thread_pool_init(int num_threads)
 
   /* Create worker threads */
   for (i = 0; i < num_threads; i++) {
-    if (pthread_create(&pool.workers[i], NULL, worker_thread, NULL) != 0) {
+    int err = pthread_create(&pool.workers[i], NULL, worker_thread, NULL);
+
+    if (err != 0) {
       log_write(LS_SYSTEM, L_ERROR, 0,
-                "thread_pool: pthread_create() failed: %s", strerror(errno));
-      /* Shut down threads we did create */
+                "thread_pool: pthread_create() failed: %s", strerror(err));
+      /* Shut down threads we did create.  Under the lock: a worker
+       * between its check and its wait would miss the broadcast. */
+      pthread_mutex_lock(&pool.task_mutex);
       pool.running = 0;
       pthread_cond_broadcast(&pool.task_cond);
+      pthread_mutex_unlock(&pool.task_mutex);
       while (--i >= 0) {
         pthread_join(pool.workers[i], NULL);
       }
@@ -227,6 +245,9 @@ int thread_pool_init(int num_threads)
       pthread_cond_destroy(&pool.task_cond);
       close(pool.signal_pipe[0]);
       close(pool.signal_pipe[1]);
+      pool.signal_pipe[0] = pool.signal_pipe[1] = -1;
+      pool.workers = NULL;
+      pool.num_workers = 0;
       return -1;
     }
   }
@@ -238,41 +259,57 @@ int thread_pool_init(int num_threads)
 
 /**
  * Shut down the thread pool.
+ * The tasks a worker is running finish and are delivered; the queued ones
+ * are discarded without running.  Each worker took the next queued task
+ * until the queue was empty, so a DIE or RESTART behind a backlog of
+ * password checks waited for every one of them, one hash at a time (the
+ * crypt lock serializes them): up to THREAD_POOL_MAX_PENDING hashes, tens
+ * of seconds.  The queue is taken away before the workers are told to
+ * stop, so they find it empty once their running task is done.
  */
 void thread_pool_shutdown(void)
 {
   int i;
-  struct thread_task *task;
+  struct thread_task *task, *discarded;
+  unsigned int ndiscarded;
 
   if (!pool.running)
     return;
 
   log_write(LS_SYSTEM, L_INFO, 0, "thread_pool: shutting down");
 
-  /* Signal workers to exit */
+  /* Take the queue and signal workers to exit */
   pthread_mutex_lock(&pool.task_mutex);
+  discarded = pool.task_head;
+  ndiscarded = pool.pending_count;
+  pool.task_head = pool.task_tail = NULL;
+  pool.pending_count = 0;
   pool.running = 0;
   pthread_cond_broadcast(&pool.task_cond);
   pthread_mutex_unlock(&pool.task_mutex);
 
-  /* Wait for workers */
+  /* Wait for workers: each finishes the task it is running */
   for (i = 0; i < pool.num_workers; i++) {
     pthread_join(pool.workers[i], NULL);
   }
 
-  /* Process any remaining completed tasks */
+  /* Deliver the tasks that finished */
   thread_pool_poll();
 
-  /* Free pending tasks (shouldn't be any, but just in case) */
-  pthread_mutex_lock(&pool.task_mutex);
-  while ((task = pool.task_head)) {
-    pool.task_head = task->next;
-    /* Call callback with NULL result to indicate cancellation */
+  /* Discard the queued ones: a NULL result tells the callback the task
+   * never ran (a password check reports CRYPT_VERIFY_ERROR); it frees
+   * what it owns.  The main thread runs these with every client still
+   * in place: server_die() and server_restart() close the connections
+   * only after shutdown_writers() returns. */
+  if (ndiscarded)
+    log_write(LS_SYSTEM, L_INFO, 0, "thread_pool: discarding %u queued "
+              "task(s)", ndiscarded);
+  while ((task = discarded)) {
+    discarded = task->next;
     if (task->callback)
       task->callback(NULL, task->ctx);
     MyFree(task);
   }
-  pthread_mutex_unlock(&pool.task_mutex);
 
   /* Cleanup */
   MyFree(pool.workers);
@@ -298,6 +335,7 @@ int thread_pool_submit(thread_pool_work_func work, void *arg,
                        thread_pool_callback callback, void *ctx)
 {
   struct thread_task *task;
+  unsigned int pending;
 
   if (!pool.running) {
     Debug((DEBUG_ERROR, "thread_pool_submit: pool not running"));
@@ -311,10 +349,12 @@ int thread_pool_submit(thread_pool_work_func work, void *arg,
 
   /* Check queue limit */
   pthread_mutex_lock(&pool.task_mutex);
-  if (pool.pending_count >= THREAD_POOL_MAX_PENDING) {
+  pending = pool.pending_count;
+  if (pending >= THREAD_POOL_MAX_PENDING) {
     pthread_mutex_unlock(&pool.task_mutex);
+    /* The count as it was under the lock: the workers write it. */
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "thread_pool: queue full (%u pending)", pool.pending_count);
+              "thread_pool: queue full (%u pending)", pending);
     return -1;
   }
   pthread_mutex_unlock(&pool.task_mutex);
@@ -336,12 +376,15 @@ int thread_pool_submit(thread_pool_work_func work, void *arg,
   } else {
     pool.task_head = pool.task_tail = task;
   }
-  pool.pending_count++;
+  pending = ++pool.pending_count;
   pthread_cond_signal(&pool.task_cond);
   pthread_mutex_unlock(&pool.task_mutex);
 
+  /* The count as it was under the lock: a worker may have taken the task
+   * by now, and it writes the count. */
   Debug((DEBUG_DEBUG, "thread_pool_submit: queued task (pending=%u)",
-         pool.pending_count));
+         pending));
+  (void)pending;
   return 0;
 }
 
@@ -403,6 +446,14 @@ int thread_pool_get_signal_fd(void)
 int thread_pool_is_running(void)
 {
   return pool.running;
+}
+
+/**
+ * Get the number of worker threads.
+ */
+int thread_pool_workers(void)
+{
+  return pool.running ? pool.num_workers : 0;
 }
 
 /**

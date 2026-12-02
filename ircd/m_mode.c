@@ -89,6 +89,7 @@
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
+#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "msg.h"
 #include "numeric.h"
@@ -209,59 +210,111 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   {
     struct Client *acptr;
 
-    acptr = FindUser(parv[1]);
+    /* A device's (alias's) user mode line is for its session's primary,
+     * whatever the nick it names resolves to here: a rename of the primary
+     * that crosses the line would otherwise drop it, or land it on the new
+     * holder of that nick. */
+    if (IsBouncerAlias(sptr) && cli_user(sptr)
+        && cli_user(sptr)->alias_primary && !IsChannelName(parv[1]))
+      acptr = cli_user(sptr)->alias_primary;
+    else
+      acptr = FindUser(parv[1]);
     if (!acptr)
     {
       return 0;
     }
 
     /* Alias→primary mode sync: when the alias's mode changes (e.g. from
-     * OPER on the leaf), apply it to the primary on the hub.
-     * For +o, do a proper oper-up via do_oper() so the primary gets
-     * the right class, handler, snomask, privileges, etc.
-     * For other modes, fall through to set_user_mode(). */
+     * OPER on the leaf, or a MODE the device typed), apply it to the
+     * primary, our user, as a server's mode change: the device's server
+     * applied the user rules. */
     if (IsBouncerAlias(sptr) && cli_user(sptr)
         && cli_user(sptr)->alias_primary == acptr) {
-      /* Check if +o is being set */
+      /* The line names the primary by nick, and set_user_mode() looks a
+       * server's target up as a NUMERIC first: a session whose nick is
+       * another user's numeric would have its device's modes forced onto
+       * that user.  The client found here is the one that is changed: it
+       * is handed on by its own numeric. */
+      char numeric[8];
+      char *nparv[MAXPARA + 2];
+      int ni;
       int setting_oper = 0;
-      int mi;
       char *mm;
       int mwhat = MODE_ADD;
-      for (mi = 2; mi < parc; mi++) {
-        for (mm = parv[mi]; *mm; mm++) {
-          if (*mm == '+') mwhat = MODE_ADD;
-          else if (*mm == '-') mwhat = MODE_DEL;
-          else if (*mm == 'o' && mwhat == MODE_ADD) setting_oper = 1;
+
+      if (!MyUser(acptr)) {
+        /* Not our user: the device's line goes on toward the primary's
+         * server as it came, under the device's numeric.  Passed on as a
+         * server's mode change (what this did), the primary's server took
+         * no list for it and the session ended +o with no privileges; and
+         * setting it on our copy first made us swallow the change when
+         * that server announced it.  Our copy follows the announcement. */
+        struct Client *toward = cli_from(acptr);
+
+        if (toward != cptr && IsIRCv3Aware(toward)) {
+          char rest[BUFSIZE] = "";
+
+          for (ni = 2; ni < parc; ni++) {
+            if (strlen(rest) + strlen(parv[ni]) + 2 > sizeof(rest))
+              break;
+            strcat(rest, " ");
+            strcat(rest, parv[ni]);
+          }
+          sendcmdto_one(sptr, CMD_MODE, toward, "%s%s", parv[1], rest);
         }
+        return 0;
+      }
+
+      ircd_snprintf(0, numeric, sizeof(numeric), "%s%s", NumNick(acptr));
+      for (ni = 0; ni < parc && ni <= MAXPARA; ni++)
+        nparv[ni] = parv[ni];
+      nparv[1] = numeric;
+      nparv[ni] = NULL;
+
+      /* Check if +o is being set: the mode letters only (parv[2]), never
+       * a mode's argument -- a host or an account is not a string of
+       * mode letters. */
+      for (mm = parc > 2 ? parv[2] : ""; *mm; mm++) {
+        if (*mm == '+') mwhat = MODE_ADD;
+        else if (*mm == '-') mwhat = MODE_DEL;
+        else if (*mm == 'o' && mwhat == MODE_ADD) setting_oper = 1;
       }
 
       if (setting_oper && !IsOper(acptr)) {
-        /* Find a matching Operator block on this server.
-         * The leaf already validated name+password; we just need
-         * a host-matching ConfItem for the class/privileges. */
-        struct ConfItem *aconf;
-        for (aconf = GlobalConfList; aconf; aconf = aconf->next) {
-          if (!(aconf->status & CONF_OPERATOR))
-            continue;
-          if (aconf->username
-              && match(aconf->username, cli_user(acptr)->username))
-            continue;
-          if (aconf->addrbits < 0) {
-            if (match(aconf->host, cli_user(acptr)->realhost))
-              continue;
-          } else if (!ipmask_check(&cli_ip(acptr), &aconf->address.addr,
-                                    aconf->addrbits))
-            continue;
-          break;
+        /* A device of our user opered on its own server.  That server
+         * checked the name and the password against ITS Operator block
+         * and sent the block's privileges for the device (PRIVS lines,
+         * before this line): the session takes that list.
+         *
+         * Never a block of this server's config: the user did not
+         * authenticate to one, most opers have an O:line on one server
+         * only, and the first block here whose host mask matched (what
+         * this did before) could grant privileges the user's own block
+         * withholds (user, 2026-11-23).
+         *
+         * The primary gets the list first, so the mode change below
+         * sees PRIV_PROPAGATE and the session sync hands the list to
+         * our own devices; then the network is told the list under the
+         * primary's numeric, the one the legacy servers and X3 know. */
+        int rc;
+
+        memcpy(&cli_privs(acptr), &cli_privs(sptr), sizeof(cli_privs(acptr)));
+        /* The list before the mode line, as an /OPER sends them: a server
+         * that mirrors the mode line onto its own devices has the list by
+         * then. */
+        client_sendtoserv_privs(acptr);
+        rc = set_user_mode(cptr, cptr, parc, nparv,
+                           ALLOWMODES_ANY | ALLOWMODES_ALIAS_SYNC);
+        if (!IsAnOper(acptr)) {
+          /* The mode change made no oper of it: no list either. */
+          memset(&cli_privs(acptr), 0, sizeof(cli_privs(acptr)));
+          sendcmdto_serv_butone(&me, CMD_PRIVS, NULL, "%C PRIV_NONE", acptr);
         }
-        if (aconf) {
-          do_oper(cli_from(acptr), acptr, aconf, OPER_FLAG_SILENT);
-          return 0;  /* do_oper handles MODE propagation */
-        }
+        return rc;
       }
 
-      /* Fallback for non-oper modes or no matching Operator block */
-      return set_user_mode(cptr, cptr, parc, parv,
+      /* Every other mode change of a device: applied as its server sent it. */
+      return set_user_mode(cptr, cptr, parc, nparv,
                            ALLOWMODES_ANY | ALLOWMODES_ALIAS_SYNC);
     }
 

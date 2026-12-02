@@ -123,6 +123,80 @@ struct md_version {
 extern int md_lww_take(const struct md_version *local,
                         const struct md_version *incoming);
 
+/** Whether two versions of one row say the same thing, stamps aside: both
+ * tombstones, or both live with the same visibility and value bytes.  A
+ * taken row that says the same as the one it replaces changes nothing
+ * anyone sees: its stamp is stored and relayed, nobody is told
+ * (ms_metadata_stamped(), owner 2026-11-13).
+ * @return 1 if they say the same, 0 if not (or either is NULL). */
+extern int md_version_same_content(const struct md_version *a,
+                                   const struct md_version *b);
+
+/** Whether a row @a in taken over @a local (NULL: no row) changes nothing a
+ * subscriber has seen: the same content (md_version_same_content()), or a
+ * tombstone where there was no row -- nobody ever saw a value to lose.
+ * Only the METADATA notification depends on it: memory and mode flags are
+ * applied whatever it says (for a mode-synced key a tombstone over no row
+ * turns a default mode off, and that change is applied and echoed).
+ * @return 1 if nothing changed for a subscriber, else 0. */
+extern int md_row_unchanged(const struct md_version *local,
+                            const struct md_version *in);
+
+/** The visibility a delete is announced with: the row it replaces (@a old,
+ * NULL: no row), not the tombstone's -- a tombstone carries no visibility
+ * on the wire ("D"), and a client's unset need not name it.  A private
+ * key's delete is told only to the account's own sessions, a public one's
+ * as its value was.  For a live write, or a delete with no live row
+ * before it (which nobody is told of anyway), @a vis.
+ * @return the visibility to scope the notification by. */
+extern int md_notify_vis(const struct md_version *old,
+                         const struct md_version *in, int vis);
+
+/** The CLEAR floor (owner, 2026-11-13): an account cleared at Tc keeps
+ * "cleared at Tc" in its store, and an incoming live row older than Tc is
+ * taken as a tombstone at Tc instead -- a value written before the CLEAR,
+ * held by a server this one did not reach, does not come back.
+ *
+ * Is @a floor (NULL: none) in force at @a now_s?  It expires with the
+ * tombstones (@a ttl_s: METADATA_TOMBSTONE_TTL, never less than
+ * STALE_AFTER; 0: never), measured from
+ * its own time, as the tombstone purge measures them.
+ * @return 1 if in force. */
+extern int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
+                             uint64_t ttl_s);
+
+/** How much older than the floor a row must be before the floor converts
+ * it (review c1): the clock skew the tree accepts between servers.  A
+ * stamp more than FEAT_HLC_MAX_FORWARD_MS (default 60000) ahead of a
+ * receiver's clock is refused (md_stamp_ahead(), ms_metadata_stamped()),
+ * so servers that exchange rows run within that of each other; a server
+ * whose clock lags by up to that much, and has seen no newer stamp, can
+ * stamp a write made just AFTER the CLEAR below the CLEAR's stamp.  Rows
+ * from a split -- what the floor is for -- are far older.  What it gives
+ * up: a key this server never held, written on another server within
+ * this margin BEFORE the CLEAR, survives the CLEAR (a key this server
+ * held is deleted by the CLEAR's own tombstone, which any older row
+ * loses to).  A constant, not the feature: the floor's decision must not
+ * move with a REHASH. */
+#define MD_FLOOR_MARGIN_MS 60000
+
+/** Does the floor turn @a in into a tombstone at the floor's stamp?  Only
+ * a live row (a tombstone is never converted), only a key a CLEAR deletes
+ * (@a clearable: not a server-managed or internal key), only one older
+ * than the floor by more than MD_FLOOR_MARGIN_MS (a row written after the
+ * CLEAR stands, even from a server whose clock lags), only a floor in
+ * force (md_floor_in_force()).
+ * @return 1 to convert. */
+extern int md_floor_converts(const struct md_stamp *floor,
+                             const struct md_version *in, int clearable,
+                             uint64_t now_s, uint64_t ttl_s);
+
+/** Does a CLEAR at @a tc raise the floor @a floor (NULL: none)?  It only
+ * ever goes up.
+ * @return 1 to write @a tc. */
+extern int md_floor_raises(const struct md_stamp *floor,
+                           const struct md_stamp *tc);
+
 /** Encode @a s/@a tombstone as the wire clock token "L<stamp>" (live) or
  * "D<stamp>" (tombstone) into @a buf (capacity @a len, NUL-terminated on
  * success).
@@ -156,6 +230,7 @@ enum md_target_kind {
   MD_T_CHANNEL,          /**< "#..." or "&..." -- a channel. */
   MD_T_ACCOUNT,          /**< "*<account>" -- an account, unstamped. */
   MD_T_ACCOUNT_STAMPED,  /**< "=<account>" -- an account, LWW-stamped. */
+  MD_T_CHANNEL_STAMPED,  /**< "%#..." / "%&..." -- a channel, LWW-stamped. */
   MD_T_SESSION,          /**< "!<session-id>" -- a bouncer session. */
   MD_T_PULL,             /**< Exactly "?" -- a pull request. */
   MD_T_PULL_END,         /**< Exactly "." -- a pull end marker. */
@@ -191,21 +266,26 @@ extern int md_flags_parse(const char *tok, int *vis, int *tombstone,
 
 /** One row whose remaining pieces are being discarded (see struct
  * md_chunk). */
+/** A chunk's target buffer: an account, or a channel's name (CHANNELLEN,
+ * 200), and the NUL. */
+#define MD_CHUNK_TARGET_SIZE 201
+
 struct md_chunk_poison {
   int used;
-  char account[16];
+  char account[MD_CHUNK_TARGET_SIZE];   /**< account or channel name */
   char key[128];
   char stamp[MD_STAMP_BUFSIZE];
 };
 
-/** Chunk-reassembly state for one stamped-account row's value, across
+/** Chunk-reassembly state for one stamped row's value (an account's or a
+ * channel's), across
  * one or more wire lines joined by the `+` continuation flag. Each
  * field here except @a value/@a len/@a active/@a dropped identifies
  * which (account, stamp, key, vis) the pending accumulation belongs to,
  * so a line that does not match restarts cleanly instead of silently
  * concatenating two different rows' pieces. */
 struct md_chunk {
-  char account[16];
+  char account[MD_CHUNK_TARGET_SIZE];   /**< account or channel name */
   char key[128];
   char stamp[MD_STAMP_BUFSIZE];
   int vis;
@@ -233,8 +313,10 @@ enum { MD_CHUNK_ERROR = -1, MD_CHUNK_PENDING = 0, MD_CHUNK_DONE = 1 };
  *
  * A row is identified by (account, stamp, key); every piece of it must
  * also agree on @a vis.  Rules, in order:
- *  - An identity field that does not fit its buffer (@a account over 15
- *    bytes, i.e. ACCOUNTLEN; @a stamp of MD_STAMP_BUFSIZE bytes or more;
+ *  - An identity field that does not fit its buffer (@a account -- an
+ *    account or a channel's name -- over 200 bytes, i.e. CHANNELLEN; an
+ *    account's own ACCOUNTLEN bound is the caller's; @a stamp of
+ *    MD_STAMP_BUFSIZE bytes or more;
  *    @a key of 128 or more) is refused: MD_CHUNK_ERROR, state untouched.
  *    It is never truncated into a name that could match another row.
  *  - A piece of a poisoned row (see struct md_chunk) is swallowed:

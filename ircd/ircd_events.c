@@ -27,12 +27,16 @@
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_log.h"
+#include "main_thread.h"
 #include "ircd_snprintf.h"
 #include "s_debug.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
+#include <errno.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #define SIGS_PER_SOCK	10	/**< number of signals to process per socket
@@ -381,8 +385,19 @@ event_init(int max_sockets)
     }
 
     sigInfo.fd = p[1]; /* write end of pipe */
-    socket_add(&sigInfo.sock, signal_callback, 0, SS_NOTSOCK,
-	       SOCK_EVENT_READABLE, p[0]); /* read end of pipe */
+    if (!socket_add(&sigInfo.sock, signal_callback, 0, SS_NOTSOCK,
+		    SOCK_EVENT_READABLE, p[0])) { /* read end of pipe */
+      /* Running on would deliver no signal: SIGHUP would never rehash and
+       * SIGTERM never stop the server.  The log is not set up yet, so say
+       * it on stderr too (kept in the foreground, as under -n). */
+      const char *why = strerror(errno);
+
+      log_write(LS_SYSTEM, L_CRIT, 0, "Failed to register signal pipe "
+		"with the %s engine: %s", evInfo.engine->eng_name, why);
+      fprintf(stderr, "Failed to register signal pipe with the %s engine: "
+	      "%s\n", evInfo.engine->eng_name, why);
+      exit(8);
+    }
   }
 }
 
@@ -483,6 +498,7 @@ void
 timer_add(struct Timer* timer, EventCallBack call, void* data,
 	  enum TimerType type, time_t value)
 {
+  assert_main_thread();
   assert(0 != timer);
   assert(0 != call);
 
@@ -758,10 +774,13 @@ socket_del(struct Socket* sock)
   assert(0 != evInfo.engine);
   assert(0 != evInfo.engine->eng_closing);
 
-  socket_error_drop(sock); /* deleted: no error left to report */
-
   /* tell engine socket is going away */
   (*evInfo.engine->eng_closing)(sock);
+
+  /* Deleted: no error left to report.  After eng_closing, which can raise
+   * one itself (devpoll's POLLREMOVE write): left pending, it would stay
+   * counted on a socket that is about to leave the socket list. */
+  socket_error_drop(sock);
 
   sock->s_header.gh_flags |= GEN_DESTROY;
 
@@ -786,10 +805,11 @@ socket_del_keepfd(struct Socket* sock)
   assert(0 != evInfo.engine);
   assert(0 != evInfo.engine->eng_closing);
 
-  socket_error_drop(sock); /* deleted: no error left to report */
-
   /* Unregister from engine WITH valid fd so epoll_ctl(DEL, fd) runs. */
   (*evInfo.engine->eng_closing)(sock);
+
+  /* Deleted: no error left to report (after eng_closing, as socket_del). */
+  socket_error_drop(sock);
 
   /* Zero s_fd so the destroy callback's close() is skipped.  Caller
    * retains the kernel fd via the value they saved before this call. */

@@ -24,9 +24,11 @@
 #include "config.h"
 
 #include "ircd.h"
+#include "chathistory.h"
 #include "IPcheck.h"
 #include "class.h"
 #include "client.h"
+#include "conf_precheck.h"
 #include "handlers.h"
 #include "crdt_hlc.h"
 #include "crule.h"
@@ -206,40 +208,8 @@ int server_boot_complete = 0;
 /** Counter for generating unique message IDs. */
 unsigned long MsgIdCounter = 0;
 
-/** SASL mechanism list received from services. Empty means use default. */
-char SaslMechanisms[SASL_MECHS_LEN] = "";
-
-/** Set the SASL mechanism list (called when services announces mechanisms).
- * Sends CAP NEW :sasl when SASL becomes available, CAP DEL :sasl when removed.
- * @param[in] mechs Comma-separated list of mechanism names.
- */
-void set_sasl_mechanisms(const char *mechs)
-{
-  int was_available = (SaslMechanisms[0] != '\0');
-
-  if (mechs && *mechs) {
-    ircd_strncpy(SaslMechanisms, mechs, SASL_MECHS_LEN - 1);
-    SaslMechanisms[SASL_MECHS_LEN - 1] = '\0';
-
-    /* Send CAP NEW if SASL just became available */
-    if (!was_available)
-      send_cap_notify("sasl", 1, SaslMechanisms);
-  } else {
-    /* Send CAP DEL if SASL was available and is now removed */
-    if (was_available)
-      send_cap_notify("sasl", 0, NULL);
-
-    SaslMechanisms[0] = '\0';
-  }
-}
-
-/** Get the SASL mechanism list for CAP LS.
- * @return Mechanism list, or NULL if none set.
- */
-const char* get_sasl_mechanisms(void)
-{
-  return SaslMechanisms[0] ? SaslMechanisms : NULL;
-}
+/* The stored SASL mechanism list (set_sasl_mechanisms(),
+ * get_sasl_mechanisms()) lives in sasl_mechs.c. */
 
 /** VAPID public key received from services. Empty means webpush unavailable. */
 char VapidPublicKey[VAPID_KEY_LEN] = "";
@@ -282,145 +252,129 @@ const char* get_vapid_pubkey(void)
 }
 
 /** Check if a client-only tag is denied by CLIENTTAGDENY config.
- * Full IRCv3 CLIENTTAGDENY semantics:
- *   "*"          - deny all client-only tags (whitelist mode)
- *   "+tag"       - deny exactly +tag
- *   "+prefix/*"  - deny all tags starting with +prefix/
- *   "-tag"       - exempt +tag from denial (negation, overrides * and +patterns)
- *   "-prefix/*"  - exempt all +prefix/ tags from denial
- * Example: "*,-typing,-reply,-react" = deny all except those three.
- * Negations always take priority over denials.
+ * Thin wrapper over the pure ircd_clienttagdeny_match() (ircd_string.c):
+ * this just supplies the operator's FEAT_CLIENTTAGDENY value.  See that
+ * function's doc comment for the full matching semantics (deny-all "*",
+ * "+"/spec-form equivalence, "name/*" prefix wildcards, negation
+ * exemptions winning over denials).
  * @param[in] tag The tag name to check (including + prefix).
  * @param[in] tag_len Length of the tag name (up to = or end).
  * @return 1 if tag is denied, 0 if allowed.
  */
 /** Check whether a client-only tag squats a server-reserved vendor
- * namespace.  The server authors tags there and trusts them: the
- * `+evilnet.github.io/sid=<sessid>` marker injected into PM history
- * (ircd_relay.c) is what chathistory's ephemeral-participant auth check
- * (history_pm_target_has_sessid) matches against.  `+afternet.org/` is
- * ALSO reserved, permanently and independent of any single use: it is
- * the network's own domain (cf. the afternet.org/account WEBIRC
- * option), so client tags have no claim to it -- and concretely,
- * records stored before 2026-08-29 carry the sid marker under it and
- * the auth check still honors those.  Do NOT drop this entry when the
- * legacy records age out.  A client-supplied
- * tag in either namespace is dropped at capture (parse.c).  The vendor
- * part is a DNS name -> case-insensitive match (ircd_strncmp folds
- * ASCII letters; the '.' '/' '+' are compared exactly).
+ * tag.  Thin wrapper over the pure ircd_reserved_vendor_tag()
+ * (ircd_string.c) -- see that function's doc comment for exactly
+ * which names qualify.
+ *
+ * `+afternet.org/` is reserved WHOLE (legacy; pre-2026-08-29
+ * PM-history records carry their sid marker under it).
+ * `+evilnet.github.io/` reserves only the specific NAMES the server
+ * itself writes and trusts there -- `sid` (the PM-history auth
+ * marker chathistory's ephemeral-participant check,
+ * history_pm_target_has_sessid, matches against), `ssid`, `rsid`,
+ * and `chathistory-gap` -- not the whole namespace: Seance, itself
+ * an evilnet project, may use the rest of it for ordinary
+ * client-only tags (user decision 2026-11-09).  A client-supplied
+ * tag matching one of those reserved names is dropped at capture
+ * (parse.c); anything else under `+evilnet.github.io/` passes
+ * through as an ordinary client-only tag, still subject to
+ * CLIENTTAGDENY.
  * @param[in] tag The tag name to check (including + prefix).
  * @param[in] tag_len Length of the tag (name, optionally =value).
- * @return 1 if the tag is in a reserved namespace, 0 otherwise. */
+ * @return 1 if the tag is reserved to the server, 0 otherwise. */
 int is_reserved_vendor_tag(const char *tag, size_t tag_len)
 {
-  static const char *prefixes[] = { "+evilnet.github.io/", "+afternet.org/" };
-  size_t i;
-
-  if (!tag)
-    return 0;
-  for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-    size_t plen = strlen(prefixes[i]);
-    if (tag_len >= plen && 0 == ircd_strncmp(tag, prefixes[i], plen))
-      return 1;
-  }
-  return 0;
+  return ircd_reserved_vendor_tag(tag, tag_len);
 }
 
 int is_client_tag_denied(const char *tag, size_t tag_len)
 {
-  const char *deny_list;
-  const char *p, *pattern_start;
-  size_t pattern_len;
-  int deny_all = 0;
-  int explicitly_exempted = 0;
-  int explicitly_denied = 0;
+  return ircd_clienttagdeny_match(feature_str(FEAT_CLIENTTAGDENY), tag, tag_len);
+}
 
-  /* Only client-only tags (starting with +) can be denied */
-  if (!tag || tag_len == 0 || tag[0] != '+')
-    return 0;
+/*----------------------------------------------------------------------------
+ * Shutdown: everything that owns a descriptor lets go before
+ * close_connections() closes them by number.
+ *--------------------------------------------------------------------------*/
+/** Close every store.
+ *
+ * close_connections() closes 3..MAXCONNECTIONS without asking who owns a
+ * number.  A RocksDB env still open there keeps its WAL, MANIFEST, info LOG,
+ * LOCK and SST descriptors in its own records, and its background threads
+ * (flush, compaction, the stats dump) keep using them: a flush or
+ * compaction running past the close loop writes to a number that is free,
+ * or -- after any open() in the process -- someone else's file, the
+ * corruption class of the TLS close_notify (4b658482).  The history and
+ * webpush stores were never closed here (history_shutdown() had no caller):
+ * the close loop took their descriptors, and their threads lived on until
+ * exit() or execv().
+ *
+ * rocksdb_close() cancels its env's background work and waits for what is
+ * running -- a compaction stops at its next key, a running flush finishes,
+ * bounded by the write buffer -- and closes its own files.  The shared
+ * pool threads then sit idle until exit or exec and hold no descriptor.
+ */
+static void shutdown_stores(void)
+{
+  stop_listeners();          /* refuse new connections before the slow part */
+  paste_listener_shutdown(); /* in-flight paste connections: TLS close_notify
+                              * and socket_del() while their numbers are
+                              * still theirs */
+  bounce_db_shutdown();      /* persist bouncer sessions (metadata env) */
+  history_shutdown();        /* history, multiline content, presence state:
+                              * the presence CF lives on the metadata env,
+                              * so this goes first.  It first waits for the
+                              * SEARCH scans the thread pool's workers are
+                              * in and cancels the queued ones
+                              * (store_jobs_quiesce): the pool itself is
+                              * stopped only in shutdown_writers() */
+  webpush_store_shutdown();
+  metadata_shutdown();       /* metadata, read markers, bouncer sessions,
+                              * presence records */
+}
 
-  deny_list = feature_str(FEAT_CLIENTTAGDENY);
-  if (!deny_list || !*deny_list)
-    return 0;
+/** The thread pool's signal pipe, as the event engine sees it.  A worker
+ * that finishes a task writes a byte to the pipe; with its read end in the
+ * engine the engine's wait returns at once, and the engine loop calls
+ * thread_pool_poll() after the events of that pass.  The pipe was never
+ * registered: a finished task -- an OPER's password check, and now a
+ * SEARCH scan another server waits for under CHATHISTORY_TIMEOUT -- was
+ * delivered only when a timer or a packet next woke the loop, a second or
+ * more later on a quiet server. */
+static struct Socket thread_pool_wake;
+static int thread_pool_wake_on;
 
-  /* First pass: check for bare * (deny-all / whitelist mode) */
-  p = deny_list;
-  while (*p) {
-    while (*p == ' ' || *p == ',')
-      p++;
-    if (!*p)
-      break;
-    pattern_start = p;
-    while (*p && *p != ',')
-      p++;
-    pattern_len = p - pattern_start;
-    while (pattern_len > 0 && pattern_start[pattern_len - 1] == ' ')
-      pattern_len--;
-    if (pattern_len == 1 && pattern_start[0] == '*')
-      deny_all = 1;
+/** The pipe is readable (or the socket is going away): nothing to do
+ * here.  thread_pool_poll() empties the pipe and delivers the tasks, and
+ * the engine loop calls it once this pass's events are done. */
+static void thread_pool_wake_event(struct Event *ev)
+{
+  (void)ev;
+}
+
+/** Stop the threads that write to log and pipe descriptors, then close the
+ * logs for good.  Producers before the consumer: the pool's workers (which
+ * signal the main loop through a pipe; their callbacks log) are joined
+ * and their tasks delivered first, then the
+ * async log writer drains its queue and exits -- a worker logging after
+ * the writer stopped would lock its destroyed mutex.  The pool's store
+ * jobs (store_job.h) are answered here too, the stores already closed:
+ * history_shutdown() saw the last of them out of the store, and their
+ * done() touches memory and the link only.  log_shutdown() keeps
+ * the logs shut through close_connections() and whatever the dying event
+ * batch still runs after server_die() returns: a log line there would
+ * reopen its file on a number just closed (0, 1, 2, or one a client still
+ * holds). */
+static void shutdown_writers(void)
+{
+  /* Out of the event engine before the pool closes the descriptor. */
+  if (thread_pool_wake_on) {
+    thread_pool_wake_on = 0;
+    socket_del(&thread_pool_wake);
   }
-
-  /* Second pass: check negation and positive patterns */
-  p = deny_list;
-  while (*p) {
-    while (*p == ' ' || *p == ',')
-      p++;
-    if (!*p)
-      break;
-    pattern_start = p;
-    while (*p && *p != ',')
-      p++;
-    pattern_len = p - pattern_start;
-    while (pattern_len > 0 && pattern_start[pattern_len - 1] == ' ')
-      pattern_len--;
-    if (pattern_len == 0)
-      continue;
-
-    /* Skip bare * (handled in first pass) */
-    if (pattern_len == 1 && pattern_start[0] == '*')
-      continue;
-
-    /* Negation pattern: -tag or -prefix/* (exempts +tag from denial) */
-    if (pattern_start[0] == '-') {
-      const char *neg = pattern_start + 1;
-      size_t neg_len = pattern_len - 1;
-      if (neg_len == 0)
-        continue;
-      /* Wildcard suffix negation: -prefix/* exempts +prefix/ tags */
-      if (neg_len >= 2 && neg[neg_len - 1] == '*' && neg[neg_len - 2] == '/') {
-        size_t prefix_len = neg_len - 1;  /* Include / but not * */
-        if (tag_len > prefix_len + 1 &&
-            ircd_strncmp(tag + 1, neg, prefix_len) == 0)
-          explicitly_exempted = 1;
-      }
-      /* Exact negation: -tag exempts +tag */
-      else if (tag_len - 1 == neg_len &&
-               ircd_strncmp(tag + 1, neg, neg_len) == 0)
-        explicitly_exempted = 1;
-    }
-    /* Positive deny pattern: +tag or +prefix/* */
-    else if (pattern_start[0] == '+') {
-      if (pattern_len >= 2 && pattern_start[pattern_len - 1] == '*' &&
-          pattern_start[pattern_len - 2] == '/') {
-        size_t prefix_len = pattern_len - 1;
-        if (tag_len >= prefix_len &&
-            ircd_strncmp(tag, pattern_start, prefix_len) == 0)
-          explicitly_denied = 1;
-      }
-      else if (tag_len == pattern_len &&
-               ircd_strncmp(tag, pattern_start, pattern_len) == 0)
-        explicitly_denied = 1;
-    }
-  }
-
-  /* Exemptions always take priority over denials */
-  if (explicitly_exempted)
-    return 0;
-  if (explicitly_denied)
-    return 1;
-  if (deny_all)
-    return 1;
-  return 0;
+  thread_pool_shutdown();
+  log_async_shutdown();
+  log_shutdown();
 }
 
 /*----------------------------------------------------------------------------
@@ -433,10 +387,9 @@ void server_die(const char *message)
 {
   /* log_write will send out message to both log file and as server notice */
   log_write(LS_SYSTEM, L_CRIT, 0, "Server terminating: %s", message);
-  stop_listeners();      /* refuse new connections before the slow part */
-  bounce_db_shutdown();  /* Persist bouncer sessions before closing connections */
-  metadata_shutdown();   /* close the metadata/readmarkers RocksDB env */
+  shutdown_stores();
   flush_connections(0);
+  shutdown_writers();
   close_connections(1);
   running = 0;
 }
@@ -453,8 +406,15 @@ void server_panic(const char *message)
   log_write(LS_SYSTEM, L_CRIT, LOG_NOSNOTICE, "Server panic: %s", message);
   flush_connections(0);
   log_close();
-  close_connections(1);
-  exit(1);
+  /* No close_connections() and no exit(): the stores cannot be closed here
+   * (a store close allocates, and we are out of memory), and closing their
+   * descriptors by number under their live background threads -- or
+   * running exit()'s static destructors, which tear RocksDB down -- would
+   * hand a WAL or SST number to the next open.  _exit() leaves every
+   * descriptor to the kernel, which closes them only once the last thread
+   * is gone: nothing can reuse a number.  Every committed write is already
+   * in the WAL. */
+  _exit(1);
 }
 
 /*----------------------------------------------------------------------------
@@ -475,14 +435,9 @@ void server_restart(const char *message)
 
   sendto_opmask_butone(0, SNO_OLDSNO, "Restarting server: %s", message);
   Debug((DEBUG_NOTICE, "Restarting server..."));
-  stop_listeners();      /* refuse new connections before the slow part */
-  bounce_db_shutdown();  /* Persist bouncer sessions before closing connections */
-  metadata_shutdown();   /* close the metadata/readmarkers RocksDB env */
+  shutdown_stores();
   flush_connections(0);
-
-  log_async_shutdown();  /* Flush pending log entries before shutdown */
-  thread_pool_shutdown();
-  log_close();
+  shutdown_writers();
 
   close_connections(!(thisServer.bootopt & (BOOT_TTY | BOOT_DEBUG | BOOT_CHKCONF)));
 
@@ -490,8 +445,14 @@ void server_restart(const char *message)
 
   execv(SPATH, thisServer.argv);
 
-  /* Have to reopen since it has been closed above */
-  log_reopen();
+  /* Have to reopen since it has been closed above (keeping execv's errno
+   * for the %m below) */
+  {
+    int err = errno;
+
+    log_resume();
+    errno = err;
+  }
 
   log_write(LS_SYSTEM, L_CRIT, 0, "execv(%s,%s) failed: %m", SPATH,
 	    *thisServer.argv);
@@ -505,10 +466,18 @@ void server_restart(const char *message)
 /*----------------------------------------------------------------------------
  * outofmemory:  Handler for out of memory conditions...
  *--------------------------------------------------------------------------*/
-/** Handle out-of-memory condition. */
+/** Handle out-of-memory condition: restart.  The main thread only: an
+ * allocation that fails on any other thread never gets here
+ * (ircd_alloc.c, alloc_failed). */
 static void outofmemory(void) {
   Debug((DEBUG_FATAL, "Out of memory: restarting server..."));
   server_restart("Out of Memory");
+}
+
+/** An allocation failed on another thread, and the process exits when
+ * this returns: say so where that thread can (it cannot log). */
+static void outofmemory_elsewhere(void) {
+  log_dying_line("out of memory off the main thread, exiting");
 }
 
 
@@ -820,6 +789,7 @@ static void presence_alive_callback(struct Event* ev)
 {
   (void)ev;
   presence_alive_tick();
+  history_recv_alive_tick();   /* the receive windows' own (W5 Task 9) */
 }
 
 /** Compute the effective interval for the history_purge_timer.
@@ -859,10 +829,15 @@ void metadata_purge_restart_timer(void)
             TT_PERIODIC, interval);
 }
 
-/** Periodic callback to purge expired metadata cache entries.
- * Runs at METADATA_PURGE_FREQUENCY to enforce METADATA_CACHE_TTL.
- * Era-2 note: reclaims only pre-era-2 legacy TTL rows — no live writer
- * mints new ones (see metadata_account_purge_expired's header).
+/** Periodic callback to purge expired metadata.
+ * Runs at METADATA_PURGE_FREQUENCY to enforce METADATA_CACHE_TTL on
+ * cache rows and METADATA_TOMBSTONE_TTL (never less than STALE_AFTER) on
+ * tombstones (the CLEAR floor included).  Each purge checks its own setting inside
+ * metadata_account_purge_expired(): a cache TTL of 0 must not keep the
+ * tombstones forever.
+ * Era-2 note: the cache-row half reclaims only pre-era-2 legacy TTL rows
+ * — no live writer mints new ones (see metadata_account_purge_expired's
+ * header).
  * @param[in] ev Timer event (ignored).
  */
 static void metadata_purge_callback(struct Event* ev)
@@ -870,10 +845,6 @@ static void metadata_purge_callback(struct Event* ev)
   (void)ev; /* unused */
 
   if (!metadata_lmdb_is_available())
-    return;
-
-  /* TTL of 0 disables purging */
-  if (feature_int(FEAT_METADATA_CACHE_TTL) <= 0)
     return;
 
   metadata_account_purge_expired();
@@ -1071,6 +1042,9 @@ int main(int argc, char **argv) {
 
   parse_command_line(argc, argv);
 
+  /* Before the chdir(): argv[0] may be relative to where we started. */
+  conf_precheck_started(argv[0]);
+
   if (chdir(dpath)) {
     fprintf(stderr, "Fail: Cannot chdir(%s): %s, check DPATH\n", dpath, strerror(errno));
     return 2;
@@ -1079,9 +1053,13 @@ int main(int argc, char **argv) {
   if (!set_userid_if_needed())
     return 3;
 
-  /* Check paths for accessibility */
-  if (!check_file_access(SPATH, 'S', X_OK) ||
-      !check_file_access(configfile, 'C', R_OK))
+  /* Only a daemon run needs SPATH for restarts. */
+  if (!(thisServer.bootopt & BOOT_CHKCONF)) {
+    if (!check_file_access(SPATH, 'S', X_OK))
+      return 4;
+    conf_precheck_init();
+  }
+  if (!check_file_access(configfile, 'C', R_OK))
     return 4;
 
   if (!init_connection_limits())
@@ -1110,31 +1088,25 @@ int main(int argc, char **argv) {
     }
   }
 #endif
+  /* Descriptor 2 is stderr, or the debug log's (reserved just above),
+   * exactly when it was not closed: what log_dying_line() may write to.
+   * A daemon without -x has closed it, and the number is reused. */
+  log_stderr_is_ours((thisServer.bootopt
+                      & (BOOT_DEBUG | BOOT_TTY | BOOT_CHKCONF)) != 0);
 
   event_init(MAXCONNECTIONS);
 
   setup_signals();
   feature_init(); /* initialize features... */
 
-  /* Initialize thread pool for async operations (bcrypt, etc.)
-   * Must be after feature_init() to read THREAD_POOL_SIZE config */
-  if (thread_pool_init(feature_int(FEAT_THREAD_POOL_SIZE)) < 0) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "Thread pool init failed; password verification will be synchronous");
-  }
-
-  /* Initialize async logging if enabled
-   * Must be after feature_init() to read ASYNC_LOGGING config */
-  if (feature_bool(FEAT_ASYNC_LOGGING)) {
-    if (log_async_init(0) < 0) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "Async logging init failed; logging will be synchronous");
-    }
-  }
-
   init_isupport(); /* initialize RPL_ISUPPORT... */
+  /* A configuration check (a REHASH runs one in a process of its own)
+   * says what it found on stderr, and nothing in the server's log files
+   * or syslog: a check of a file with errors is not the server failing. */
+  if (thisServer.bootopt & BOOT_CHKCONF)
+    log_shutdown();
   log_init(*argv);
-  set_nomem_handler(outofmemory);
+  set_nomem_handlers(outofmemory, outofmemory_elsewhere);
 
   initload();
   init_list();
@@ -1149,6 +1121,13 @@ int main(int argc, char **argv) {
   ircd_crypt_init();
 
   motd_init();
+
+  /* A configuration check reads the IAuth{} block but runs no program,
+   * writes no file (GitSync's placeholder), and opens no listener. */
+  if (thisServer.bootopt & BOOT_CHKCONF) {
+    auth_conf_check_only();
+    conf_set_check_only();
+  }
 
   if (!init_conf()) {
     log_write(LS_SYSTEM, L_CRIT, 0, "Failed to read configuration file %s",
@@ -1174,11 +1153,32 @@ int main(int argc, char **argv) {
     exit(2);
   }
 
+  /* The thread pool (async password checks) and async logging start
+   * after init_conf(), so THREAD_POOL_SIZE and ASYNC_LOGGING from
+   * ircd.conf are in force, and only once this process is the server:
+   * a configuration check (-k) or a second copy refused the PID file
+   * starts no thread.  Both are read here only: a change takes effect
+   * at the next restart. */
+  if (thread_pool_init(feature_int(FEAT_THREAD_POOL_SIZE)) < 0) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "Thread pool init failed; password verification will be synchronous");
+  }
+  if (feature_bool(FEAT_ASYNC_LOGGING)) {
+    if (log_async_init(0) < 0) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "Async logging init failed; logging will be synchronous");
+    } else {
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "Async logging on: a crash loses the lines still queued");
+    }
+  }
+
   init_server_identity();
 
 #ifdef USE_SSL
   if (ssl_init()) {
     Debug((DEBUG_FATAL, "Failed to initialize SSL contexts"));
+    shutdown_writers();         /* what ssl_init() logged is written */
     exit(1);
   }
 #endif
@@ -1328,6 +1328,10 @@ int main(int argc, char **argv) {
     if (feature_bool(FEAT_CAP_draft_metadata_2) && meta_arg.rc != 0)
       log_write(LS_SYSTEM, L_WARNING, 0,
                 "Failed to initialize metadata database");
+    else if (feature_bool(FEAT_CAP_draft_metadata_2))
+      /* The clock (hlc_init above) past every stamp the store holds,
+       * before the first write can be stamped. */
+      metadata_clock_seed();
     if (feature_bool(FEAT_CAP_draft_webpush) && web_arg.rc != 0)
       log_write(LS_SYSTEM, L_WARNING, 0,
                 "Failed to initialize webpush database");
@@ -1349,6 +1353,13 @@ int main(int argc, char **argv) {
     }
     timer_add(timer_init(&presence_alive_timer), presence_alive_callback, 0,
               TT_PERIODIC, 60);
+
+    /* Receive windows (W5 Task 9): close every window the last run left
+     * open -- a crash, or a clean DIE/RESTART (the stores close before
+     * clients leave) -- at the windows' own heartbeat, the last time a
+     * build that keeps them was running.  Nothing opens again until the
+     * first storage peer's burst has ended. */
+    history_recv_boot();
   }
 #endif
 
@@ -1362,10 +1373,20 @@ int main(int argc, char **argv) {
    * The init is cheap (zeroes hash tables). */
   bounce_init();
 
-  /* draft/persistence CAP 302 value: static feature-token inventory
-   * (spec: clients MUST tolerate unknown tokens).  attach-cursor =
-   * ATTACH accepts the optional last-seen-msgid catch-up anchor. */
-  cap_set_value(CAP_DRAFT_PERSISTENCE, "attach,detach,list,attach-cursor");
+  /* The PERSISTENCE extras' CAP 302 value, on their own vendor cap
+   * (N027): draft/persistence is the spec's, which defines no value.  A
+   * static token inventory (clients MUST tolerate unknown tokens);
+   * attach-cursor = ATTACH accepts the optional last-seen-msgid catch-up
+   * anchor. */
+  cap_set_value(CAP_EVILNET_PERSISTENCE, PERSISTENCE_EXTRAS_VALUE);
+  /* draft/metadata-2's limits, from the settings (the compiled-in value
+   * is the defaults'); their feature hooks keep it in step after. */
+  feature_notify_metadata_capvalue();
+  /* While PERSISTENCE_DRAFT_EXTRAS keeps the old names working,
+   * draft/persistence keeps the value too: clients written against them
+   * read attach-cursor there (feature_notify_persistence_draft_extras()). */
+  if (feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS))
+    cap_set_value(CAP_DRAFT_PERSISTENCE, PERSISTENCE_EXTRAS_VALUE);
 
   /* Restore persisted bouncer sessions (ghosts + channels) from MDBX.
    * Must run after bounce_init() and metadata_lmdb_init(), before event_loop().
@@ -1433,7 +1454,8 @@ int main(int argc, char **argv) {
     webpush_setup();
 
 #ifdef USE_LIBGIT2
-  /* Start gitsync timer after config is loaded */
+  /* Start GitSync after config is loaded (if the feature notify has not
+   * already): its first sync runs a second from now, from the event loop */
   gitsync_start_timer();
 #endif
 
@@ -1446,6 +1468,25 @@ int main(int argc, char **argv) {
    * DB::Open, bouncer restore, libkc/JWKS).  Now that all stored data
    * is loaded and we're about to enter event_loop(), it's safe to
    * start accepting. */
+  /* The thread pool's signal pipe joins the event engine here, apart
+   * from where the pool is started, so the two can move independently.
+   * A task finished before this point is delivered at the loop's first
+   * thread_pool_poll(). */
+  if (thread_pool_is_running()) {
+    if (socket_add(&thread_pool_wake, thread_pool_wake_event, 0,
+                   SS_NOTSOCK, SOCK_EVENT_READABLE,
+                   thread_pool_get_signal_fd()))
+      thread_pool_wake_on = 1;
+    else
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "Thread pool: cannot register its signal pipe with the event "
+                "engine; finished tasks wait for the next timer or packet");
+  }
+
+  /* What CAP LS says of sasl from here is what cap-notify clients start
+   * from: later changes are told as the difference (sasl_mechs.c). */
+  sasl_told_set_now();
+
   server_boot_complete = 1;
   start_all_listeners();
 

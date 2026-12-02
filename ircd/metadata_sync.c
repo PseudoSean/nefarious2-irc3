@@ -67,6 +67,33 @@ struct md_chunk *mdsync_link_chunk(struct Client *link)
   return st ? &st->chunk : NULL;
 }
 
+void metadata_burst_mark(struct Client *link, struct Channel *chptr, int lost)
+{
+  struct MdSyncLink *st;
+
+  if (!link || !IsServer(link))
+    return;
+  if (!lost || !chptr) {
+    if (cli_serv(link) && cli_serv(link)->mdsync)
+      cli_serv(link)->mdsync->burst_lost = NULL;
+    return;
+  }
+  st = mdsync_link_state(link);
+  if (!st)
+    return;
+  st->burst_lost = chptr;
+  st->burst_lost_ts = chptr->creationtime;
+}
+
+int metadata_burst_lost(struct Client *link, struct Channel *chptr)
+{
+  struct MdSyncLink *st;
+
+  if (!link || !chptr || !cli_serv(link) || !(st = cli_serv(link)->mdsync))
+    return 0;
+  return st->burst_lost == chptr && st->burst_lost_ts == chptr->creationtime;
+}
+
 void mdsync_link_free(struct Client *server)
 {
   struct Server *serv;
@@ -84,38 +111,43 @@ void mdsync_link_free(struct Client *server)
   serv->mdsync = NULL;
 }
 
-/** Send one already-formatted MD =account line to its destination(s):
- * a single client/link when @a one is non-NULL, else every IRCv3-aware
- * server except @a butone. */
+/** Send one already-formatted stamped MD line -- @a sigil and @a target:
+ * '=' and an account, or '%' and a channel's name -- to its
+ * destination(s): a single client/link when @a one is non-NULL, else
+ * every IRCv3-aware server except @a butone. */
 static void mdsync_send_line(struct Client *src, struct Client *one,
-                             struct Client *butone, const char *account,
-                             const char *stamp_text, const char *key,
-                             const char *flags, const char *piece)
+                             struct Client *butone, char sigil,
+                             const char *target, const char *stamp_text,
+                             const char *key, const char *flags,
+                             const char *piece)
 {
   if (one) {
-    /* metadata_emit_versioned has already refused a @a one that is not
+    /* md_emit_versioned has already refused a @a one that is not
      * IRCv3-aware; checked again here so this helper is safe alone. */
     if (!IsIRCv3Aware(one))
       return;
     if (piece)
-      sendcmdto_one(src, CMD_METADATA, one, "=%s %s %s %s :%s",
-                   account, stamp_text, key, flags, piece);
+      sendcmdto_one(src, CMD_METADATA, one, "%c%s %s %s %s :%s",
+                   sigil, target, stamp_text, key, flags, piece);
     else
-      sendcmdto_one(src, CMD_METADATA, one, "=%s %s %s %s",
-                   account, stamp_text, key, flags);
+      sendcmdto_one(src, CMD_METADATA, one, "%c%s %s %s %s",
+                   sigil, target, stamp_text, key, flags);
   } else {
     if (piece)
-      sendcmdto_serv_butone_v3(src, CMD_METADATA, butone, "=%s %s %s %s :%s",
-                               account, stamp_text, key, flags, piece);
+      sendcmdto_serv_butone_v3(src, CMD_METADATA, butone, "%c%s %s %s %s :%s",
+                               sigil, target, stamp_text, key, flags, piece);
     else
-      sendcmdto_serv_butone_v3(src, CMD_METADATA, butone, "=%s %s %s %s",
-                               account, stamp_text, key, flags);
+      sendcmdto_serv_butone_v3(src, CMD_METADATA, butone, "%c%s %s %s %s",
+                               sigil, target, stamp_text, key, flags);
   }
 }
 
-void metadata_emit_versioned(struct Client *src, struct Client *one,
-                             struct Client *butone, const char *account,
-                             const char *key, const struct md_version *v)
+/** metadata_emit_versioned() and metadata_emit_channel_versioned(): the
+ * row of @a target (an account under '=', a channel under '%'). */
+static void md_emit_versioned(struct Client *src, struct Client *one,
+                              struct Client *butone, char sigil,
+                              const char *account, const char *key,
+                              const struct md_version *v)
 {
   char stamp_text[MD_STAMP_BUFSIZE];
   char piece[MDSYNC_CHUNK_BYTES + 1];
@@ -140,7 +172,7 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
     return;
 
   if (v->tombstone) {
-    mdsync_send_line(src, one, butone, account, stamp_text, key, "D", NULL);
+    mdsync_send_line(src, one, butone, sigil, account, stamp_text, key, "D", NULL);
     return;
   }
 
@@ -149,7 +181,7 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
 
   if (total == 0) {
     /* A live row with an empty value: one line, no continuation. */
-    mdsync_send_line(src, one, butone, account, stamp_text, key, flag_base, "");
+    mdsync_send_line(src, one, butone, sigil, account, stamp_text, key, flag_base, "");
     return;
   }
 
@@ -169,13 +201,27 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
       flags[0] = flag_base[0];
       flags[1] = '+';
       flags[2] = '\0';
-      mdsync_send_line(src, one, butone, account, stamp_text, key, flags, piece);
+      mdsync_send_line(src, one, butone, sigil, account, stamp_text, key, flags, piece);
     } else {
-      mdsync_send_line(src, one, butone, account, stamp_text, key, flag_base, piece);
+      mdsync_send_line(src, one, butone, sigil, account, stamp_text, key, flag_base, piece);
     }
 
     sent += chunklen;
   }
+}
+
+void metadata_emit_versioned(struct Client *src, struct Client *one,
+                             struct Client *butone, const char *account,
+                             const char *key, const struct md_version *v)
+{
+  md_emit_versioned(src, one, butone, '=', account, key, v);
+}
+
+void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
+                                     struct Client *butone, const char *chname,
+                                     const char *key, const struct md_version *v)
+{
+  md_emit_versioned(src, one, butone, '%', chname, key, v);
 }
 
 int metadata_account_write(struct Client *src, const char *account,
@@ -183,32 +229,58 @@ int metadata_account_write(struct Client *src, const char *account,
 {
   struct md_stamp st;
   struct md_version v;
+  int unchanged = 0;
+  int nvis = vis;
 
   if (!src || !account || !account[0] || !key)
     return -1;
 
   st = metadata_stamp_now();
+  v.st = st;
+  v.tombstone = (value == NULL);
+  v.vis = vis;
+  v.value = value;
+  v.vlen = value ? strlen(value) : 0;
 
   /* Store first, and nothing else when the store refuses the write: a
    * row peers keep under a stamp this server never stored would be
    * undone here by the next pull.  With no store at all (storage not
    * configured), memory and peers still get it, as metadata_set_client
    * plus the account-form broadcast used to. */
-  if (metadata_lmdb_is_available()
-      && metadata_account_put_versioned(account, key, value, vis, &st) < 0) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "metadata_account_write: store refused %s/%s - not applied, "
-              "not sent", account, key);
-    return -1;
+  if (metadata_lmdb_is_available()) {
+    struct md_version old;
+    char valbuf[METADATA_VALUE_LEN];
+    int rc = metadata_account_get_version(account, key, &old, valbuf,
+                                          sizeof(valbuf));
+
+    /* The owner (2026-11-13): a write that leaves the row saying what it
+     * said -- the same value and visibility, or a delete of a key with no
+     * live value -- is silent: "nothing changed so we shouldn't act like
+     * something did".  md_row_unchanged(), the rule a fork peer applies to
+     * the same row.  It is still stored and sent under the new stamp (the
+     * writer said "this, now": a peer's older, different value must not
+     * win later), and the writer still gets its reply (761 / 766, the
+     * caller's). */
+    if (rc == 0 || rc == 1) {
+      unchanged = md_row_unchanged(rc == 0 ? &old : NULL, &v);
+      /* A delete is announced as the row it replaces was visible (an
+       * unset need not say "private"): md_notify_vis(). */
+      nvis = md_notify_vis(rc == 0 ? &old : NULL, &v, vis);
+    }
+    if (metadata_account_put_versioned(account, key, value, vis, &st) < 0) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "metadata_account_write: store refused %s/%s - not applied, "
+                "not sent", account, key);
+      return -1;
+    }
   }
 
-  metadata_account_apply_memory(account, key, value, vis);
+  /* Memory and mode flags whatever the row said before (a mode already so
+   * changes nothing and is not echoed: umode_sync_apply()); a METADATA
+   * line only for a change. */
+  metadata_account_apply_memory_ex(account, key, value, nvis, NULL, NULL,
+                                   !unchanged);
 
-  v.st = st;
-  v.tombstone = (value == NULL);
-  v.vis = vis;
-  v.value = value;
-  v.vlen = value ? strlen(value) : 0;
   metadata_emit_versioned(src, NULL, NULL, account, key, &v);
   return 0;
 }
@@ -229,28 +301,13 @@ int metadata_session_addressable(struct Client *target)
          && cli_session_id(target)[0];
 }
 
-int metadata_client_write(struct Client *src, struct Client *target,
-                          const char *key, const char *value, int vis)
+/** The network half of a key write for @a target with no account: by
+ * session id (metadata_session_addressable()), else by nick. */
+static void md_client_emit(struct Client *src, struct Client *target,
+                           const char *key, const char *value, int vis)
 {
   const char *vis_tok = (vis == METADATA_VIS_PRIVATE) ? "P" : "*";
 
-  if (!src || !target || !key || !cli_user(target))
-    return -1;
-
-  if (cli_user(target)->account[0])
-    return metadata_account_write(src, cli_user(target)->account, key,
-                                  value, vis);
-
-  /* No account: this client's own memory (metadata_set_client writes
-   * no store row without one) and its subscribers. */
-  if (metadata_set_client(target, key, value, vis) < 0)
-    return -1;
-  metadata_notify_subscribers(cli_name(target), key, value, vis);
-
-  /* Addressed by session id (metadata_session_addressable), else the
-   * nick form -- which the receiver accepts only from the target's own
-   * server, the target itself, an alias of it or an oper
-   * (md_sender_owns_client), so @a src must be one of those. */
   if (metadata_session_addressable(target)) {
     if (value)
       sendcmdto_serv_butone_v3(src, CMD_METADATA, NULL, "!%s %s %s :%s",
@@ -266,13 +323,125 @@ int metadata_client_write(struct Client *src, struct Client *target,
       sendcmdto_serv_butone_v3(src, CMD_METADATA, NULL, "%s %s",
                                cli_name(target), key);
   }
+}
+
+/** See include/metadata.h. */
+void metadata_announce_registered(struct Client *cptr)
+{
+  struct MetadataEntry *md;
+
+  if (!cptr || !MyUser(cptr) || !cli_user(cptr) || cli_user(cptr)->account[0])
+    return;
+  for (md = metadata_list_client(cptr); md; md = md->next)
+    md_client_emit(cptr, cptr, md->key, md->value, md->visibility);
+}
+
+int metadata_client_write(struct Client *src, struct Client *target,
+                          const char *key, const char *value, int vis)
+{
+  if (!src || !target || !key || !cli_user(target))
+    return -1;
+
+  /* A client of ours still registering (before-connect): its own memory,
+   * and a note of the write with the time it was accepted -- nothing else,
+   * whatever account it may already carry (a trusted WEBIRC gateway's, an
+   * IAuth's: such a write used to go straight into the account's store,
+   * unannounced, whether or not the client ended metadata-aware).  Nobody
+   * can see it yet, no peer knows it, and what becomes of it is decided at
+   * registration (metadata_registration_check()): discarded unless the
+   * client ends metadata-aware; merged into its account, as a SET right
+   * after logging in, when it is logged in by then (the memory a login
+   * replaces is why the note is kept apart); else its own keys, announced
+   * after its N (metadata_announce_registered()). */
+  if (MyConnect(target) && !IsRegistered(target)) {
+    struct md_stamp st = metadata_stamp_now();
+    int rc = metadata_prereg_record(target, key, value, vis, &st);
+
+    if (rc < 0)
+      return rc;
+    metadata_client_memory_set(target, key, value, vis);
+    return 0;
+  }
+
+  if (cli_user(target)->account[0])
+    return metadata_account_write(src, cli_user(target)->account, key,
+                                  value, vis);
+
+  /* No account: this client's own memory (metadata_set_client writes
+   * no store row without one) and its subscribers -- told only of a
+   * change (the same rule as an account's row, against its memory entry:
+   * there is no stamped row; owner, 2026-11-13). */
+  {
+    struct MetadataEntry *old = metadata_get_client(target, key);
+    struct md_version was, now;
+    int unchanged;
+
+    memset(&was, 0, sizeof(was));
+    if (old) {
+      was.vis = old->visibility;
+      was.value = old->value;
+      was.vlen = old->value ? strlen(old->value) : 0;
+    }
+    memset(&now, 0, sizeof(now));
+    now.tombstone = (value == NULL);
+    now.vis = vis;
+    now.value = value;
+    now.vlen = value ? strlen(value) : 0;
+    unchanged = md_row_unchanged(old ? &was : NULL, &now);
+
+    if (metadata_set_client(target, key, value, vis) < 0)
+      return -1;
+    if (!unchanged)
+      metadata_notify_subscribers(cli_name(target), key, value,
+                                  md_notify_vis(old ? &was : NULL, &now, vis));
+  }
+
+  /* Addressed by session id (metadata_session_addressable), else the
+   * nick form -- which the receiver accepts only from the target's own
+   * server, the target itself, an alias of it or an oper
+   * (md_sender_owns_client), so @a src must be one of those. */
+  md_client_emit(src, target, key, value, vis);
   return 0;
 }
 
 /** Minimum gap between SNO_NETWORK notices for the same link's
  * over-limit MD writes (W4 plan 1.8: "at most once per link per
- * 600 s"). */
+ * 600 s"), and likewise for its unresolved "!sessid" rows. */
 #define MDSYNC_LIMIT_NOTICE_INTERVAL_S 600
+
+void mdsync_session_miss_notice(struct Client *link, struct Client *sptr,
+                                const char *target, const char *key,
+                                size_t total, size_t qualified)
+{
+  struct MdSyncLink *st;
+
+  if (!link || !sptr || !target || !key)
+    return;
+
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "ms_metadata: session target %s/%s from %C (via %C) matched "
+            "%zu client(s), %zu with no account - dropped, not relayed",
+            target, key, sptr, link, total, qualified);
+
+  st = mdsync_link_state(link);
+  if (!st)
+    return;
+  if ((CurrentTime - st->sessid_notice_last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S)
+    return;
+  st->sessid_notice_last = CurrentTime;
+
+  if (total == 0)
+    sendto_opmask_butone(0, SNO_NETWORK,
+                         "METADATA from %C names a session id unknown here "
+                         "(%s); every fork server must run the same "
+                         "P10_MESSAGE_TAGS, and a change needs a relink",
+                         link, target);
+  else
+    sendto_opmask_butone(0, SNO_NETWORK,
+                         "METADATA from %C names a session id held here by "
+                         "%zu client(s), %zu with no account (%s); dropped",
+                         link, total, qualified, target);
+}
 
 void mdsync_limit_notice(struct Client *link, const char *target,
                          const char *key, const char *why)
@@ -526,6 +695,43 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   return 0;
 }
 
+/** Minimum gap between two attach-triggered pulls for the SAME account
+ * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
+#define MDSYNC_PULL_INTERVAL 60
+
+static void mdsync_pull_key(char *out, const char *account);
+static void mdsync_send_pull(struct Client *link, unsigned long seq,
+                             char scope, const char * const *accounts, int n);
+
+/** Review b4: may this server pull @a account back from @a link now --
+ * not pulled back from it within MDSYNC_PULL_INTERVAL?  Records it when
+ * so.  Per link, not the attach-pull table: an attach pull of the account
+ * that never reached this link (it was split off) must not stand in for
+ * the pull back that brings its stale rows.  Two servers that both hold a
+ * floor for the account each pull back once and stop: the second pull
+ * back finds the first recorded. */
+static int mdsync_pullback_due(struct Client *link, const char *account)
+{
+  struct MdSyncLink *st = mdsync_link_state(link);
+  char key[ACCOUNTLEN + 1];
+  unsigned int i;
+
+  if (!st)
+    return 0;
+  mdsync_pull_key(key, account);
+  for (i = 0; i < MDSYNC_PULLBACK_RING; i++)
+    if (st->pullback[i].account[0] && !strcmp(st->pullback[i].account, key)) {
+      if ((CurrentTime - st->pullback[i].at) < MDSYNC_PULL_INTERVAL)
+        return 0;
+      st->pullback[i].at = CurrentTime;
+      return 1;
+    }
+  i = st->pullback_next++ % MDSYNC_PULLBACK_RING;
+  ircd_strncpy(st->pullback[i].account, key, sizeof(st->pullback[i].account));
+  st->pullback[i].at = CurrentTime;
+  return 1;
+}
+
 void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
                         char *accounts[], int n)
 {
@@ -609,11 +815,29 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   }
 
   sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+
+  /* Review b4: the CLEAR floor converts only stale rows that reach this
+   * server, and pulls flow one way -- a peer pulling an account we
+   * cleared learns our rows, but the stale ones it holds (written before
+   * the CLEAR, during a split) never come here.  For an account whose
+   * floor is in force, pull it back from the asking link, rows only: its
+   * stale rows arrive, are converted (ms_metadata_stamped()) and their
+   * tombstones go back.  Deduplicated by the attach-pull window
+   * (MDSYNC_PULL_INTERVAL), so two servers that both hold floors for the
+   * account exchange at most one pull each way per window; the asking
+   * server noted its own pull, so it does not pull back again.  A peer
+   * without this answers the pull as any other. */
+  for (i = 0; i < n; i++) {
+    const char *one[1];
+
+    if (!metadata_account_floor_in_force(accounts[i])
+        || !mdsync_pullback_due(link, accounts[i]))
+      continue;
+    one[0] = accounts[i];
+    mdsync_send_pull(link, 0, 'R', one, 1);
+  }
 }
 
-/** Minimum gap between two attach-triggered pulls for the SAME account
- * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
-#define MDSYNC_PULL_INTERVAL 60
 
 /** Size of the attach-pull dedup table (W4 plan Bounds: "a 4096-entry
  * table; a full table is cleared").  Open-addressed, no per-entry

@@ -57,6 +57,10 @@ enum ReplayPhase {
 #define REPLAY_COMPLETE 1
 #define REPLAY_PARTIAL  2
 
+/** chathistory_replay_channel_leg: the leg was federated; its page comes
+ * through replay_leg_done (W5 Push F, I-2). */
+#define REPLAY_LEG_PENDING (-2)
+
 struct ReplayState {
   /* === Message-level iteration (current batch) === */
   struct HistoryMessage *messages;    /**< Owned linked list */
@@ -76,7 +80,27 @@ struct ReplayState {
   char label[64];                     /**< Labeled-response label (first batch only) */
   int label_used;                     /**< Whether label was applied */
   int is_last_page;                   /**< True if query returned fewer results than limit */
+  /** The page's framing and contents, decided once and kept for the whole
+   * page (a sendQ pause can leave it half sent across CAP changes): its
+   * chathistory batch is sent when batch_framed (batch was active when it
+   * opened), and its rows are filtered by type_mask, the row types the
+   * page was READ with (chathistory_type_mask(): 0 = every type) -- so
+   * what is sent matches what was counted for the page and its end tag. */
+  int batch_framed;
+  unsigned int type_mask;
+  /** Whether this replay's pages are batch-framed at all: decided once,
+   * when the state starts (the client holds batch), and cleared when the
+   * client drops batch (replay_batch_drop()); a page's batch_framed
+   * follows it, so a multi-page replay never sends a later page bare
+   * inside a still-open outer batch. */
+  int framed;
   int is_partial;                     /**< evilnet.github.io/chathistory-partial on the opener */
+
+  /** A bouncer catch-up waiting for a federated channel leg (W5 Push F,
+   * I-2): nothing is sent and no further channel is read until
+   * replay_leg_done brings the leg whose number is leg_seq. */
+  int leg_pending;
+  unsigned long leg_seq;
 
   /** A bouncer catch-up suspended while this on-demand page is served;
    * reinstalled and continued when this state is freed (audit #26/#20:
@@ -124,7 +148,7 @@ extern void replay_start_batch(struct Client *sptr, const char *target,
                                 struct HistoryMessage *messages, int count,
                                 int ops_override, const char *label,
                                 int complete,
-                               const char *requested);
+                               const char *requested, unsigned int type_mask);
 
 /** Start async bouncer auto-replay across all channels + PMs.
  * Builds channel name list from current memberships, starts replaying
@@ -156,6 +180,36 @@ extern void replay_continue(struct Client *sptr);
  */
 extern void replay_cancel(struct Client *sptr);
 
+/** Drop every replay of @a sptr (and any suspended behind it) without
+ * anything on the wire: its socket is gone (a held ghost revived on a new
+ * socket, bounce_revive()). */
+extern void replay_forget(struct Client *sptr);
+
+/** @a sptr drops batch (a CAP change, before its ACK): every history
+ * batch its replays have open is ended now, innermost first -- the page's,
+ * then the outer bouncer-replay batch, then those of a suspended catch-up
+ * -- and the rest of each page, and every later page, goes out unframed
+ * (chathistory's no-batch form), with the row types already decided. */
+extern void replay_batch_drop(struct Client *sptr);
+
+/** A federated catch-up leg's page arrived (m_chathistory.c's
+ * complete_replay_leg; W5 Push F, I-2): @a msgs (@a count rows, owned from
+ * here; NULL/0 for none) for channel @a target with @a flags
+ * (REPLAY_COMPLETE / REPLAY_PARTIAL), for the catch-up of @a sptr waiting
+ * on leg @a seq -- the active one, or one suspended behind an on-demand
+ * page.  It is sent in the leg's place, in the same order and batching as
+ * a local leg, and the catch-up goes on.  Freed when no such catch-up is
+ * waiting (cancelled, replaced). */
+extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
+                            struct HistoryMessage *msgs, int count, int flags,
+                            unsigned int type_mask);
+
+/** The row types a history page read now for @a sptr may carry, as a bit
+ * mask over enum HistoryMessageType (0 = every type): the mask the walk
+ * filters with (m_chathistory.c).  A page keeps the mask it was read with
+ * (ReplayState.type_mask). */
+extern unsigned int chathistory_type_mask(struct Client *sptr);
+
 /** Name the other party of the PM pair key @a pair_key for @a sptr: the
  * live client on the other half's account, else the newest row's sender
  * as they last used it (own rows contribute their original target).
@@ -171,6 +225,18 @@ extern int replay_pm_display_nick(struct Client *sptr, const char *pair_key,
  * @return 1 and the pair key in @a out, else 0. */
 extern int replay_pm_pair_for_nick(struct Client *sptr, const char *nick,
                                    char *out, size_t outsz);
+
+/** replay_pm_pair_for_nick() for many nicks at once: the names of
+ * @a sptr's newest stored PM pairs (the same REPLAY_PM_TARGETS_MAX, the
+ * same order, the first pair per name), built once -- one page read per
+ * pair -- instead of once per nick looked up.  Never NULL. */
+struct PmNickMap;
+extern struct PmNickMap *replay_pm_nick_map(struct Client *sptr);
+/** The pair @a map names @a nick, as replay_pm_pair_for_nick() would.
+ * @return 1 and the pair key in @a out, else 0. */
+extern int replay_pm_nick_map_find(const struct PmNickMap *map, const char *nick,
+                                   char *out, size_t outsz);
+extern void replay_pm_nick_map_free(struct PmNickMap *map);
 
 /** Check if sendQ has room for more replay messages.
  * Uses FEAT_REPLAY_SENDQ_THRESHOLD (default 50% of limit).

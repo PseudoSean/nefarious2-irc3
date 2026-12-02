@@ -130,7 +130,11 @@ check_loop_and_lh(struct Client* cptr, struct Client *sptr, time_t *ghost, const
     *ghost = 0;
 
   /*
-   * Calculate type of connect limit and applicable config item.
+   * Calculate type of connect limit and applicable config item.  This is
+   * the link's Connect block: the one it registered under or, after a
+   * rehash, the new configuration's block that admits it; when none does,
+   * the old one, flagged illegal, until the link drops
+   * (rehash_reattach_server() in s_conf.c).
    */
   lhconf = find_conf_byname(cli_confs(cptr), cli_name(cptr), CONF_SERVER);
   assert(lhconf != NULL);
@@ -497,6 +501,8 @@ void set_server_flags(struct Client *cptr, const char *flags)
     case 'r': SetRenameCapable(cptr); break;
     case 'F': SetBxfAware(cptr); break;
     case 'H': SetHoldMark(cptr); break;
+    case 'N': SetNickWriter(cptr); break;
+    case 'S': SetStatusMsgAware(cptr); break;
     }
 }
 
@@ -573,6 +579,9 @@ int mr_server(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   else if (prot < atoi(MINOR_PROTOCOL))
     return exit_new_server(cptr, sptr, host, timestamp,
                            "Incompatible protocol: %s", parv[5]);
+  /* SetServerYXX() reads the numeric by its length (3 or 5). */
+  if (!ValidServerNumNick(parv[6]))
+    return exit_client_msg(cptr, cptr, &me, "Bogus numeric (%s)", parv[6]);
 
   Debug((DEBUG_INFO, "Got SERVER %s with timestamp [%s] age %Tu (%Tu)",
 	 host, parv[4], start_timestamp, cli_serv(&me)->timestamp));
@@ -723,6 +732,12 @@ int ms_server(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   else if (prot < atoi(MINOR_PROTOCOL))
     return exit_new_server(cptr, sptr, host, timestamp,
                            "Incompatible protocol: %s", parv[5]);
+  /* SetServerYXX() reads the numeric by its length (3 or 5); as for a
+   * bogus server name, a server this link introduces that cannot be
+   * filed under its own numeric ends the link. */
+  if (!ValidServerNumNick(parv[6]))
+    return exit_client_msg(cptr, cptr, &me, "Bogus numeric (%s) for %s",
+                           parv[6], host);
 
   Debug((DEBUG_INFO, "Got SERVER %s with timestamp [%s] age %Tu (%Tu)",
 	 host, parv[4], (time_t)atoi(parv[3]), cli_serv(&me)->timestamp));
@@ -795,7 +810,7 @@ int ms_server(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       continue;
     if (0 == match(cli_name(&me), cli_name(acptr)))
       continue;
-    sendcmdto_one(sptr, CMD_SERVER, bcptr, "%s %d 0 %s %s %s%s +%s%s%s%s%s%s%s%s :%s",
+    sendcmdto_one(sptr, CMD_SERVER, bcptr, "%s %d 0 %s %s %s%s +%s%s%s%s%s%s%s%s%s%s :%s",
                   cli_name(acptr), hop + 1, parv[4], parv[5],
                   NumServCap(acptr), IsHub(acptr) ? "h" : "",
                   IsService(acptr) ? "s" : "", IsIPv6(acptr) ? "6" : "",
@@ -803,7 +818,9 @@ int ms_server(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
                   IsIRCv3Aware(acptr) ? "v" : "",
                   IsRenameCapable(acptr) ? "r" : "",
                   IsBxfAware(acptr) ? "F" : "",
-                  IsHoldMark(acptr) ? "H" : "", cli_info(acptr));
+                  IsHoldMark(acptr) ? "H" : "",
+                  IsNickWriter(acptr) ? "N" : "",
+                  IsStatusMsgAware(acptr) ? "S" : "", cli_info(acptr));
   }
   return 0;
 }

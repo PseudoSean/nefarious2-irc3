@@ -32,6 +32,7 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "chathistory.h"
 #include "client.h"
 #include "handlers.h"
 #include "hash.h"
@@ -46,6 +47,7 @@
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
+#include "redact_index.h"
 #include "send.h"
 
 #include <string.h>
@@ -54,16 +56,16 @@
 #include <time.h>
 
 
-/** Propagate REDACT to channel members with the capability.
- * @param[in] sptr Source client.
- * @param[in] chptr Channel.
- * @param[in] target Target name (channel).
- * @param[in] msgid Message ID.
- * @param[in] reason Reason (may be NULL).
- */
 /** Send one REDACT line to a local client that has the capability.
  * The sender only sees its own REDACT with echo-message, as with any
- * other message it originates. */
+ * other message it originates.  The line carries the event's tags
+ * (sendcmdto_one_event): the msgid and time the caller armed
+ * (redact_announce_local), so the live REDACT matches its stored row.
+ * sendcmdto_one, used before, tags nothing outside a labeled batch, and
+ * every live REDACT went out with no msgid and no @time.  Only the
+ * requester's own echo answers a command, so only it may carry that
+ * command's label: any other member's line joins none of its open
+ * batches (an async LIST's) and takes none of its labels. */
 static void send_redact_to(struct Client *sptr, struct Client *acptr,
                            const char *target, const char *msgid,
                            const char *reason)
@@ -79,14 +81,23 @@ static void send_redact_to(struct Client *sptr, struct Client *acptr,
   cap_route_ctx.stc_skipcap = CAP_NONE;
 
   if (reason && *reason)
-    sendcmdto_one(sptr, CMD_REDACT, acptr, "%s %s :%s", target, msgid, reason);
+    sendcmdto_one_event(sptr, CMD_REDACT, acptr, acptr == sptr,
+                        "%s %s :%s", target, msgid, reason);
   else
-    sendcmdto_one(sptr, CMD_REDACT, acptr, "%s %s", target, msgid);
+    sendcmdto_one_event(sptr, CMD_REDACT, acptr, acptr == sptr,
+                        "%s %s", target, msgid);
 
   cap_route_ctx.stc_active = 0;
   cap_route_ctx.stc_withcap = CAP_NONE;
 }
 
+/** Propagate REDACT to the channel's local members with the capability.
+ * @param[in] sptr Source client.
+ * @param[in] chptr Channel.
+ * @param[in] target Target name (channel).
+ * @param[in] msgid Message ID.
+ * @param[in] reason Reason (may be NULL).
+ */
 static void propagate_redact_to_channel(struct Client *sptr, struct Channel *chptr,
                                          const char *target, const char *msgid,
                                          const char *reason)
@@ -95,6 +106,47 @@ static void propagate_redact_to_channel(struct Client *sptr, struct Channel *chp
 
   for (member = chptr->members; member; member = member->next_member)
     send_redact_to(sptr, member->user, target, msgid, reason);
+}
+
+/** Show one redaction to the channel's local members: the REDACT event's
+ * msgid and time armed for the client tags (one event, one msgid and one
+ * time: the stored row and the S2S relay carry the same pair), the fan-out
+ * (the redacter's own echo included, with echo-message), then the armed
+ * msgid cleared so it cannot tag the next unrelated send.  Every path that
+ * applies a redaction shows it through here: a local REDACT, one from a
+ * peer (redact_apply_row), and the federated completion of a local miss
+ * (complete_redact_fed, m_chathistory.c).
+ * @param[in] src Who redacted.
+ * @param[in] chptr Channel (its canonical name is the REDACT target).
+ * @param[in] msgid The redacted message.
+ * @param[in] redact_msgid The REDACT event's msgid.
+ * @param[in] time_ms The REDACT event's time (epoch ms).
+ * @param[in] reason Reason (may be NULL).
+ */
+void redact_announce_local(struct Client *src, struct Channel *chptr, const char *msgid,
+                           const char *redact_msgid, uint64_t time_ms, const char *reason)
+{
+  if (feature_bool(FEAT_MSGID))
+    sendcmdto_set_client_event(redact_msgid, time_ms);
+  propagate_redact_to_channel(src, chptr, chptr->chname, msgid, reason);
+  sendcmdto_set_client_msgid(NULL);
+}
+
+/** Answer a repeat REDACT of an already-redacted message: the requester's
+ * own echo (with echo-message, as the first time), and nothing stored,
+ * shown to the channel or relayed (idempotent success, 451769d).  A
+ * caller that knows the first REDACT's msgid and time arms them around
+ * this call (sendcmdto_set_client_event), so the echo names that event;
+ * otherwise it carries no msgid.
+ * @param[in] sptr The local requester.
+ * @param[in] target Target name (channel).
+ * @param[in] msgid The redacted message.
+ * @param[in] reason Reason (may be NULL).
+ */
+void redact_echo_requester(struct Client *sptr, const char *target, const char *msgid,
+                           const char *reason)
+{
+  send_redact_to(sptr, sptr, target, msgid, reason);
 }
 
 /** m_redact - Handle REDACT command from local client.
@@ -118,11 +170,8 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   struct Channel *chptr = NULL;
   struct Membership *member = NULL;
   struct HistoryMessage *msg = NULL;
-  time_t msg_time;
-  time_t window;
   int is_chanop = 0;
   int is_oper = 0;
-  int can_redact = 0;
   int rc;
 
   /* Check if feature is enabled */
@@ -181,6 +230,17 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
+  /* A msgid no store can hold (HISTORY_MSGID_LEN) names no message.  One
+   * with a valid time prefix made the store's key builder fail, the lookup
+   * read as a store error, and the "trust the client" branch below stored,
+   * showed and relayed the REDACT with no authorization at all. */
+  if (strlen(msgid) >= HISTORY_MSGID_LEN) {
+    char fail_ctx[BUFSIZE];   /* spec: <target> <msgid> */
+    ircd_snprintf(0, fail_ctx, sizeof(fail_ctx), "%s %s", target, msgid);
+    send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx, "Message not found");
+    return 0;
+  }
+
   /* Determine authorization level */
   is_oper = IsOper(sptr);
   is_chanop = IsChanOp(member);
@@ -191,85 +251,73 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     char fail_ctx[BUFSIZE];
     ircd_snprintf(0, fail_ctx, sizeof(fail_ctx), "%s %s", target, msgid);
 
-    rc = history_lookup_message(target, msgid, &msg);
+    /* A row of the channel's previous incarnation is hidden from history,
+     * and is not this channel's to redact. */
+    rc = history_lookup_live_message(target, msgid, &msg);
     if (rc == 1) {
-      /* Not found in history */
-      send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx,
-                "Message not found");
+      /* Not in this store.  A server stores only what reached it -- a
+       * channel message reaches only the servers with a member -- so the
+       * row may live on a storage peer: ask them (CH Q X), as a server
+       * with no store does.  complete_redact_fed (m_chathistory.c)
+       * authorizes under the same rule and answers the requester.  Too
+       * many lookups in flight: busy, not "not found". */
+      int fq = start_redact_fed_query(sptr, chptr, target, msgid, reason,
+                                      is_chanop, is_oper);
+      if (fq == 0)
+        return 0;
+      if (fq == -2)
+        send_fail(sptr, "REDACT", "TEMPORARILY_UNAVAILABLE", fail_ctx,
+                  "Too many redactions in progress, try again shortly");
+      else
+        send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx,
+                  "Message not found");
       return 0;
     } else if (rc < 0) {
-      /* Database error - allow redaction anyway (trust client) */
-      can_redact = 1;
-    } else if (msg->type != HISTORY_PRIVMSG && msg->type != HISTORY_NOTICE
-               && msg->type != HISTORY_TAGMSG && msg->type != HISTORY_MULTILINE) {
-      /* spec: the msgid MUST name a PRIVMSG, NOTICE or TAGMSG; a JOIN or
-       * MODE row is not redactable (audit 2026-09-06 #59). */
-      send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx, "Not a message");
-      history_free_messages(msg);
+      /* The store could not be read: the row the authorization needs (its
+       * type, sender and time) is unknown, so the redaction cannot be
+       * checked and is refused, for everyone -- nothing is stored, shown
+       * or relayed.  The client may try again. */
+      send_fail(sptr, "REDACT", "INTERNAL_ERROR", fail_ctx,
+                "Could not read message history, try again");
       return 0;
     } else {
-      /* Found the message - get actual timestamp for window check */
-      msg_time = (time_t)strtoul(msg->timestamp, NULL, 10);
+      /* Found the message: the one authorization rule (redact_index.c). */
+      struct redact_auth_in ai;
+      char current_mask[HISTORY_SENDER_LEN];
+      long window = 0;
+      enum redact_auth verdict;
 
-      if (is_oper) {
-        /* Opers: oper-specific window (0 = unlimited), can redact anything */
-        window = (time_t)feature_int(FEAT_REDACT_OPER_WINDOW);
-        if (window > 0 && (CurrentTime - msg_time) > window) {
-          history_free_messages(msg);
-          {
-            char wctx[BUFSIZE];   /* spec: <target> <msgid> <window> */
-            ircd_snprintf(0, wctx, sizeof(wctx), "%s %ld", fail_ctx, (long)window);
-            send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", wctx,
-                      "Redaction window has expired");
-          }
-          return 0;
-        }
-        can_redact = 1;
-      } else if (msg->account[0] && cli_user(sptr)
-                 && cli_user(sptr)->account[0]
-                 && ircd_strcmp(msg->account, cli_user(sptr)->account) == 0) {
-        /* Authenticated owner: account match, no time window */
-        can_redact = 1;
-      } else if (!msg->account[0] && !cli_user(sptr)->account[0]
-                 && !msg->header_repaired) {
-        /* Unauthenticated sender mask fallback: both message and user must
-         * be unauthenticated, and nick!user@host must match exactly.
-         * This only works within the same session (nick changes break it).
-         * Not for a row whose '|'-shifted header was repaired on read: its
-         * account is empty because none could be trusted, not because the
-         * sender was unauthenticated, so the mask proves nothing; it takes
-         * the window and chanop path below like anyone else's row. */
-        char current_mask[HISTORY_SENDER_LEN];
-        ircd_snprintf(0, current_mask, sizeof(current_mask), "%s!%s@%s",
-                      cli_name(sptr), cli_user(sptr)->username,
-                      cli_user(sptr)->host);
-        if (ircd_strcmp(current_mask, msg->sender) == 0)
-          can_redact = 1;
-      }
-      if (!can_redact) {
-        /* Everyone else: regular time window applies */
-        window = (time_t)feature_int(FEAT_REDACT_WINDOW);
-        if (window > 0 && (CurrentTime - msg_time) > window) {
-          history_free_messages(msg);
-          {
-            char wctx[BUFSIZE];   /* spec: <target> <msgid> <window> */
-            ircd_snprintf(0, wctx, sizeof(wctx), "%s %ld", fail_ctx, (long)window);
-            send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", wctx,
-                      "Redaction window has expired");
-          }
-          return 0;
-        }
+      ircd_snprintf(0, current_mask, sizeof(current_mask), "%s!%s@%s",
+                    cli_name(sptr), cli_user(sptr)->username,
+                    cli_user(sptr)->host);
+      memset(&ai, 0, sizeof(ai));
+      ai.msg_type = msg->type;
+      ai.msg_time = (long)strtoul(msg->timestamp, NULL, 10);
+      ai.now = (long)CurrentTime;
+      ai.msg_account = msg->account;
+      ai.msg_sender = msg->sender;
+      ai.req_account = cli_user(sptr)->account;
+      ai.req_mask = current_mask;
+      ai.header_repaired = msg->header_repaired;
+      ai.is_oper = is_oper;
+      ai.is_chanop = is_chanop;
+      ai.chanop_others = feature_bool(FEAT_REDACT_CHANOP_OTHERS);
+      ai.window = feature_int(FEAT_REDACT_WINDOW);
+      ai.oper_window = feature_int(FEAT_REDACT_OPER_WINDOW);
+      verdict = redact_authorize(&ai, &window);
 
-        /* Chanops can redact others' messages */
-        if (!can_redact && is_chanop && feature_bool(FEAT_REDACT_CHANOP_OTHERS)) {
-          can_redact = 1;
-        }
-      }
-
-      if (!can_redact) {
+      if (verdict != REDACT_AUTH_OK) {
         history_free_messages(msg);
-        send_fail(sptr, "REDACT", "REDACT_FORBIDDEN", fail_ctx,
-                  "You are not authorized to redact this message");
+        if (verdict == REDACT_AUTH_NOT_MESSAGE)
+          send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx, "Not a message");
+        else if (verdict == REDACT_AUTH_EXPIRED) {
+          char wctx[BUFSIZE];   /* spec: <target> <msgid> <window> */
+          ircd_snprintf(0, wctx, sizeof(wctx), "%s %ld", fail_ctx, window);
+          send_fail(sptr, "REDACT", "REDACT_WINDOW_EXPIRED", wctx,
+                    "Redaction window has expired");
+        } else
+          send_fail(sptr, "REDACT", "REDACT_FORBIDDEN", fail_ctx,
+                    "You are not authorized to redact this message");
         return 0;
       }
 
@@ -279,10 +327,23 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * success -- a client that missed the first REDACT gets a consistent
        * reply -- but store no second context row and repeat nothing to the
        * channel or the network.  The spec is silent on repeats. */
-      if (history_message_is_redacted(target, msgid) == 1) {
-        history_free_messages(msg);
-        send_redact_to(sptr, sptr, target, msgid, reason);
-        return 0;
+      {
+        /* The REDACT child itself (history_attach_context hangs the row's
+         * context children after it), so the echo names that first
+         * REDACT event: its msgid and time. */
+        struct HistoryMessage *c;
+        history_attach_context(target, msg);
+        for (c = msg->next; c; c = c->next)
+          if (c->is_context && c->type == HISTORY_REDACT)
+            break;
+        if (c) {
+          if (feature_bool(FEAT_MSGID))
+            sendcmdto_set_client_event(c->msgid, history_parse_ms(c->timestamp));
+          redact_echo_requester(sptr, target, msgid, reason);
+          sendcmdto_set_client_msgid(NULL);
+          history_free_messages(msg);
+          return 0;
+        }
       }
 
       /* Redact message: strip content but keep entry for context */
@@ -293,18 +354,21 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     /* No local history — try federated lookup via CH Q X.
      * Storage servers will return the message metadata so we can
      * validate authorization before propagating the REDACT. */
-    if (start_redact_fed_query(sptr, chptr, target, msgid, reason,
-                               is_chanop, is_oper) == 0) {
+    int fq = start_redact_fed_query(sptr, chptr, target, msgid, reason,
+                                    is_chanop, is_oper);
+    char fail_ctx[BUFSIZE];
+
+    if (fq == 0) {
       /* Federation query started — completion callback handles the rest */
       return 0;
     }
-    /* Federation not available or failed to start */
-    {
-      char fail_ctx[BUFSIZE];
-      ircd_snprintf(0, fail_ctx, sizeof(fail_ctx), "%s %s", target, msgid);
+    ircd_snprintf(0, fail_ctx, sizeof(fail_ctx), "%s %s", target, msgid);
+    if (fq == -2)   /* too many lookups in flight */
+      send_fail(sptr, "REDACT", "TEMPORARILY_UNAVAILABLE", fail_ctx,
+                "Too many redactions in progress, try again shortly");
+    else            /* federation not available */
       send_fail(sptr, "REDACT", "UNKNOWN_MSGID", fail_ctx,
                 "Message history is not available on this server");
-    }
     return 0;
   }
 
@@ -352,15 +416,8 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       }
     }
 
-    /* Set msgid for live channel broadcast */
-    if (feature_bool(FEAT_MSGID))
-      sendcmdto_set_client_event(redact_msgid, time_ms);
-
-    /* Propagate to channel members with capability */
-    propagate_redact_to_channel(sptr, chptr, target, msgid, reason);
-
-    /* Clear msgid override so it doesn't leak into the next tagged send */
-    sendcmdto_set_client_msgid(NULL);
+    /* Show it to the channel's members under the event's msgid and time */
+    redact_announce_local(sptr, chptr, msgid, redact_msgid, time_ms, reason);
 
     /* Set S2S tags for server relay */
     sendcmdto_set_s2s_tags(time_ms, redact_msgid);
@@ -374,48 +431,111 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   return 0;
 }
 
-/** ms_redact - Handle REDACT command from server.
- *
- * parv[0] = sender prefix (numeric)
- * parv[1] = target (channel or nick)
- * parv[2] = message ID
- * parv[3] = reason (optional)
- *
- * @param[in] cptr Client that sent us the message.
- * @param[in] sptr Original source of message.
- * @param[in] parc Number of arguments.
- * @param[in] parv Argument vector.
- * @return CPTR_KILLED if client was squit, else 0.
+/** Judge one redaction against this server's store (rdx_row_decide): is
+ * the message here, and does a REDACT row annotate it already?  Every
+ * REDACT row that reaches this store from elsewhere is judged here: a
+ * peer's live REDACT and a catch-up row (redact_apply_row), and a
+ * write-forwarded one (process_write_forward, m_chathistory.c).
+ * @param[in] target Channel name (store keys fold; the canonical spelling).
+ * @param[in] msgid The redacted message.
+ * @return An enum rdx_row value (redact_index.h).
  */
-/* Apply a channel redaction that reached us from elsewhere (P10 REDACT, or
- * the redaction catch-up replay): placeholder the row, store ONE REDACT
- * context row under the origin's redact_msgid/time (one-time-per-message),
- * fan out to local members with the capability.  Idempotent: a repeat (two
- * servers or two users redacting the same message, or the catch-up query
- * replaying one we already applied) is still shown locally but stores no
- * second row.  @a sender_str / @a account_str name the stored redacter
- * explicitly (catch-up); NULL derives them from @a src. */
-void redact_apply_row(struct Client *src, const char *target,
-                      const char *msgid, const char *redact_msgid,
-                      uint64_t time_ms, const char *reason,
-                      const char *sender_str, const char *account_str)
+int redact_row_judge(const char *target, const char *msgid)
 {
-  struct Channel *chptr;
+  struct HistoryMessage *m = NULL;
+  int rc, redacted = 0;
 
-  if (!IsChannelName(target) || !(chptr = FindChannel(target)))
-    return;
+  /* A row of the channel's previous incarnation is hidden from history
+   * and refused to a local REDACT (m_redact): from elsewhere it is no
+   * message of this channel either, so an orphan, not one to apply. */
+  rc = history_lookup_live_message(target, msgid, &m);
+  if (m)
+    history_free_messages(m);
+  /* A REDACT row annotates the message through the reply index whether or
+   * not the message is here: a tombstone counts as applied. */
+  if (rc >= 0)
+    redacted = history_message_is_redacted(target, msgid);
+  return rdx_row_decide(rc, redacted);
+}
+
+/** Apply a channel redaction that reached this server from elsewhere: a
+ * peer's live REDACT (ms_redact, through redact_apply_remote) or a row of
+ * the redaction catch-up (complete_redact_catchup, m_chathistory.c).
+ *
+ * The REDACT row is stored once, under the origin's redact_msgid and time
+ * (one event, one msgid, one time), unless a REDACT row annotates the
+ * message already (rdx_row_decide, redact_index.h):
+ * - a message this store holds: the row annotates it (APPLY);
+ * - a message this store does not hold (it never reached it, or the trim
+ *   evicted it), an orphan: the row is kept as a TOMBSTONE (user decision
+ *   2026-11-08), never in a +P channel -- see below;
+ * - a repeat (two servers or two users redacting the same message, or a
+ *   catch-up re-reading one already applied or tombstoned) stores no
+ *   second row;
+ * - a store that cannot be read stores nothing (RETRY).
+ * The trim owns deletes; nothing here deletes.
+ *
+ * Who sees it: a live REDACT is shown to the channel's local members
+ * whatever the store decided (@a show_always): live delivery is not the
+ * store's business, and a member may hold the message from a federated
+ * page this store never saw.  A catch-up row is shown only when it was
+ * applied: a member here saw no orphan's message, and saw an applied
+ * redaction already.
+ * @param[in] src Who redacted (a remote client, or &me for a catch-up row).
+ * @param[in] chptr Channel (its canonical name is the store key).
+ * @param[in] msgid The redacted message.
+ * @param[in] redact_msgid The REDACT event's msgid.
+ * @param[in] time_ms The REDACT event's time (epoch ms).
+ * @param[in] reason Reason (may be NULL).
+ * @param[in] sender_str Stored redacter (catch-up); NULL derives it from @a src.
+ * @param[in] account_str Stored redacter's account (catch-up); NULL derives it from @a src.
+ * @param[in] show_always Nonzero: show it even when nothing was stored.
+ * @return The store's decision, an enum rdx_row value (redact_index.h);
+ *   RDX_ROW_SKIP_ORPHAN, storing nothing, when this server has no store.
+ */
+int redact_apply_row(struct Client *src, struct Channel *chptr,
+                     const char *msgid, const char *redact_msgid,
+                     uint64_t time_ms, const char *reason,
+                     const char *sender_str, const char *account_str,
+                     int show_always)
+{
   /* Store keys are the canonical spelling (see m_redact). */
-  target = chptr->chname;
-  /* Redact message: strip content but keep entry for context */
-  if (history_is_available())
-    history_redact_message(target, msgid);
+  const char *target = chptr->chname;
+  enum rdx_row d = RDX_ROW_SKIP_ORPHAN;
+  int store = 0;
 
-  if (history_is_available()
-      && history_message_is_redacted(target, msgid) != 1) {
+  if (history_is_available()) {
+    d = (enum rdx_row)redact_row_judge(target, msgid);
+    /* An orphan's REDACT row is a TOMBSTONE: it annotates, through the
+     * reply index, a message this store does not hold, so the message
+     * stays hidden if it is stored here later.  That can happen: a
+     * write-forward (CH W/WB) from a server with no store can arrive after
+     * a REDACT of its message -- a leaf without a store forwards a message
+     * it relayed back to its uplink, and a REDACT through that uplink can
+     * get there first -- and a future backfill, import or replay would
+     * store rows late too.  Sending the write-forward ahead of the
+     * message's own relay (forward_channel_history, ircd_relay.c) narrows
+     * the window on the sender's own link; it is a best effort, not an
+     * invariant, so the tombstone is what keeps the message redacted.  A
+     * tombstone also serves the catch-up index: a peer that holds the
+     * message applies it from here.  No tombstone in a +P channel: no new
+     * rows are stored there.  An APPLY is stored even in +P: it redacts a
+     * row stored before +P was set, which would otherwise stay visible
+     * (m_redact's own found path does the same). */
+    store = d == RDX_ROW_APPLY
+            || (d == RDX_ROW_SKIP_ORPHAN
+                && !(chptr->mode.exmode & EXMODE_NOSTORAGE));
+  }
+
+  if (store) {
     char timestamp[32];
     char sender[HISTORY_SENDER_LEN];
     char redact_content[512];
     char owner[HTC_OWNER_MAX];
+
+    /* Redact message: strip content but keep entry for context */
+    if (d == RDX_ROW_APPLY)
+      history_redact_message(target, msgid);
 
     ircd_snprintf(0, timestamp, sizeof(timestamp), "%llu.%03llu",
                   (unsigned long long)(time_ms / 1000),
@@ -453,24 +573,43 @@ void redact_apply_row(struct Client *src, const char *target,
                           HISTORY_REDACT, redact_content, NULL, owner);
   }
 
-  /* Set msgid for live channel broadcast */
-  if (feature_bool(FEAT_MSGID))
-    sendcmdto_set_client_event(redact_msgid, time_ms);
-
-  /* Propagate to channel members with capability */
-  propagate_redact_to_channel(src, chptr, target, msgid, reason);
-
-  /* Clear msgid override so it doesn't leak into the next tagged send */
-  sendcmdto_set_client_msgid(NULL);
+  /* Show it to the channel's members under the event's msgid and time */
+  if (show_always || d == RDX_ROW_APPLY)
+    redact_announce_local(src, chptr, msgid, redact_msgid, time_ms, reason);
+  return (int)d;
 }
 
+/** A peer's live REDACT (ms_redact): stored beside the message when this
+ * store holds it, else as a tombstone (redact_apply_row); always shown to
+ * the local members. */
 void redact_apply_remote(struct Client *src, const char *target,
                          const char *msgid, const char *redact_msgid,
                          uint64_t time_ms, const char *reason)
 {
-  redact_apply_row(src, target, msgid, redact_msgid, time_ms, reason, NULL, NULL);
+  struct Channel *chptr;
+
+  if (!IsChannelName(target) || !(chptr = FindChannel(target)))
+    return;
+  if (redact_apply_row(src, chptr, msgid, redact_msgid, time_ms, reason,
+                       NULL, NULL, 1) == RDX_ROW_RETRY)
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "REDACT %s %s from %s: the store could not be read; no REDACT row stored",
+              chptr->chname, msgid, cli_name(src));
 }
 
+/** ms_redact - Handle REDACT command from server.
+ *
+ * parv[0] = sender prefix (numeric)
+ * parv[1] = target (channel or nick)
+ * parv[2] = message ID
+ * parv[3] = reason (optional)
+ *
+ * @param[in] cptr Client that sent us the message.
+ * @param[in] sptr Original source of message.
+ * @param[in] parc Number of arguments.
+ * @param[in] parv Argument vector.
+ * @return CPTR_KILLED if client was squit, else 0.
+ */
 int ms_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   const char *target;

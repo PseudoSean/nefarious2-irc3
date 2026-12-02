@@ -19,6 +19,7 @@
 
 struct Channel;
 struct Client;
+struct Membership;
 struct DBuf;
 struct MsgBuf;
 
@@ -58,6 +59,15 @@ extern void client_reconcile_sendq(struct Client *to);
  * WITHOUT A PREFIX!
  */
 extern void sendrawto_one(struct Client *to, const char *pattern, ...);
+/* The same line (its own prefix), with the tags the recipient's
+ * capabilities call for and no more (@label or the labeled-response @batch
+ * of an answer, @time under server-time) in front of it; a client with no
+ * tag capability gets exactly what sendrawto_one() sends. */
+extern void sendrawto_one_tags(struct Client *to, const char *pattern, ...);
+/* A raw line (own prefix, no tags) that is part of the answer to the line
+ * a local client is sending: tagged with the batch open on that answer,
+ * else with the pending label, else bare. */
+extern void sendrawto_one_answer(struct Client *to, const char *pattern, ...);
 
 /** Send a BATCH command to a client if it has CAP_BATCH.
  * Checks per-connection caps (CapOwnHas) to decide delivery.
@@ -80,6 +90,8 @@ extern void sendcmdto_set_client_msgid(const char *msgid);
 extern void sendcmdto_set_extra_withcap(int cap);
 /* Override server-time for client-side tag formatting (caller must clear after use) */
 extern void sendcmdto_set_client_time(const char *timestr);
+/** The @time override sendcmdto_set_client_time() set, or "". */
+extern const char *sendcmdto_get_client_time(void);
 /** Arm the client msgid AND the event's time (epoch ms) for the
  * client-facing @time tag; cleared by sendcmdto_set_client_msgid(NULL). */
 extern void sendcmdto_set_client_event(const char *msgid, uint64_t event_ms);
@@ -99,6 +111,17 @@ extern void sendcmdto_set_s2s_held(char mark);
  * sendcmdto_one_tags_with_client() toward a tag-carrying link (audit 0.1).
  * Consumed or cleared by that call. */
 extern void sendcmdto_set_s2s_ml(char flag, const char *batch_ref);
+/* Arm the multiline fallback mark ,F<msgid> for the next
+ * sendcmdto_one_tags_with_client() toward a tag-carrying link: the line
+ * renders multiline message <msgid>.  Consumed or cleared by that call. */
+extern void sendcmdto_set_s2s_fallback(const char *msgid);
+/* Arm a status message (#226) for the next
+ * sendcmdto_channel_butone_with_client_tags() of a wall command: local
+ * members get it as "PRIVMSG|NOTICE <status><chan> :<text>", 'S' links
+ * as a P/O line marked ,P<status>, other IRCv3-aware links as the wall
+ * line (marked ,P for a PRIVMSG), legacy links as the bare wall line.
+ * NULL or "" disarms. */
+extern void sendcmdto_set_statusmsg(const char *text, int notice);
 /* Whether a send toward this link carries the S2S compact tag region
  * (server link or &me, IRCv3-aware, P10_MESSAGE_TAGS on). */
 extern int send_s2s_tags_on(struct Client *to);
@@ -150,6 +173,22 @@ extern void sendcmdto_one(struct Client *from, const char *cmd,
 extern void sendcmdto_one_tags(struct Client *from, const char *cmd,
 			  const char *tok, struct Client *to,
 			  const char *pattern, ...);
+/* One event's line to a single local client, tagged as a channel fan-out
+ * tags it (the armed msgid and @time, @account, ...): never the
+ * recipient's open batch or a stale label.  @a respond: the line answers
+ * the recipient's own command (its echo), so it carries that command's
+ * pending @label, or its labeled batch. */
+extern void sendcmdto_one_event(struct Client *from, const char *cmd,
+                                const char *tok, struct Client *to, int respond,
+                                const char *pattern, ...);
+/* A message delivered to a local client that is not the answer to its own
+ * command (one it sent itself, or its own bouncer session): tagged as
+ * sendcmdto_one_event() tags an event, led by @a client_tags under
+ * message-tags; never the recipient's @label or open batch. */
+extern void sendcmdto_one_delivery(struct Client *from, const char *cmd,
+                                   const char *tok, struct Client *to,
+                                   const char *client_tags,
+                                   const char *pattern, ...);
 
 /* Same as above, but also return the generated msgid and timestamp */
 extern void sendcmdto_one_tags_msgid(struct Client *from, const char *cmd,
@@ -224,12 +263,49 @@ extern void sendcmdto_one_tags_with_client(struct Client *from,
                                            const char *client_tags,
                                            const char *pattern, ...);
 
+/* A line toward a server link that carries @a client_tags for a stored
+ * row (W5 Task 2: a CH R line, a first CH B line, and their middle-hop
+ * relay): @A<time_ms><msgid>,C<client_tags> toward a link that takes S2S
+ * tags (send_s2s_tags_on), the plain line otherwise, or when there are no
+ * tags, or when @a msgid is not a 14-char compact msgid.  Call it with no
+ * S2S override armed: on the tagged path it overwrites the msgid/time
+ * overrides with the row's and the send clears cptr/msgid/time/ml (a ,S
+ * armed for another send would ride this line), and the plain path is
+ * sendcmdto_one, which emits whatever is armed.  It never arms the
+ * client-facing event time. */
+extern void sendcmdto_one_ctags(struct Client *from, const char *cmd,
+                                const char *tok, struct Client *to,
+                                uint64_t time_ms, const char *msgid,
+                                const char *client_tags,
+                                const char *pattern, ...);
+
+/* A bouncer session copy (BX E, the BX M start line, their forwards):
+ * as sendcmdto_one_ctags, but the @A<time><msgid> region goes with or
+ * without client tags, so the receiver reads the copy's time from the
+ * region -- through its check of a peer's clock -- and not from the
+ * msgid. */
+extern void sendcmdto_one_region(struct Client *from, const char *cmd,
+                                 const char *tok, struct Client *to,
+                                 uint64_t time_ms, const char *msgid,
+                                 const char *client_tags,
+                                 const char *pattern, ...);
+
 /* Send command to all channels user is on */
 extern void sendcmdto_common_channels_butone(struct Client *from,
 					     const char *cmd,
 					     const char *tok,
 					     struct Client *one,
 					     const char *pattern, ...);
+
+/* As sendcmdto_common_channels_butone(), but never to @a from's own bouncer
+ * devices on this server (aliases whose primary it is): the caller tells
+ * each of them itself, once, whether or not it shares a channel -- the
+ * nick change's device pass (set_nick_name()). */
+extern void sendcmdto_common_channels_but_devices(struct Client *from,
+                                                  const char *cmd,
+                                                  const char *tok,
+                                                  struct Client *one,
+                                                  const char *pattern, ...);
 
 /* Send command to the local members of every channel @a from is on, except
  * @a from and its own bouncer aliases: its devices share its nick, so a
@@ -240,6 +316,17 @@ extern void sendcmdto_common_channels_but_session(struct Client *from,
                                                   const char *tok,
                                                   const char *pattern, ...);
 
+/** sendcmdto_common_channels_capab_butone() with @a from as @a one, and
+ * none of @a from's own bouncer devices either: they share its nick, so a
+ * line that makes the nick look gone and back (the QUIT of a host change
+ * for clients without chghost) is not theirs to see. */
+extern void sendcmdto_common_channels_capab_but_session(struct Client *from,
+                                                        const char *cmd,
+                                                        const char *tok,
+                                                        int withcap,
+                                                        int skipcap,
+                                                        const char *pattern, ...);
+
 /* Send command to all channels user is on with or without a specified capability */
 extern void sendcmdto_common_channels_capab_butone(struct Client *from,
                                              const char *cmd,
@@ -249,6 +336,17 @@ extern void sendcmdto_common_channels_capab_butone(struct Client *from,
                                              int skipcap,
                                              const char *pattern, ...);
 
+/* The same to every local member of @a from's channels with @a withcap,
+ * and to @a from's own connections with it: @a from itself when it is
+ * ours, and each of its bouncer devices on this server, whether or not it
+ * shares a channel -- each connection once.  For a change the user is told
+ * of as well as its observers (account-notify: "including themselves"). */
+extern void sendcmdto_common_channels_capab_session(struct Client *from,
+                                                    const char *cmd,
+                                                    const char *tok,
+                                                    int withcap,
+                                                    const char *pattern, ...);
+
 /* Send command to all channel users on this server */
 extern void sendcmdto_channel_butserv_butone(struct Client *from,
 					     const char *cmd,
@@ -257,6 +355,21 @@ extern void sendcmdto_channel_butserv_butone(struct Client *from,
 					     struct Client *one,
                                              unsigned int skip,
 					     const char *pattern, ...);
+
+/* The same, for an event a client's own command caused: the copy to
+ * @a asker (that command's connection) carries its @label or
+ * labeled-response @batch. */
+extern void sendcmdto_channel_butserv_respond(struct Client *from,
+                                              const char *cmd,
+                                              const char *tok,
+                                              struct Channel *to,
+                                              struct Client *asker,
+                                              unsigned int skip,
+                                              const char *pattern, ...);
+
+/* labeled_batch_start() for a command whose target list names two or more
+ * different targets. */
+extern int labeled_batch_start_list(struct Client *sptr, const char *list);
 
 /* Send command to all channel users on this server with or without a specified capbility */
 extern void sendcmdto_channel_capab_butserv_butone(struct Client *from,
@@ -276,6 +389,17 @@ extern void sendcmdto_channel_client_tags(struct Client *from, const char *cmd,
 
 /* Send command to all servers interested in a channel */
 extern void sendcmdto_channel_servers_butone(struct Client *from,
+                                             const char *cmd,
+                                             const char *tok,
+                                             struct Channel *to,
+                                             struct Client *one,
+                                             unsigned int skip,
+                                             const char *pattern, ...);
+
+/* A fork-only channel line (TAGMSG) to every IRCv3-aware server link with
+ * a member of the channel behind it, once per link; built exactly as
+ * sendcmdto_serv_butone_v3() builds its lines (W5 Task 13). */
+extern void sendcmdto_channel_serv_butone_v3(struct Client *from,
                                              const char *cmd,
                                              const char *tok,
                                              struct Channel *to,
@@ -305,6 +429,14 @@ extern void sendcmdto_channel_butone_with_client_tags(struct Client *from,
 #define SKIP_NONHOPS	0x10	/**< skip users that aren't halfopped (includes
                                    chanops) */
 #define SKIP_CHGHOST	0x20	/**< skip users that have chghost capability */
+#define SKIP_SESSION	0x40	/**< skip @a one's own bouncer devices: they
+                                   share its nick */
+
+/* Whether a channel message from a user skips this member (zombie, \a skip
+ * flags, SILENCE on channel messages): the filter of the channel relay's
+ * sendcmdto_channel_butone*, shared with multiline delivery (m_batch.c). */
+extern int channel_member_skipped(struct Client *from, struct Membership *member,
+                                  unsigned int skip);
 
 /* Send command to all users having a particular flag set */
 extern void sendwallto_group_butone(struct Client *from, int type, 
@@ -350,13 +482,53 @@ extern void sendto_mode_butone(struct Client *one, struct Client *from, const ch
 extern void vsendto_mode_butone(struct Client *one, struct Client *from, const char *mode,
                            const char *pattern, va_list vl);
 
-/* Start a batch for a client (labeled-response integration) */
-extern void send_batch_start(struct Client *to, const char *type);
+/* A batch reference for a client (letters, digits and hyphen only, as the
+ * batch spec requires): the numeric's value and the receiving connection's
+ * sequence (con_batch_seq), in hex.  BATCH_REF_SIZE holds any of them. */
+#define BATCH_REF_SIZE 24
+extern char *batch_ref_make(char *buf, size_t buflen, const char *server_yxx,
+                            const char *client_yxx, unsigned int seq);
 
-/* End a batch for a client */
+/* Batches on a client connection, nested (send.c: the nesting model).
+ * Open one inside the innermost open batch; 1 if a BATCH + line went out.
+ * Every call is paired with send_batch_end(). */
+extern int send_batch_start(struct Client *to, const char *type);
+
+/* End the innermost open batch (BATCH - tagged with its parent). */
 extern void send_batch_end(struct Client *to);
 
-/* Check if a client has an active batch */
+/* Write one BATCH +/- line of a client batch (sign '+' or '-'), tagged
+ * @batch=<parent> when nested, with @a label / @a extra tags if given. */
+extern void send_batch_marker(struct Client *to, char sign, const char *id,
+                              const char *parent, const char *type,
+                              const char *label, const char *extra);
+
+/* End every batch the current line left open, innermost first. */
+extern void batch_end_line(struct Client *to);
+
+/* End every open batch innermost first; BATCH - lines only while @a wire. */
+extern void batch_end_all(struct Client *to, int wire);
+
+/* An asynchronous owner (LIST) takes the innermost, top-level batch off
+ * the stack when its line is done, puts it back while it sends into it,
+ * and takes it off again (or ends it with send_batch_end()). */
+extern void batch_detach(struct Client *to, char *id, size_t idlen);
+extern void batch_resume(struct Client *to, const char *id);
+extern void batch_suspend(struct Client *to);
+
+/* Set aside / put back every open batch (an asynchronous answer). */
+struct BatchSave;
+extern void batch_save(struct Client *to, struct BatchSave *save);
+extern void batch_restore(struct Client *to, const struct BatchSave *save);
+
+struct CapSet;
+/** A CAP change from @a before to @a after: undo what labeled-response,
+ * draft/multiline and an open batch leave on @a cptr when they go inert
+ * (send.c).  Called before the CAP ACK. */
+extern void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
+                                const struct CapSet *after);
+
+/* Check if a client has a batch open on its current answer */
 extern int has_active_batch(struct Client *cptr);
 
 /* S2S batch functions for netjoin/netsplit coordination */
@@ -377,6 +549,12 @@ extern const char *get_active_network_batch(void);
 
 /* Generate unique message ID for IRCv3 message-ids */
 extern char *generate_msgid(char *buf, size_t buflen);
+/** The msgid the next generate_msgid() will return, minted now: for a
+ * caller that must name an event before the event's own code mints its
+ * id (a delayed-join reveal's JOIN is named after the event that shows
+ * it).  Asked twice before that event, it answers the same id.  An id no
+ * event took is dropped at the end of the line. */
+extern const char *generate_msgid_ahead(void);
 /* Format S2S compact tags (time + msgid) for inter-server messages */
 extern char *format_s2s_tags(char *buf, size_t buflen, struct Client *cptr,
                              char *msgid_out, size_t msgid_out_len);
@@ -408,6 +586,16 @@ extern void send_labeled_ack(struct Client *to);
  * Returns 1 if batch was started, 0 otherwise.
  */
 extern int labeled_batch_start(struct Client *sptr);
+
+/* A labeled-response batch for an answer not countable before it is sent
+ * (PRIVMSG/NOTICE to several targets): no BATCH + line until a second
+ * message needs it; one message carries the label itself, none is ACKed.
+ * Ended like labeled_batch_start()'s.  1 if opened. */
+extern int labeled_batch_defer(struct Client *sptr);
+
+/* Free a connection's held deferred-batch lines (list.c). */
+struct Connection;
+extern void batch_hold_free(struct Connection *con);
 
 /* End a labeled-response batch started by labeled_batch_start(). */
 extern void labeled_batch_end(struct Client *sptr);

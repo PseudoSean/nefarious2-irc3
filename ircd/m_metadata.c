@@ -220,6 +220,13 @@ static int md_sender_owns_client(struct Client *sptr, struct Client *target_clie
 void metadata_notify_subscribers(const char *target, const char *key,
                                  const char *value, int visibility)
 {
+  metadata_notify_subscribers_butone(target, key, value, visibility, NULL);
+}
+
+void metadata_notify_subscribers_butone(const char *target, const char *key,
+                                        const char *value, int visibility,
+                                        struct Client *butone)
+{
   struct Client *acptr;
   struct Client *target_cli = NULL;
   struct Channel *target_chptr = NULL;
@@ -255,9 +262,9 @@ void metadata_notify_subscribers(const char *target, const char *key,
   for (fd = HighestFd; fd >= 0; --fd) {
     if (!(acptr = LocalClientArray[fd]))
       continue;
-    if (!IsUser(acptr))
+    if (acptr == butone || !IsUser(acptr))
       continue;
-    if (!CapActive(acptr, CAP_DRAFT_METADATA2))
+    if (!MetadataAware(acptr))
       continue;
 
     /* Check if subscribed to this key */
@@ -293,14 +300,21 @@ void metadata_notify_subscribers(const char *target, const char *key,
         continue;
     }
 
-    /* Send notification: METADATA <target> <key> <visibility> [:<value>] */
+    /* Send notification: METADATA <target> <key> <visibility> [:<value>].
+     * The spec's Visibility: "an asterisk (*) for keys visible to
+     * everyone, or an implementation-defined value which describes the
+     * key's visibility status" -- "private" here, as RPL_KEYVALUE and the
+     * registration burst say it (get_visibility_str()). */
     if (value && *value) {
-      sendrawto_one(acptr, ":%s METADATA %s %s * :%s",
-                    cli_name(&me), target, key, value);
+      sendrawto_one(acptr, ":%s METADATA %s %s %s :%s",
+                    cli_name(&me), target, key,
+                    visibility == METADATA_VIS_PRIVATE ? "private" : "*",
+                    value);
     } else {
       /* Unset: no value parameter */
-      sendrawto_one(acptr, ":%s METADATA %s %s *",
-                    cli_name(&me), target, key);
+      sendrawto_one(acptr, ":%s METADATA %s %s %s",
+                    cli_name(&me), target, key,
+                    visibility == METADATA_VIS_PRIVATE ? "private" : "*");
     }
   }
 }
@@ -316,7 +330,7 @@ void metadata_send_join_notifications(struct Client *joiner, struct Channel *chp
   struct Membership *member;
   struct MetadataEntry *entry;
 
-  if (!MyUser(joiner) || !CapActive(joiner, CAP_DRAFT_METADATA2))
+  if (!MyUser(joiner) || !MetadataAware(joiner))
     return;
 
   /* Send subscribed user metadata for each existing channel member */
@@ -451,23 +465,10 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
                 "No such channel");
       return 0;
     }
-    /* For offline users, check if account has any metadata in LMDB */
-    if (metadata_lmdb_is_available()) {
-      struct MetadataEntry *entries = metadata_account_list(target);
-      if (entries) {
-        /* Account has LMDB data — valid offline target, proceed */
-        struct MetadataEntry *e = entries;
-        while (e) {
-          struct MetadataEntry *n = e->next;
-          metadata_free_entry(e);
-          e = n;
-        }
-      } else {
-        send_fail(sptr, "METADATA", "INVALID_TARGET", target,
-                  "No such target");
-        return 0;
-      }
-    } else {
+    /* For offline users, check if the account has any metadata in the
+     * store: a row metadata_account_list() would return, found by one
+     * seek (it used to list and decode them all, then free them). */
+    if (!metadata_lmdb_is_available() || !metadata_account_has_rows(target)) {
       send_fail(sptr, "METADATA", "INVALID_TARGET", target,
                 "No such target");
       return 0;
@@ -618,19 +619,13 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
           if (*val) {
             send_keyvalue(sptr, target, key, val, vis_str);
             found = 1;
-
-            /* Load into channel's in-memory metadata (if channel exists) —
-             * cache-fill only.  metadata_set_channel is now the +R persist
-             * chokepoint (B1): calling it here would re-persist and
-             * doc-mint a value this read merely fetched from the TTL
-             * cache.  metadata_channel_memory_put is the memory-only
-             * counterpart — reads never write (Global Constraints) —
-             * mirroring metadata_memory_put's use in the user GET-fallback
-             * above; vis comes from the decoded out-param above, not a
-             * local "P:" parse. */
-            if (target_channel) {
-              metadata_channel_memory_put(target_channel, key, val, vis);
-            }
+            /* Answered from the store only: nothing goes into the
+             * channel's memory.  A +R channel's memory already holds its
+             * stored rows (metadata_channel_load() at +R), so a row found
+             * here is one the live channel does not hold (from before it
+             * last emptied and came back unregistered); copied into
+             * memory without its stamp, the next burst would have sent it
+             * as the channel's own (metadata audit 2026-11-23 item 1). */
           }
         }
       }
@@ -652,13 +647,35 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
   return 0;
 }
 
+/** See include/capab.h.  max-keys is "the maximum number of keys a client
+ * is allowed to set on its own nickname": the cap and the keys outside it
+ * a client may set on itself (metadata_max_keys_total()).  Channels have
+ * no advertised limit. */
+void feature_notify_metadata_capvalue(void)
+{
+  char val[128];
+  int subs = feature_int(FEAT_METADATA_MAX_SUBS);
+  int bytes = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
+
+  ircd_snprintf(0, val, sizeof(val),
+                "before-connect,max-subs=%d,max-keys=%d,max-value-bytes=%d",
+                subs < 0 ? 0 : subs, metadata_max_keys_total(),
+                bytes < 0 ? 0 : bytes);
+  cap_set_value(CAP_DRAFT_METADATA2, val);
+  if (feature_bool(FEAT_CAP_draft_metadata_2))
+    send_cap_notify("draft/metadata-2", 1, val);
+}
+
 /* Result codes for metadata_check_limits(). */
 enum {
   METADATA_LIMIT_OK    = 0,
   METADATA_LIMIT_UTF8  = -1,   /* value is not valid UTF-8 */
   METADATA_LIMIT_VALUE = -2,   /* value longer than FEAT_METADATA_MAX_VALUE_BYTES */
-  METADATA_LIMIT_KEYS  = -3    /* new key would exceed FEAT_METADATA_MAX_KEYS */
+  METADATA_LIMIT_KEYS  = -3,   /* new key would exceed FEAT_METADATA_MAX_KEYS */
+  METADATA_CEILING_VALUE = -4, /* received value over what a row can hold */
+  METADATA_CEILING_KEYS  = -5  /* received new key past the key ceiling */
 };
+
 
 /* Validate a metadata write against the configured limits.  Returns
  * METADATA_LIMIT_OK if allowed, else the code of the failed check.
@@ -691,6 +708,10 @@ static int metadata_check_limits(struct Client *target_client,
   if (strlen(value) > (size_t)max_value_bytes)
     return METADATA_LIMIT_VALUE;
 
+  /* Mode-synced, registry and server-managed keys stand outside the cap
+   * (metadata_key_counts()). */
+  if (!metadata_key_counts(key, is_channel))
+    return METADATA_LIMIT_OK;
   if (is_channel) {
     if (target_channel && !metadata_get_channel(target_channel, key)
         && metadata_count_channel(target_channel) >= max_keys)
@@ -703,12 +724,54 @@ static int metadata_check_limits(struct Client *target_client,
   return METADATA_LIMIT_OK;
 }
 
+/** The check for a row a peer sends: the writing server applied its own
+ * limits (metadata_key_ceiling() says why this server does not apply its
+ * own again).  Left: a value must be UTF-8 and fit our value buffer
+ * (METADATA_VALUE_LEN, 1023 bytes: our buffer size, not a spec limit; a
+ * compliant writer never comes near it, its 761 line-fit rule holding a
+ * value to a few hundred bytes), and a new key
+ * that counts toward the cap must leave the target under the ceiling.
+ * One of @a target_client, @a target_channel (with @a is_channel) or
+ * @a account_name (a stored account's rows) names the target. */
+static int metadata_check_received(struct Client *target_client,
+                                   struct Channel *target_channel,
+                                   int is_channel, const char *account_name,
+                                   const char *key, const char *value)
+{
+  int ceiling = metadata_key_ceiling();
+
+  if (!value || metadata_key_is_server_managed(key))
+    return METADATA_LIMIT_OK;
+  if (!string_is_valid_utf8(value))
+    return METADATA_LIMIT_UTF8;
+  if (strlen(value) >= METADATA_VALUE_LEN)
+    return METADATA_CEILING_VALUE;
+  if (!metadata_key_counts(key, is_channel))
+    return METADATA_LIMIT_OK;
+
+  if (is_channel) {
+    if (target_channel && !metadata_get_channel(target_channel, key)
+        && metadata_count_channel(target_channel) >= ceiling)
+      return METADATA_CEILING_KEYS;
+  } else if (target_client) {
+    if (!metadata_get_client(target_client, key)
+        && metadata_count_client(target_client) >= ceiling)
+      return METADATA_CEILING_KEYS;
+  } else if (account_name) {
+    char scratch[METADATA_VALUE_LEN];
+
+    if (metadata_account_get(account_name, key, scratch) != 0
+        && metadata_account_count_keys(account_name, ceiling) >= ceiling)
+      return METADATA_CEILING_KEYS;
+  }
+  return METADATA_LIMIT_OK;
+}
+
 /** Check metadata_check_limits() (UTF-8 + length) plus @a account_name's
  * persisted key count against FEAT_METADATA_MAX_KEYS, for a write that
  * has no live local Client to check the key budget against directly --
- * the offline-account oper write (this file's "*account" SET branch)
- * and the inbound W4 stamped-account row (ms_metadata_stamped) both
- * need this.  Updates to an existing key are always allowed at cap,
+ * the offline-account oper write (this file's "*account" SET branch).
+ * A peer's row is checked by metadata_check_received() instead.  Updates to an existing key are always allowed at cap,
  * same as the live-Client path metadata_check_limits() already
  * implements via metadata_count_client(). */
 static int metadata_check_account_limits(const char *account_name,
@@ -716,14 +779,14 @@ static int metadata_check_account_limits(const char *account_name,
 {
   int limit_rc = metadata_check_limits(NULL, NULL, 0, key, value);
 
-  if (limit_rc == METADATA_LIMIT_OK && !metadata_key_is_server_managed(key)) {
+  if (limit_rc == METADATA_LIMIT_OK && metadata_key_counts(key, 0)) {
     char scratch[METADATA_VALUE_LEN];
     int max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
 
     if (max_keys < 0)
       max_keys = 0;
     if (metadata_account_get(account_name, key, scratch) != 0
-        && metadata_account_count_keys(account_name) >= max_keys)
+        && metadata_account_count_keys(account_name, max_keys) >= max_keys)
       limit_rc = METADATA_LIMIT_KEYS;
   }
   return limit_rc;
@@ -748,9 +811,49 @@ static const char *metadata_limit_why(int limit_rc)
     ircd_snprintf(0, buf, sizeof(buf), "key count at METADATA_MAX_KEYS %d",
                   feature_int(FEAT_METADATA_MAX_KEYS));
     return buf;
+  case METADATA_CEILING_VALUE:
+    ircd_snprintf(0, buf, sizeof(buf), "value over %d bytes",
+                  METADATA_VALUE_LEN - 1);
+    return buf;
+  case METADATA_CEILING_KEYS:
+    ircd_snprintf(0, buf, sizeof(buf), "key count at the ceiling %d",
+                  metadata_key_ceiling());
+    return buf;
   default:
     return "over this server's METADATA limits";
   }
+}
+
+/** Does a value fit every line that will carry it to a client?  A value
+ * is shown, now and on every later GET, LIST, SYNC or subscription, as
+ *   ":" <server> " 761 " <viewer> " " <target> " " <key> " " <vis> " :" <value>
+ * (RPL_KEYVALUE; the METADATA notification ":" <server> " METADATA "
+ * <target> " " <key> " * :" <value> is shorter), and everything after
+ * the tags must fit 510 bytes -- or the msgq backstop cuts the value, a
+ * structured one included, for whoever reads it.  The server, the
+ * viewer and a user target's nick are not known when the value is set
+ * (another server answers its own clients from its copy; anyone may
+ * GET it; the nick can change), so they are taken at their longest:
+ * HOSTLEN, NICKLEN and NICKLEN.  A channel's name and the key are
+ * known.  So FEAT_METADATA_MAX_VALUE_BYTES' 300 holds for a user's key
+ * of up to 63 bytes set public, and a private one or a channel with a
+ * long name gets less: 300 is true by construction only where it fits.
+ * @return 1 if the value fits, 0 if it is to be refused (VALUE_INVALID). */
+static int metadata_value_fits_line(int is_channel, const char *target,
+                                    const char *key, const char *value,
+                                    int visibility)
+{
+  size_t tlen = strlen(target);
+  size_t vis = (visibility == METADATA_VIS_PRIVATE) ? strlen("private") : 1;
+  size_t line;
+
+  if (!value)
+    return 1;  /* a delete carries no value */
+  if (!is_channel && tlen < NICKLEN)
+    tlen = NICKLEN;
+  line = ircd_keyvalue_line_len(HOSTLEN, NICKLEN, tlen, strlen(key), vis,
+                                strlen(value));
+  return line <= BUFSIZE - 2;
 }
 
 /** Handle SET subcommand.
@@ -774,6 +877,7 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
   struct Client *target_client = NULL;
   struct Channel *target_channel = NULL;
   int rc;
+  struct md_version written;   /* a channel write's row, for the wire */
 
   if (parc < 4) {
     send_fail(sptr, "METADATA", "INVALID_PARAMS", NULL,
@@ -880,6 +984,10 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
           send_fail(sptr, "METADATA", "LIMIT_REACHED", key, "Maximum number of metadata keys reached");
           return 0;
         }
+        if (!metadata_value_fits_line(0, target, key, value, visibility)) {
+          send_fail(sptr, "METADATA", "VALUE_INVALID", NULL, "value is too long");
+          return 0;
+        }
       }
 
       if (metadata_account_write(sptr, account_name, key, value, visibility) < 0) {
@@ -933,13 +1041,27 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
     send_fail(sptr, "METADATA", "LIMIT_REACHED", key, "Maximum number of metadata keys reached");
     return 0;
   }
+  if (!metadata_value_fits_line(is_channel,
+                                is_channel ? target_channel->chname : target,
+                                key, value, visibility)) {
+    send_fail(sptr, "METADATA", "VALUE_INVALID", NULL, "value is too long");
+    return 0;
+  }
 
   /* A user's key: one write addressed by its account, else its session
    * (metadata_client_write: memory, store, subscribers and every fork
    * peer -- for an account, every client of it, here and there).  W4
    * Task 8: never by nick unless no session id crosses (tags off). */
   if (!is_channel) {
-    if (metadata_client_write(sptr, target_client, key, value, visibility) < 0) {
+    rc = metadata_client_write(sptr, target_client, key, value, visibility);
+    if (rc == -2) {
+      /* Before registration: more sets or deletes noted than the account
+       * could hold keys for (metadata_prereg_record()). */
+      send_fail(sptr, "METADATA", "LIMIT_REACHED", key,
+                "Maximum number of metadata keys reached");
+      return 0;
+    }
+    if (rc < 0) {
       send_fail(sptr, "METADATA", "INTERNAL_ERROR", key,
                 "Failed to set metadata");
       return 0;
@@ -949,8 +1071,20 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Perform the set/delete */
-  rc = metadata_set_channel(target_channel, key, value, visibility);
+  /* A delete is told as the row it replaces was visible (the account
+   * rule, md_notify_vis(); review 2026-11-24): a client's delete carries
+   * no visibility of its own. */
+  if (!value) {
+    struct md_version cur;
+    char curbuf[METADATA_VALUE_LEN];
+
+    if (metadata_channel_get_version(target_channel, key, &cur, curbuf,
+                                     sizeof(curbuf)) == 0 && !cur.tombstone)
+      visibility = cur.vis;
+  }
+
+  /* Perform the set/delete: stamped here, now (metadata_channel_write). */
+  rc = metadata_channel_write(target_channel, key, value, visibility, &written);
 
   if (rc < 0) {
     send_fail(sptr, "METADATA", "INTERNAL_ERROR", key,
@@ -968,16 +1102,10 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
    * session owner) -- see metadata_notify_subscribers. */
   metadata_notify_subscribers(target, key, value, visibility);
 
-  /* Propagate to other servers with visibility */
-  if (value) {
-    sendcmdto_serv_butone_v3(sptr, CMD_METADATA, NULL, "%s %s %s :%s",
-                          target, key,
-                          visibility == METADATA_VIS_PRIVATE ? "P" : "*",
-                          value);
-  } else {
-    sendcmdto_serv_butone_v3(sptr, CMD_METADATA, NULL, "%s %s",
-                          target, key);
-  }
+  /* Propagate to other servers: the stamped row (a delete is its
+   * tombstone), under the channel's own name. */
+  metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
+                                  key, &written);
 
   return 0;
 }
@@ -1059,16 +1187,15 @@ static void md_clear_key_free(struct md_clear_key *head)
   }
 }
 
-/** metadata_account_foreach_version callback for a user CLEAR's store
- * residue: every live row that is not draft/persistence/ and not an
- * internal key (md_key_replicable: last_present, a key the wire
- * validator refuses -- push-2 final fix wave, M-2). */
-static int md_clear_residue_cb(const char *key, const struct md_version *v, void *arg)
+/** metadata_account_clear_keys() callback for a user CLEAR's store
+ * residue: delete the row, stamped, everywhere (metadata_account_write). */
+struct md_clear_residue { struct Client *sptr; const char *account; };
+
+static void md_clear_residue_one(void *arg, const char *key, int vis)
 {
-  if (!v->tombstone && !metadata_key_is_server_managed(key)
-      && md_key_replicable(key))
-    md_clear_key_push((struct md_clear_key **)arg, key, v->vis);
-  return 0;
+  struct md_clear_residue *r = arg;
+
+  metadata_account_write(r->sptr, r->account, key, NULL, vis);
 }
 
 /** METADATA CLEAR on a user: delete each of its keys the way SET deletes
@@ -1106,18 +1233,52 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
     send_reply(sptr, RPL_KEYNOTSET, display_target, k->key);
   send_batch_end(sptr);
 
+  /* Before registration (owner, 2026-11-13: a CLEAR before registration
+   * clears it all, as the spec says CLEAR does).  The answer above names
+   * the keys the client has in memory -- all it may be told of: the keys
+   * it set, and for a client that already carries an account, what LIST
+   * would show it now; never the account's other keys, for which it may
+   * not be authenticated yet.  They leave its memory; the CLEAR itself is
+   * noted, stamped now (metadata_prereg_record_clear()), and voids every
+   * earlier note.  When registration ends logged in and metadata-aware,
+   * it deletes every live user key of the account, as a CLEAR right after
+   * login would, before the notes made after it apply; without a login,
+   * the client's own keys were all it meant. */
+  if (MyConnect(target_client) && !IsRegistered(target_client)) {
+    struct md_stamp st = metadata_stamp_now();
+
+    for (k = keys; k; k = k->next)
+      metadata_client_memory_set(target_client, k->key, NULL, k->vis);
+    md_clear_key_free(keys);
+    if (metadata_prereg_record_clear(target_client, &st) < 0)
+      send_fail(sptr, "METADATA", "INTERNAL_ERROR", display_target,
+                "Failed to clear metadata");
+    return;
+  }
+
+  /* The account's CLEAR floor, stamped before the deletes below (owner,
+   * 2026-11-13): a value written before this CLEAR that reaches this server
+   * later -- a pull answer, a burst, a relay from a server the deletes did
+   * not reach -- is taken as a tombstone at it (ms_metadata_stamped()). */
+  if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()) {
+    struct md_stamp tc = metadata_stamp_now();
+
+    metadata_account_floor_raise(cli_user(target_client)->account, &tc);
+  }
+
   for (k = keys; k; k = k->next)
     metadata_client_write(sptr, target_client, k->key, NULL, k->vis);
   md_clear_key_free(keys);
 
+  /* The account's other rows: every live user key in the store that no
+   * client here held in memory (metadata_account_clear_keys(), the set a
+   * before-connect CLEAR deletes at the merge too). */
   if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()) {
-    const char *account = cli_user(target_client)->account;
+    struct md_clear_residue r;
 
-    keys = NULL;
-    metadata_account_foreach_version(account, md_clear_residue_cb, &keys);
-    for (k = keys; k; k = k->next)
-      metadata_account_write(sptr, account, k->key, NULL, k->vis);
-    md_clear_key_free(keys);
+    r.sptr = sptr;
+    r.account = cli_user(target_client)->account;
+    metadata_account_clear_keys(r.account, md_clear_residue_one, &r);
   }
 }
 
@@ -1155,85 +1316,63 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
   }
 
   if (!is_channel) {
-    metadata_clear_user(sptr, (target[0] == '*' && !target[1])
+    /* "*" is the client's nick once it has one; before registration it
+     * stays "*" (an empty parameter would break every line it is in). */
+    metadata_clear_user(sptr, (target[0] == '*' && !target[1]
+                               && cli_name(target_client)[0])
                               ? cli_name(target_client) : target,
                         target_client);
     return 0;
   }
 
-  /* Channel target from here on (a user's CLEAR returned above).
-   * Broadcast a per-key unset for every key we are about to clear, BEFORE
-   * clearing (the clear frees the list we enumerate). CLEAR previously
-   * emitted NOTHING to other servers: the SET path broadcasts and populates
-   * the target's in-memory metadata on EVERY server, but no layer ever
-   * invalidated those remote copies, so remote nodes kept serving deleted
-   * values until the user quit (clocktest M8 finding, 2026-07-24). The
-   * value-less "MD <target> <key>" form is the existing unset wire format;
-   * ms_metadata applies it under the doc-mirror suspend guard and relays it
-   * onward. (A USER target's CLEAR is metadata_clear_user's, above.)
-   * For CHANNEL targets, metadata_set_channel(NULL) on each
-   * RELAY deletes that relay's own +R store row too (the +R persist leg,
-   * mint self-skipped under the suspend guard) — only the ORIGIN was left
-   * out: metadata_clear_channel() below is memory-only and is never routed
-   * through metadata_set_channel(), so the origin's own store rows leaked
-   * and no doc tombstone was ever minted. The doc still held the SETs, so
-   * reconcile_metadata_set_cb (doc-present + store-missing) re-healed the
-   * "cleared" values back into every store within ~30s — mesh-wide
-   * resurrection for any +R channel CLEAR. Closed below (Metadata P2 final
-   * review finding).
-   * Enumeration source is the in-memory list. Bounded by the key budget. */
+  /* Channel target from here on (a user's CLEAR returned above).  One
+   * stamp for the whole CLEAR (metadata audit 2026-11-23 item 1): each
+   * key the channel holds becomes a tombstone at it -- in memory, in a +R
+   * channel's store under that stamp, and on the wire, so every server
+   * converges on the deletes and a stale copy elsewhere cannot come back
+   * -- and the channel's CLEAR floor rises to it, so a key set elsewhere
+   * before the CLEAR goes when it reaches this server
+   * (metadata_channel_floor_converts()).  The requester gets a
+   * `metadata` batch with one RPL_KEYNOTSET per cleared key (#605). */
   {
-    struct MetadataEntry *entry = metadata_list_channel(target_channel);
-    for (; entry; entry = entry->next)
-      sendcmdto_serv_butone_v3(sptr, CMD_METADATA, NULL, "%s %s",
-                               target, entry->key);
-  }
+    struct MetadataEntry *entry;
+    struct md_stamp st = metadata_stamp_now();
+    struct clear_key { char key[METADATA_KEY_LEN]; int vis; } *keys;
+    int n = 0, i;
 
-  /* #605: the requester gets a `metadata` batch with one RPL_KEYNOTSET
-   * per cleared key (this used to send NOTHING -- the dangling
-   * "send empty keyvalue?" question below).  Enumerate BEFORE the wipe,
-   * same source as the S2S loop above. */
-  {
-    struct MetadataEntry *entry = metadata_list_channel(target_channel);
+    for (entry = metadata_list_channel(target_channel); entry; entry = entry->next)
+      n++;
+    keys = n ? (struct clear_key *)MyMalloc(sizeof(*keys) * n) : NULL;
+    n = 0;
+    if (keys)
+      for (entry = metadata_list_channel(target_channel); entry; entry = entry->next) {
+        ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
+        keys[n].vis = entry->visibility;
+        n++;
+      }
+
     send_batch_start(sptr, "metadata");
-    for (; entry; entry = entry->next)
-      send_reply(sptr, RPL_KEYNOTSET, target, entry->key);
+    for (i = 0; i < n; i++)
+      send_reply(sptr, RPL_KEYNOTSET, target, keys[i].key);
     send_batch_end(sptr);
-  }
 
-  {
-    metadata_clear_channel(target_channel);
+    for (i = 0; i < n; i++) {
+      struct md_version t;
+      int old_vis;
 
-    /* Close the resurrection gap the comment above describes: wipe the
-     * ORIGIN's own leaked "#chan\0*" store rows (metadata_account_clear —
-     * the same call channel.c's -R hook, mode_channel_registered_hook(),
-     * uses for the exact same wipe; on crdt-mesh it also mints the per-key
-     * doc tombstones there).
-     *
-     * This is scoped to THIS call site rather than folded into
-     * metadata_clear_channel() itself, deliberately: that function has a
-     * SECOND caller — metadata_free_channel() (metadata.c), reached from
-     * destruct_channel() on ordinary empty-channel GC (sub1_from_channel(),
-     * every node, whenever the channel's local membership independently
-     * drains to 0 — not a CLEAR, and not origin-gated). channel.c's own
-     * mode_channel_registered_hook() header already documents that exact
-     * call site as one that "MUST stay unhooked" from a store wipe: a +R
-     * channel going momentarily empty must not destroy its persisted
-     * metadata. Folding this into metadata_clear_channel() would have
-     * silently re-created that hazard (every node wiping a registered
-     * channel's permanent store the moment it emptied out) instead of
-     * fixing the narrower CLEAR-only bug.
-     *
-     * Minting only here is single-writer-correct: metadata_cmd_clear runs
-     * exclusively on the node that received the client's CLEAR — CLEAR has
-     * no wire form of its own (it degrades to the per-key MD unsets
-     * broadcast above, which every relay applies to its own store under
-     * its own suspend bracket, per the comment above) — so exactly one
-     * node ever mints these tombstones and every other node just
-     * LWW-converges to them. */
-    if ((target_channel->mode.mode & MODE_REGISTERED) &&
-        metadata_lmdb_is_available())
-      metadata_account_clear(target_channel->chname);
+      memset(&t, 0, sizeof(t));
+      t.st = st;
+      t.tombstone = 1;
+      if (metadata_channel_merge(target_channel, keys[i].key, &t, &old_vis) < 1)
+        continue;
+      metadata_notify_subscribers(target_channel->chname, keys[i].key, NULL,
+                                  keys[i].vis);
+      metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
+                                      keys[i].key, &t);
+    }
+    metadata_channel_floor_raise(target_channel, &st);
+    if (keys)
+      MyFree(keys);
   }
 
   return 0;
@@ -1410,14 +1549,19 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Start metadata batch */
-  send_batch_start(sptr, "metadata");
-
-  /* If no active batch (client doesn't support batch), send later */
-  if (!cli_batch_id(sptr)[0]) {
+  /* The reply is a metadata batch (its METADATA lines carry @batch=),
+   * decided on the client's batch capability, never on whatever
+   * cli_batch_id holds (an id left by an earlier unclosed batch would tag
+   * the lines and never be closed).  m_metadata() admits only a client
+   * that is metadata-aware, batch included (MetadataAware()), so this
+   * holds unless the batch feature is turned off. */
+  if (!feature_bool(FEAT_CAP_batch) || !CapActive(sptr, CAP_BATCH)) {
     send_reply(sptr, RPL_METADATASYNCLATER, target);
     return 0;
   }
+
+  /* Start metadata batch */
+  send_batch_start(sptr, "metadata");
 
   if (is_channel) {
     /* Sync channel metadata */
@@ -1491,8 +1635,19 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   const char *subcmd;
 
-  /* Must have draft/metadata-2 capability */
-  if (!CapActive(sptr, CAP_DRAFT_METADATA2)) {
+  /* A metadata-aware client (the cap and batch, MetadataAware()), or one
+   * still registering with the metadata capability: negotiation is not
+   * over, and batch is judged when it ends (MetadataAware()'s note).  Such
+   * a client may SET, SUB and UNSUB -- their replies (761, 770, 771) are
+   * not batches; GET, LIST, CLEAR, SUBS and SYNC answer with a batch,
+   * which does not exist before batch is negotiated, so they get what a
+   * client without the capability gets (421), as does everything once
+   * registered without batch. */
+  if (!MetadataAware(sptr)
+      && (IsRegistered(sptr) || !MetadataCapActive(sptr) || parc < 3
+          || EmptyString(parv[2])
+          || (ircd_strcmp(parv[2], "SET") && ircd_strcmp(parv[2], "SUB")
+              && ircd_strcmp(parv[2], "UNSUB")))) {
     return send_reply(sptr, ERR_UNKNOWNCOMMAND, "METADATA");
   }
 
@@ -1512,6 +1667,13 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   subcmd = parv[2];
+
+  /* labeled-response: one labeled answer, whatever the subcommand sends
+   * -- a typed metadata batch alone keeps the label on its BATCH + line;
+   * a batch and a FAIL (GET with an invalid key), or several lines (SUB,
+   * UNSUB with several keys), are one labeled batch; nothing is ACKed.
+   * The count is made as the lines go out (labeled_batch_defer()). */
+  labeled_batch_defer(sptr);
 
   if (ircd_strcmp(subcmd, "GET") == 0) {
     return metadata_cmd_get(sptr, parc, parv);
@@ -1616,10 +1778,12 @@ static int ms_metadata_session(struct Client *cptr, struct Client *sptr,
    * inspected -- already >= 2 matches, so this can never be "exactly
    * one" no matter how the unscanned remainder would have filtered. */
   if (total > (size_t)MD_SESSION_SCAN_MAX || qualified != 1) {
-    log_write(LS_SYSTEM, L_DEBUG, 0,
-              "ms_metadata: session target !%s/%s from %C matched %zu "
-              "client(s), %zu unauthenticated - dropped, not relayed",
-              sessid, key, sptr, total, qualified);
+    /* Nobody here: most often an id this server never learned (a server
+     * with P10_MESSAGE_TAGS FALSE between the client and here, or the
+     * setting changed without a relink -- every fork server must run the
+     * same value: doc/readme.features).  Several: clients sharing one id
+     * with no account.  Logged; opers told once per link per 600 s. */
+    mdsync_session_miss_notice(cptr, sptr, target, key, total, qualified);
     return 0;
   }
 
@@ -1641,16 +1805,17 @@ static int ms_metadata_session(struct Client *cptr, struct Client *sptr,
     return 0;
   }
 
-  /* Enforce the same limits every other write path obeys.  Task 5 (W4
-   * plan 1.8): on a violation, skip apply/notify and tell opers once
-   * per link (mdsync_limit_notice), but still relay unchanged -- the
-   * same rule every MD form now follows.  Only the origin guard above
-   * still drops without relaying; an over-limit check never does. */
+  /* The writing server applied its limits; here only the receive check
+   * (metadata_check_received(): UTF-8, a row's size, the key ceiling).
+   * On a violation, skip apply/notify and tell opers once per link
+   * (mdsync_limit_notice), but still relay unchanged -- the same rule
+   * every MD form follows.  Only the origin guard above still drops
+   * without relaying; a limit check never does. */
   {
     int limit_rc = METADATA_LIMIT_OK;
 
     if (value)
-      limit_rc = metadata_check_limits(only, NULL, 0, key, value);
+      limit_rc = metadata_check_received(only, NULL, 0, NULL, key, value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
@@ -1890,15 +2055,62 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   in.value = tombstone ? NULL : chunk->value;
   in.vlen = tombstone ? 0 : chunk->len;
 
-  /* Apply this server's full limits (value bytes + key count, via
-   * metadata_check_account_limits -- Task 5, W4 plan 1.8, extends what
-   * used to be a UTF-8/length-only first-hop flood stop here).  On a
-   * violation, skip merge/apply/store and tell opers once per link
-   * (mdsync_limit_notice), but still relay the incoming version onward
-   * through metadata_emit_versioned unchanged -- an over-limit check
-   * must never suppress the relay. */
+  /* The account's CLEAR floor (owner, 2026-11-13): a live row of a key a
+   * CLEAR deletes, older than the account's latest CLEAR, was written
+   * before it -- a value a server held that the CLEAR's deletes did not
+   * reach (a split, a pull answer or burst arriving after the CLEAR).  It
+   * is taken as a tombstone at the floor's stamp instead, and that
+   * tombstone goes to every link, the sender included; the live row is
+   * not relayed.  A tombstone is never converted, a row written after
+   * the CLEAR stands.  Nobody here is told unless this server held the
+   * key live (metadata_account_merge() 1). */
+  {
+    struct md_stamp floor;
+
+    if (metadata_floor_converts(account_name, wire_key, &in, &floor)) {
+      struct md_version t, old;
+      char oldbuf[METADATA_VALUE_LEN];
+      int old_rc = metadata_account_get_version(account_name, wire_key, &old,
+                                                oldbuf, sizeof(oldbuf));
+      int nvis;
+
+      t.st = floor;
+      t.tombstone = 1;
+      t.vis = vis;
+      t.value = NULL;
+      t.vlen = 0;
+      /* Announced as the row it replaces was visible (md_notify_vis()). */
+      nvis = md_notify_vis(old_rc == 0 ? &old : NULL, &t, vis);
+      merge_rc = metadata_account_merge(account_name, wire_key, &t);
+      if (merge_rc == 1 || merge_rc == 2) {
+        metadata_account_apply_memory_ex(account_name, wire_key, NULL, nvis,
+                                         NULL, NULL, merge_rc == 1);
+        metadata_emit_versioned(&me, NULL, NULL, account_name, wire_key, &t);
+      } else if (merge_rc == 0) {
+        /* This server already holds the key under a stamp no older than
+         * the floor (the CLEAR's own delete, or a later write): that row
+         * beats the sender's, so the sender gets it. */
+        struct md_version cur;
+        char valbuf[METADATA_VALUE_LEN];
+
+        if (metadata_account_get_version(account_name, wire_key, &cur, valbuf,
+                                         sizeof(valbuf)) == 0)
+          metadata_emit_versioned(&me, cptr, NULL, account_name, wire_key, &cur);
+      }
+      return 0;
+    }
+  }
+
+  /* Not this server's limits: the writing server's cap stands (owner,
+   * 2026-11-24; metadata_key_ceiling() says why), so only the receive
+   * check (UTF-8, a row's size, the key ceiling).  On a violation, skip
+   * merge/apply/store and tell opers once per link (mdsync_limit_notice),
+   * but still relay the incoming version onward through
+   * metadata_emit_versioned unchanged -- a limit check must never
+   * suppress the relay. */
   if (!tombstone) {
-    int limit_rc = metadata_check_account_limits(account_name, wire_key, chunk->value);
+    int limit_rc = metadata_check_received(NULL, NULL, 0, account_name,
+                                           wire_key, chunk->value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, wire_key, metadata_limit_why(limit_rc));
@@ -1907,13 +2119,165 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     }
   }
 
+  /* A tombstone carries no visibility ("D": md_flags_parse() leaves it
+   * public): its delete is announced as the row it replaces was visible --
+   * a private key's only to the account's own sessions (md_notify_vis()). */
+  if (tombstone) {
+    struct md_version old;
+    char oldbuf[METADATA_VALUE_LEN];
+
+    if (metadata_account_get_version(account_name, wire_key, &old, oldbuf,
+                                     sizeof(oldbuf)) == 0)
+      vis = md_notify_vis(&old, &in, vis);
+  }
+
   merge_rc = metadata_account_merge(account_name, wire_key, &in);
-  if (merge_rc != 1)
+  if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
-  metadata_account_apply_memory(account_name, wire_key,
-                                tombstone ? NULL : chunk->value, vis);
+  /* Taken.  A row that changes nothing a subscriber has seen (2: the same
+   * value and visibility, tombstone over tombstone -- a SET of an
+   * unchanged value elsewhere, a pull answer or burst row that only moves
+   * the stamp -- or a tombstone where there was no row: nobody here ever
+   * saw a value to lose) is stored and relayed, memory and mode flags
+   * applied as always, but no METADATA line goes to a subscriber or a
+   * connection of the account (owner, 2026-11-13: fork peers skip the
+   * announcement).  A mode-synced key's flag is not part of that: a
+   * tombstone over no row turns a default mode off, and that change is
+   * applied and echoed as a MODE (metadata_account_apply_memory_ex ->
+   * umode_sync_apply_butone, whatever tell says). */
+  metadata_account_apply_memory_ex(account_name, wire_key,
+                                   tombstone ? NULL : chunk->value, vis,
+                                   NULL, NULL, merge_rc == 1);
   metadata_emit_versioned(sptr, NULL, cptr, account_name, wire_key, &in);
+  return 0;
+}
+
+/** "MD %<channel> <stamp> <key> <flags> [:piece]": a channel's row,
+ * LWW-stamped (metadata audit 2026-11-23 item 1; owner's rulings
+ * 2026-11-24).  The stamped account form's grammar and checks
+ * (ms_metadata_stamped()), merged into the channel
+ * (metadata_channel_merge()): a row a subscriber here has not seen is
+ * told, a taken row is relayed, a kept one is not. */
+static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
+                                       int parc, char *parv[], const char *target)
+{
+  const char *chname = target + 1;
+  const char *stamp_text, *wire_key, *flags_tok, *piece;
+  struct md_stamp st;
+  int vis = METADATA_VIS_PUBLIC;
+  int tombstone = 0;
+  int more = 0;
+  struct md_chunk *chunk;
+  struct Channel *chptr;
+  struct md_version in;
+  struct md_stamp floor;
+  int merge_rc, old_vis;
+
+  if (parc < 4)
+    return 0;
+  stamp_text = parv[2];
+  wire_key = parv[3];
+  flags_tok = (parc >= 5) ? parv[4] : NULL;
+  piece = (parc >= 6) ? parv[5] : "";
+
+  /* The identity checks, the same for every piece of a row (see
+   * ms_metadata_stamped()).  A channel's key is held in memory, so it
+   * must fit METADATA_KEY_LEN. */
+  if (strlen(chname) > CHANNELLEN)
+    return 0;
+  if (!md_wire_key_valid(wire_key) || strlen(wire_key) >= METADATA_KEY_LEN)
+    return 0;
+  if (md_stamp_parse(stamp_text, &st) < 0)
+    return 0;
+
+  chunk = mdsync_link_chunk(cptr);
+  if (!chunk)
+    return 0;
+  if (!flags_tok || md_flags_parse(flags_tok, &vis, &tombstone, &more) < 0) {
+    int follows = !flags_tok || !flags_tok[0] || flags_tok[1]
+                  || flags_tok[0] == '+';
+
+    md_chunk_abandon(chunk, chname, stamp_text, wire_key, follows);
+    return 0;
+  }
+  if (md_chunk_feed(chunk, chname, stamp_text, wire_key, vis, more, piece)
+      != MD_CHUNK_DONE)
+    return 0;
+
+  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "ms_metadata: stamped row for %s/%s from %C reads too far "
+              "ahead of our clock — dropped, not relayed",
+              chname, wire_key, sptr);
+    return 0;
+  }
+
+  /* Every server holds every channel that has members; one this server
+   * does not have is gone here, and the row with it. */
+  chptr = FindChannel(chname);
+  if (!chptr)
+    return 0;
+  /* The burst of a channel that lost on TS to ours: its rows go with it
+   * (owner, 2026-11-24). */
+  if (metadata_burst_lost(cptr, chptr))
+    return 0;
+
+  in.st = st;
+  in.tombstone = tombstone;
+  in.vis = vis;
+  in.value = tombstone ? NULL : chunk->value;
+  in.vlen = tombstone ? 0 : chunk->len;
+
+  /* The channel's CLEAR floor, as an account's (ms_metadata_stamped()):
+   * a live row written before the CLEAR becomes a tombstone at the
+   * floor's stamp, sent to every link, the sender included. */
+  if (metadata_channel_floor_converts(chptr, wire_key, &in, &floor)) {
+    struct md_version t;
+
+    memset(&t, 0, sizeof(t));
+    t.st = floor;
+    t.tombstone = 1;
+    merge_rc = metadata_channel_merge(chptr, wire_key, &t, &old_vis);
+    if (merge_rc == 1 || merge_rc == 2) {
+      if (merge_rc == 1)
+        metadata_notify_subscribers(chptr->chname, wire_key, NULL, old_vis);
+      metadata_emit_channel_versioned(&me, NULL, NULL, chptr->chname, wire_key, &t);
+    } else if (merge_rc == 0) {
+      struct md_version cur;
+      char valbuf[METADATA_VALUE_LEN];
+
+      if (metadata_channel_get_version(chptr, wire_key, &cur, valbuf,
+                                       sizeof(valbuf)) == 0)
+        metadata_emit_channel_versioned(&me, cptr, NULL, chptr->chname,
+                                        wire_key, &cur);
+    }
+    return 0;
+  }
+
+  /* The receive check only (metadata_check_received()); a refusal is
+   * told to opers and still relayed. */
+  if (!tombstone) {
+    int limit_rc = metadata_check_received(NULL, chptr, 1, NULL, wire_key,
+                                           chunk->value);
+
+    if (limit_rc != METADATA_LIMIT_OK) {
+      mdsync_limit_notice(cptr, target, wire_key, metadata_limit_why(limit_rc));
+      metadata_emit_channel_versioned(sptr, NULL, cptr, chptr->chname,
+                                      wire_key, &in);
+      return 0;
+    }
+  }
+
+  merge_rc = metadata_channel_merge(chptr, wire_key, &in, &old_vis);
+  if (merge_rc != 1 && merge_rc != 2)
+    return 0;   /* kept the local version (0), or an error (-1): no relay */
+  /* 2: nothing a subscriber has seen changes (the account rule). */
+  if (merge_rc == 1)
+    metadata_notify_subscribers(chptr->chname, wire_key,
+                                tombstone ? NULL : chunk->value,
+                                tombstone ? old_vis : vis);
+  metadata_emit_channel_versioned(sptr, NULL, cptr, chptr->chname, wire_key, &in);
   return 0;
 }
 
@@ -1939,6 +2303,10 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
    * before any of the legacy target/key/value parsing runs. */
   if (kind == MD_T_ACCOUNT_STAMPED)
     return ms_metadata_stamped(cptr, sptr, parc, parv, target);
+
+  /* "%#channel": the stamped channel form, same layout as "=account". */
+  if (kind == MD_T_CHANNEL_STAMPED)
+    return ms_metadata_channel_stamped(cptr, sptr, parc, parv, target);
 
   if (kind == MD_T_SESSION)
     return ms_metadata_session(cptr, sptr, parc, parv, target);
@@ -1994,14 +2362,15 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     int rc;
     int limit_rc = METADATA_LIMIT_OK;
 
-    /* Same first-hop flood stop as the nick form below: UTF-8 + length
-     * only (no client context; the origin already enforced key counts).
-     * Task 5 (W4 plan 1.8): on a violation, skip apply/store and tell
+    /* The receive check, as for every form (metadata_check_received()):
+     * the oper's server applied the limits.  On a violation, skip
+     * apply/store and tell
      * opers once per link (mdsync_limit_notice), but still relay
      * unchanged below -- an over-limit check must never suppress the
      * relay. */
     if (value)
-      limit_rc = metadata_check_limits(NULL, NULL, 0, key, value);
+      limit_rc = metadata_check_received(NULL, NULL, 0, account_name, key,
+                                         value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
@@ -2031,10 +2400,67 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
   /* Find target */
   if (IsChannelName(target)) {
+    struct md_version in;
+    int merge_rc, old_vis;
+
     is_channel = 1;
     target_channel = FindChannel(target);
     if (!target_channel)
       return 0;
+    if (metadata_burst_lost(cptr, target_channel))
+      return 0;
+    /* The unstamped channel form: a row with no stamp is 0.0.0 (owner,
+     * 2026-11-24), so it loses to any stamped one (metadata audit item
+     * 1).  Taken, it is told and relayed as the stamped form. */
+    if (value) {
+      int limit_rc = metadata_check_received(NULL, target_channel, 1, NULL,
+                                             key, value);
+
+      /* Not relayed: a stamp-0 row this server cannot hold is of no use
+       * to anyone (the stamped forms relay a refused row). */
+      if (limit_rc != METADATA_LIMIT_OK) {
+        mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
+        return 0;
+      }
+    }
+    if (strlen(key) >= METADATA_KEY_LEN)
+      return 0;
+    memset(&in, 0, sizeof(in));
+    in.tombstone = (value == NULL);
+    in.vis = visibility;
+    in.value = value;
+    in.vlen = value ? strlen(value) : 0;
+    /* The CLEAR floor holds for it as for a stamped row (review,
+     * 2026-11-24): at 0.0.0 it is older than any floor, so a key the
+     * CLEAR never saw becomes a tombstone at the floor, sent to every
+     * link. */
+    {
+      struct md_stamp floor;
+
+      if (metadata_channel_floor_converts(target_channel, key, &in, &floor)) {
+        struct md_version t;
+
+        memset(&t, 0, sizeof(t));
+        t.st = floor;
+        t.tombstone = 1;
+        merge_rc = metadata_channel_merge(target_channel, key, &t, &old_vis);
+        if (merge_rc == 1)
+          metadata_notify_subscribers(target_channel->chname, key, NULL, old_vis);
+        if (merge_rc == 1 || merge_rc == 2)
+          metadata_emit_channel_versioned(&me, NULL, NULL, target_channel->chname,
+                                          key, &t);
+        return 0;
+      }
+    }
+    merge_rc = metadata_channel_merge(target_channel, key, &in, &old_vis);
+    if (merge_rc != 1 && merge_rc != 2)
+      return 0;
+    if (merge_rc == 1)
+      metadata_notify_subscribers(target_channel->chname, key, value,
+                                  value ? visibility : old_vis);
+    metadata_emit_channel_versioned(sptr, NULL, cptr, target_channel->chname,
+                                    key, &in);
+    return 0;
   } else {
     target_client = FindUser(target);
     if (!target_client)
@@ -2055,42 +2481,28 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     }
   }
 
-  /* Enforce the same limits every other write path obeys.  Task 5 (W4
-   * plan 1.8): on a violation, skip apply/cache/notify and tell opers
-   * once per link (mdsync_limit_notice), but still relay unchanged --
-   * caps are a feature, not a protocol invariant, so a compliant
-   * origin can legitimately trip a stricter downstream server's limits;
-   * dropping the relay there would silently diverge that server's view
-   * from the rest of the mesh instead of just not applying locally. */
+  /* The receive check only (metadata_check_received()): caps are the
+   * writing server's, so a compliant origin's write applies here even
+   * when this server's own limits are stricter -- refusing it would
+   * leave this server's view apart from the rest of the network for
+   * good.  On a violation (not UTF-8, too big for a row, past the key
+   * ceiling), skip apply/cache/notify and tell opers once per link
+   * (mdsync_limit_notice), but still relay unchanged. */
   {
     int limit_rc = METADATA_LIMIT_OK;
 
     if (value)
-      limit_rc = metadata_check_limits(target_client, target_channel, is_channel,
-                                       key, value);
+      limit_rc = metadata_check_received(target_client, target_channel,
+                                         is_channel, NULL, key, value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
     } else {
-      /* Apply the change with visibility */
-      if (is_channel) {
-        metadata_set_channel(target_channel, key, value, visibility);
-      } else if (target_client) {
+      /* Apply the change with visibility (a user target: a channel's
+       * row returned above).  metadata_set_client() persists
+       * PERMANENTLY for authed users (metadata_account_set_permanent). */
+      if (target_client)
         metadata_set_client(target_client, key, value, visibility);
-      }
-
-      /* B5: no separate LMDB cache step here.  metadata_set_client()
-       * above already persists PERMANENTLY for authed users
-       * (metadata_account_set_permanent); for a +R channel
-       * metadata_set_channel() does the same (B1, gated on
-       * MODE_REGISTERED).  An unregistered channel is memory+relay
-       * only by design (spec §C3) -- this block used to TTL-cache its
-       * rows under the plain channel name via metadata_account_set(),
-       * the era-1 "remote TTL channel cache" B5 retires: nothing ever
-       * reloaded those rows (metadata_channel_load only hydrates on
-       * +R), so they were pure store debris that the read-only GET
-       * channel fallback below could still resurrect into memory. The
-       * store now keeps no row at all for an unregistered channel. */
 
       /* Notify local subscribers (vis-aware -- see
        * metadata_notify_subscribers). */

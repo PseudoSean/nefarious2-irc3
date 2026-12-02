@@ -31,7 +31,9 @@
  */
 #include "config.h"
 
+#include "chathistory.h"
 #include "chathistory_presence.h"
+#include "chathistory_recv.h"
 #include "db_cursor.h"
 #include "db_env.h"
 #include "db_txn.h"
@@ -41,6 +43,7 @@
 #include "history_trim.h"
 #include "history_trim_codec.h"
 #include "redact_index.h"
+#include "pm_pair_index.h"
 #include "ml_content.h"
 #include "client.h"
 #include "channel.h"
@@ -58,7 +61,9 @@
 #include "ircd_string.h"
 #include "numeric.h"
 #include "s_debug.h"
+#include "stale.h"
 #include "s_stats.h"
+#include "store_job.h"
 #include "send.h"
 #include "struct.h"
 
@@ -85,6 +90,15 @@ static struct db_cf  *history_cf_redact = NULL;   /* redaction catch-up index (r
  * by_time row and a by_owner row in its own batch. */
 static struct db_cf  *history_cf_by_time = NULL;
 static struct db_cf  *history_cf_by_owner = NULL;
+/* Receive windows (W5 Task 9): per channel, when this server received its
+ * traffic (chathistory_recv.h's record, keyed by the folded name). */
+static struct db_cf  *history_cf_recv = NULL;
+/* The PM pairs each identity takes part in (W5 Task 11, pm_pair_index.h):
+ * TARGETS finds a requester's own pairs without walking every target. */
+static struct db_cf  *history_cf_pm_pairs = NULL;
+/** The pair index's rebuild at this start succeeded: it holds every pair
+ * key of the targets CF (history_pm_index_whole). */
+static int history_pm_index_ok = 0;
 
 /** The trimmer's slice timer (history_trim_arm adds it, only when it is
  * not already queued). */
@@ -121,6 +135,11 @@ static const char *const history_deletion_heavy_cfs[] = {
 #define HISTORY_DELETION_WINDOW  4096
 #define HISTORY_DELETION_TRIGGER 2048
 
+/** The store at one moment, for a walk that runs later (history.h). */
+struct HistoryView {
+  struct db_snapshot *snap;
+};
+
 /** Flag indicating if history is available */
 static int history_available = 0;
 
@@ -141,11 +160,11 @@ static history_channels_removed_cb channel_removed_callback = NULL;
 /** Callback for coverage changes (CH A R); history_set_coverage_callback. */
 static history_coverage_cb coverage_callback = NULL;
 
-/** Maximum number of named databases.  Currently: 8 history CFs
+/** Maximum number of named databases.  Currently: 10 history CFs
  * (messages, msgid_index, targets, quotas, reply_index, redact_index,
- * by_time, by_owner) + 2 ml_content CFs (ml_content, ml_paste_secrets)
- * + the default CF (marker/meta rows) = 11; the presence CF lives on the
- * metadata env.  16 leaves headroom. */
+ * by_time, by_owner, recv_windows, pm_pairs) + 2 ml_content CFs
+ * (ml_content, ml_paste_secrets) + the default CF (marker/meta rows) = 13;
+ * the presence CF lives on the metadata env.  16 leaves headroom. */
 #define HISTORY_MAX_DBS 16
 
 /** Key separator character */
@@ -158,6 +177,11 @@ static history_coverage_cb coverage_callback = NULL;
 /* Forward declarations */
 static void history_retire_quotas(struct db_cf *meta);
 static uint64_t history_trim_clock(void);
+static void history_recv_owner_trimmed(const char *const *targets,
+                                       const uint64_t *newest_ms, int count);
+static void recv_alive_write(void);
+static void recv_floor_trim(uint64_t now_ms, int days);
+static void history_recv_store_lost(const char *target, const char *timestamp);
 static void history_trim_emptied(const char **targets, int count);
 static int history_trim_parse(const void *val, size_t vlen,
                               struct htrim_row_info *out);
@@ -347,18 +371,23 @@ static int build_reply_index_prefix(char *buf, size_t bufsize,
 }
 
 /* Stage a reply-index put on @a wb.  Flat-key encoding: the key embeds
- * the child msgid + timestamp; value is empty.  Walking all children of
- * a parent is a prefix scan on target\0parent_msgid\0. */
+ * the child msgid + timestamp.  Walking all children of a parent is a
+ * prefix scan on target\0parent_msgid\0.  The value is one byte
+ * (ri_link_value: 'R' for a REDACT link, @a redact; 'C' for any other),
+ * so a redaction lookup reads the link off the index (W5 Task 15 fix
+ * round 1).  An older build wrote it empty, and reads keys only. */
 static void reply_index_put(struct db_writebatch *wb, const char *target,
                             const char *parent_msgid,
-                            const char *timestamp, const char *child_msgid)
+                            const char *timestamp, const char *child_msgid,
+                            int redact)
 {
   char keybuf[CHANNELLEN + HISTORY_MSGID_LEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
+  char link = ri_link_value(redact);
   int klen = build_reply_index_key(keybuf, sizeof(keybuf),
                                    target, parent_msgid,
                                    timestamp, child_msgid);
   if (klen < 0) return;
-  db_writebatch_put(wb, history_cf_reply, keybuf, (size_t)klen, "", 0);
+  db_writebatch_put(wb, history_cf_reply, keybuf, (size_t)klen, &link, 1);
 }
 
 /*
@@ -379,6 +408,7 @@ char *history_format_timestamp(char *buf, size_t buflen)
 
 uint64_t history_event_time_ms(struct Client *link)
 {
+  /* parse.c has already replaced a time too far ahead (hlc_peer_time_ok). */
   if (link && cli_s2s_time_ms(link))
     return cli_s2s_time_ms(link);
   return hlc_global()->physical_ms;
@@ -436,70 +466,6 @@ int history_unix_to_iso(const char *unix_ts, char *iso_buf, size_t iso_buflen)
   return 0;
 }
 
-int history_iso_to_unix(const char *iso_ts, char *unix_buf, size_t unix_buflen)
-{
-  struct tm tm;
-  time_t t;
-  unsigned int millis = 0;
-  const char *p;
-  char *end;
-
-  if (!iso_ts || !unix_buf || unix_buflen < 15)
-    return -1;
-
-  /* Parse ISO 8601: YYYY-MM-DDThh:mm:ss[.sss]Z */
-  memset(&tm, 0, sizeof(tm));
-
-  /* Parse date */
-  tm.tm_year = strtol(iso_ts, &end, 10) - 1900;
-  if (!end || *end != '-') return -1;
-  p = end + 1;
-
-  tm.tm_mon = strtol(p, &end, 10) - 1;
-  if (!end || *end != '-') return -1;
-  p = end + 1;
-
-  tm.tm_mday = strtol(p, &end, 10);
-  if (!end || *end != 'T') return -1;
-  p = end + 1;
-
-  /* Parse time */
-  tm.tm_hour = strtol(p, &end, 10);
-  if (!end || *end != ':') return -1;
-  p = end + 1;
-
-  tm.tm_min = strtol(p, &end, 10);
-  if (!end || *end != ':') return -1;
-  p = end + 1;
-
-  tm.tm_sec = strtol(p, &end, 10);
-
-  /* Parse the optional fraction as a DECIMAL fraction: ".5" is 500 ms,
-   * ".12" is 120 ms, ".123456" is 123 ms.  strtoul on the digits read
-   * ".5" as 5 ms and clamped ".123456" to 999 (audit 2026-09-06). */
-  if (end && *end == '.') {
-    const char *d = end + 1;
-    unsigned int scale = 100;
-    millis = 0;
-    while (*d >= '0' && *d <= '9') {
-      if (scale)
-        millis += (unsigned int)(*d - '0') * scale;
-      scale /= 10;
-      d++;
-    }
-    end = (char *)d;
-  }
-
-  /* Convert to Unix time */
-  t = timegm(&tm);
-  if (t == (time_t)-1)
-    return -1;
-
-  ircd_snprintf(0, unix_buf, unix_buflen, "%lu.%03u",
-                (unsigned long)t, millis);
-  return 0;
-}
-
 int history_init(const char *dbpath)
 {
   struct db_env_opts env_opts;
@@ -537,7 +503,9 @@ int history_init(const char *dbpath)
       || db_cf_open(history_db_env, "reply_index", &cf_opts, &history_cf_reply) != DB_OK
       || db_cf_open(history_db_env, "redact_index", &cf_opts, &history_cf_redact) != DB_OK
       || db_cf_open(history_db_env, "by_time", &cf_opts, &history_cf_by_time) != DB_OK
-      || db_cf_open(history_db_env, "by_owner", &cf_opts, &history_cf_by_owner) != DB_OK) {
+      || db_cf_open(history_db_env, "by_owner", &cf_opts, &history_cf_by_owner) != DB_OK
+      || db_cf_open(history_db_env, "recv_windows", &cf_opts, &history_cf_recv) != DB_OK
+      || db_cf_open(history_db_env, "pm_pairs", &cf_opts, &history_cf_pm_pairs) != DB_OK) {
     log_write(LS_SYSTEM, L_ERROR, 0, "history: db_cf_open failed: %s",
               db_env_last_error(history_db_env));
     db_env_close(history_db_env);
@@ -557,6 +525,10 @@ int history_init(const char *dbpath)
       { history_cf_targets,  "targets",     DB_CASEFOLD_ALL },
       { history_cf_quotas,   "quotas",      3u },   /* channel\0account */
       { history_cf_reply,    "reply_index", 1u },   /* target\0parent\0ts\0child */
+      { history_cf_recv,     "recv_windows", 1u },  /* channel */
+      /* identity\0pair key: written folded from birth (pm_pair_index_key);
+       * listed so a store that predates the marker is no different. */
+      { history_cf_pm_pairs, "pm_pairs",    DB_CASEFOLD_ALL },
     };
     if (db_casefold_migrate(history_db_env, "history", cfs,
                             sizeof(cfs) / sizeof(cfs[0])) != 0)
@@ -567,6 +539,27 @@ int history_init(const char *dbpath)
                 db_env_last_error(history_db_env)
                   ? db_env_last_error(history_db_env) : "no backend detail");
   }
+
+  /* The PM pair index (W5 Task 11) follows the targets CF: a row under each
+   * half of every pair key there, none whose pair is gone.  Rebuilt at
+   * every open, on this (init worker) thread: an older build opens the CF
+   * and ignores it, so a downgrade and re-upgrade leaves it behind.  It
+   * writes only what is missing or orphaned, in bounded batches; a failure
+   * leaves whole batches and the next open completes it.  Until then a
+   * pair without its rows may be missing from TARGETS, so every TARGETS
+   * that lists PM conversations is answered partial, here and on the
+   * peers this store answers (history_pm_index_whole; logged). */
+  history_pm_index_ok = 0;
+  if (pm_pair_index_rebuild(history_db_env, history_cf_targets,
+                            history_cf_pm_pairs) == 0)
+    history_pm_index_ok = 1;
+  else
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: PM pair index rebuild did not complete; until a start "
+              "whose rebuild completes, TARGETS may miss PM conversations and "
+              "is answered partial (%s)",
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
 
   /* Open multiline content databases (shares this env) */
   if (ml_content_init(history_db_env) != 0) {
@@ -610,6 +603,8 @@ int history_init(const char *dbpath)
       history_db_env = NULL;
       return -1;
     }
+    /* A per-owner eviction clips the channel's receive windows (Q1). */
+    htrim_set_owner_trimmed_cb(history_recv_owner_trimmed);
   }
 
   /* Strict-presence init moved to ircd.c: the account records now live
@@ -630,7 +625,19 @@ void history_shutdown(void)
   if (!history_available)
     return;
 
-  /* Force sync before shutdown if NOSYNC mode was used */
+  /* A thread pool worker may be walking the store (the federated SEARCH
+   * responder, store_job.h), and jobs not yet started hold snapshots of
+   * it: wait for the walks under way and cancel the rest -- each gives
+   * its snapshot back -- before anything below closes a handle.  A walk
+   * is bounded by its scan budget, so this waits a fraction of a second
+   * per running walk.  The pool itself is stopped later
+   * (shutdown_writers): its other tasks do not touch the store. */
+  store_jobs_quiesce();
+
+  /* NOSYNC writes reach the WAL unsynced, and closing the env does not
+   * fsync it: sync the WAL once (db_env_sync), so what was written before
+   * the stop survives a host crash right after it.  The close itself
+   * loses nothing either way -- the next open replays the WAL. */
   if (feature_bool(FEAT_CHATHISTORY_DB_NOSYNC)) {
     log_write(LS_SYSTEM, L_INFO, 0, "history: final sync before shutdown");
     db_env_sync(history_db_env);
@@ -642,6 +649,10 @@ void history_shutdown(void)
   history_trim_started = 0;
   htrim_shutdown();
 
+  /* The receive windows stay open on disk (clients leave after the stores
+   * close): the restart closes them at this last heartbeat. */
+  recv_alive_write();
+
   presence_shutdown();
   ml_content_shutdown(history_db_env);
   db_cf_close(history_db_env, history_cf_messages);
@@ -651,6 +662,8 @@ void history_shutdown(void)
   db_cf_close(history_db_env, history_cf_reply);
   db_cf_close(history_db_env, history_cf_by_time);
   db_cf_close(history_db_env, history_cf_by_owner);
+  db_cf_close(history_db_env, history_cf_recv);
+  db_cf_close(history_db_env, history_cf_pm_pairs);
   db_env_close(history_db_env);
   history_db_env = NULL;
   history_cf_messages = NULL;
@@ -661,6 +674,9 @@ void history_shutdown(void)
   history_cf_reply = NULL;
   history_cf_by_time = NULL;
   history_cf_by_owner = NULL;
+  history_cf_recv = NULL;
+  history_cf_pm_pairs = NULL;
+  history_pm_index_ok = 0;
   history_available = 0;
 
   log_write(LS_SYSTEM, L_INFO, 0, "history: storage shutdown complete");
@@ -736,6 +752,40 @@ static uint64_t history_trim_clock(void)
  * -- never from inside a store. */
 static void history_trim_emptied(const char **targets, int count)
 {
+  struct db_writebatch *wb = NULL;
+  int i;
+
+  /* The PM pair index (W5 Task 11) loses the rows of every emptied pair,
+   * in a second batch after the trim's own commit -- history_trim.c has
+   * no PM concept and stays pure.  The two batches are not atomic: an
+   * index row left behind costs TARGETS one point read that finds no
+   * stamp, and the next open's rebuild drops it.  A pair stored again
+   * since the trim's commit keeps its rows (its targets key is back). */
+  for (i = 0; i < count && history_cf_pm_pairs; i++) {
+    if (!targets[i] || IsChannelName(targets[i]))
+      continue;
+    {
+      char tkey[CHANNELLEN + 2];
+      int tlen = build_target_key(tkey, sizeof(tkey), targets[i]);
+      if (tlen < 0 || pm_pair_split(tkey, (size_t)tlen, NULL) != 0)
+        continue;
+      if (db_exists(history_db_env, history_cf_targets, tkey, (size_t)tlen, NULL) != DB_NOTFOUND)
+        continue;
+      if (!wb && !(wb = db_writebatch_new(history_db_env)))
+        break;
+      if (pm_pair_index_unstage(wb, history_cf_pm_pairs, tkey, (size_t)tlen) != 0)
+        break;
+    }
+  }
+  if (wb) {
+    if (db_writebatch_count(wb) > 0 && db_writebatch_commit(wb, 0) != DB_OK)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "history: PM pair index cleanup failed after a trim; the next "
+                "start's rebuild drops the rows (%s)",
+                db_env_last_error(history_db_env)
+                  ? db_env_last_error(history_db_env) : "no backend detail");
+    db_writebatch_destroy(wb);
+  }
   if (channel_removed_callback && count > 0)
     channel_removed_callback(targets, count);
 }
@@ -866,6 +916,9 @@ void history_trim_tick(int pass_start)
   p.share_pct      = feature_int(FEAT_CHATHISTORY_USER_QUOTA_PCT);
   p.slice_ms       = trim_slice_ms();
   p.compact_min_rows = HISTORY_TRIM_COMPACT_MIN_ROWS;
+  /* The floor this tick's slices delete under counts before they run
+   * (R40: the receive windows' high-water floor). */
+  recv_floor_trim(p.now_ms, p.retention_days);
 
   /* A pass start: an age-out pass -- resuming where the walk stopped, or
    * back at the oldest row indexed behind it since (a late store, a
@@ -1241,17 +1294,25 @@ static int stage_target_stamp(struct db_writebatch *wb, const char *target,
 {
   char tkey[CHANNELLEN + 2];
   struct db_val cur = { NULL, 0 };
-  int newer = 1;
+  int newer = 1, stamped = 0;
   int tlen = build_target_key(tkey, sizeof(tkey), target);
 
   if (tlen < 0)
     return -1;
   if (db_get(history_db_env, history_cf_targets, tkey, (size_t)tlen,
              NULL, &cur) == DB_OK && cur.base && cur.len > 0) {
+    stamped = 1;
     newer = history_stamp_newer(timestamp, strlen(timestamp),
                                 (const char *)cur.base, cur.len);
     db_val_free(&cur);
   }
+  /* A PM pair's first stamp: its two index rows (W5 Task 11), in the same
+   * batch.  A stamped pair has them already (the rebuild at open covers a
+   * store written by a build without the index). */
+  if (!stamped && history_cf_pm_pairs && !IsChannelName(target)
+      && pm_pair_split(tkey, (size_t)tlen, NULL) == 0
+      && pm_pair_index_stage(wb, history_cf_pm_pairs, tkey, (size_t)tlen) != 0)
+    return -1;
   if (!newer)
     return DB_OK;
   return db_writebatch_put(wb, history_cf_targets, tkey, (size_t)tlen,
@@ -1630,9 +1691,9 @@ store_retry:
    * Flat-key encoding (target\0parent\0timestamp\0child) makes this
    * backend-agnostic — no DUPSORT needed. */
   if (reply_parent[0])
-    reply_index_put(wb, target, reply_parent, timestamp, msgid);
+    reply_index_put(wb, target, reply_parent, timestamp, msgid, 0);
   if (redact_parent[0]) {
-    reply_index_put(wb, target, redact_parent, timestamp, msgid);
+    reply_index_put(wb, target, redact_parent, timestamp, msgid, 1);
     /* Catch-up index (design B): time-ordered so an absent store can
      * ask for redactions since T on return.  Same batch as the row; keyed
      * at the row's own time (trow.ms), which the trim delete reads back
@@ -1700,6 +1761,8 @@ store_wb_fail:
 store_cleanup:
   if (rc != 0 && failed)
     history_store_failed(failed, target, msgid, db_rc);
+  if (rc != 0 && history_available)
+    history_recv_store_lost(target, timestamp);
   if (wb) db_writebatch_destroy(wb);
   if (valbuf != valbuf_stack) MyFree(valbuf);
 #ifdef USE_ZSTD
@@ -1708,12 +1771,37 @@ store_cleanup:
   return rc;
 }
 
+static int history_store_multiline_row(const char *msgid, const char *timestamp,
+                                       const char *target, const char *original_target,
+                                       const char *sender,
+                                       const char *account, const char *content,
+                                       size_t content_len, const char *paste_secret,
+                                       const char *owner);
+
 int history_store_multiline(const char *msgid, const char *timestamp,
                             const char *target, const char *original_target,
                             const char *sender,
                             const char *account, const char *content,
                             size_t content_len, const char *paste_secret,
                             const char *owner)
+{
+  int rc = history_store_multiline_row(msgid, timestamp, target, original_target,
+                                       sender, account, content, content_len,
+                                       paste_secret, owner);
+
+  if (rc != 0 && history_available)
+    history_recv_store_lost(target, timestamp);
+  return rc;
+}
+
+/** history_store_multiline's store itself (every early return is a row
+ * not stored). */
+static int history_store_multiline_row(const char *msgid, const char *timestamp,
+                                       const char *target, const char *original_target,
+                                       const char *sender,
+                                       const char *account, const char *content,
+                                       size_t content_len, const char *paste_secret,
+                                       const char *owner)
 {
   struct db_writebatch *wb = NULL;
   char keybuf[CHANNELLEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
@@ -1927,7 +2015,7 @@ static int history_filter_row(struct HistoryRowFilter *filter,
     return 1;
 
   filter->scanned++;
-  if (filter->type_mask && !(filter->type_mask & (1u << msg->type)))
+  if (!history_type_wanted(filter->type_mask, msg->type))
     verdict = 0;   /* type the requester cannot receive: skip, uncounted */
   else if (filter->veto && filter->veto(msg, filter->veto_ctx))
     verdict = 0;   /* content the requester never sees: skip, uncounted */
@@ -1992,7 +2080,10 @@ static int history_query_internal(const char *target,
   char target_prefix[CHANNELLEN + 2];
   int target_prefix_len;
   int count = 0;
-  time_t live_inc = history_live_incarnation(target);
+  /* Off the main thread the caller read it there (HistoryRowFilter). */
+  time_t live_inc = (filter && filter->live_inc_set)
+                    ? filter->live_inc : history_live_incarnation(target);
+  int own_snap = !(filter && filter->view);
   int rc;
   int reverse;
 
@@ -2011,7 +2102,7 @@ static int history_query_internal(const char *target,
    * point-in-time view, so we pin a snapshot for the iter and (under
    * libmdbx) reuse its read txn for ml_content_resolve so multiline
    * content sees the same state as the message rows. */
-  snap = db_snapshot_new(history_db_env);
+  snap = own_snap ? db_snapshot_new(history_db_env) : filter->view->snap;
   if (!snap)
     return -1;
 
@@ -2024,7 +2115,8 @@ static int history_query_internal(const char *target,
   it = history_prefix_iter(history_cf_messages, snap, target_prefix,
                            (size_t)target_prefix_len);
   if (!it) {
-    db_snapshot_destroy(snap);
+    if (own_snap)
+      db_snapshot_destroy(snap);
     return -1;
   }
 
@@ -2110,8 +2202,7 @@ static int history_query_internal(const char *target,
        * the floor's used to fail the length test and walk on past the
        * floor (re-review 2026-09-07 R4; the ascending BETWEEN bound
        * below already does this). */
-      size_t n = klen < (size_t)floor_keylen ? klen : (size_t)floor_keylen;
-      if (memcmp(kbase, floor_key, n) <= 0)
+      if (htc_key_cmp_bound(kbase, klen, floor_key, (size_t)floor_keylen) <= 0)
         break;
     }
 
@@ -2194,7 +2285,8 @@ static int history_query_internal(const char *target,
   }
 
   db_iter_close(it);
-  db_snapshot_destroy(snap);
+  if (own_snap)
+    db_snapshot_destroy(snap);
 
   log_write(LS_SYSTEM, L_INFO, 0, "history_query_internal: returning count=%d for target='%s'",
             count, target);
@@ -2221,14 +2313,14 @@ int history_query_before(const char *target, enum HistoryRefType ref_type,
    * (audit 2026-09-06). */
   if (ref_type == HISTORY_REF_MSGID) {
     msgid = reference;
-    if (history_msgid_to_timestamp(reference, timestamp) != 0)
-      return 0; /* msgid not found, return empty */
+    if (history_msgid_ref_timestamp(target, reference, timestamp) < 0)
+      return 0; /* not a msgid this target holds or this family mints */
     reference = timestamp;
   } else if (ref_type == HISTORY_REF_TIMESTAMP) {
-    /* Client sends ISO 8601, convert to Unix for lookup */
-    if (history_iso_to_unix(reference, timestamp, sizeof(timestamp)) == 0)
-      reference = timestamp;
-    /* If conversion fails, assume it's already Unix format */
+    /* ISO 8601 from a client, or sec.mmm already; nothing else */
+    if (history_ref_to_unix(reference, timestamp, sizeof(timestamp)) != 0)
+      return -1;
+    reference = timestamp;
   }
 
   /* Build starting key */
@@ -2262,14 +2354,14 @@ int history_query_after(const char *target, enum HistoryRefType ref_type,
    * (audit 2026-09-06). */
   if (ref_type == HISTORY_REF_MSGID) {
     msgid = reference;
-    if (history_msgid_to_timestamp(reference, timestamp) != 0)
+    if (history_msgid_ref_timestamp(target, reference, timestamp) < 0)
       return 0;
     reference = timestamp;
   } else if (ref_type == HISTORY_REF_TIMESTAMP) {
-    /* Client sends ISO 8601, convert to Unix for lookup */
-    if (history_iso_to_unix(reference, timestamp, sizeof(timestamp)) == 0)
-      reference = timestamp;
-    /* If conversion fails, assume it's already Unix format */
+    /* ISO 8601 from a client, or sec.mmm already; nothing else */
+    if (history_ref_to_unix(reference, timestamp, sizeof(timestamp)) != 0)
+      return -1;
+    reference = timestamp;
   }
 
   keylen = build_key(keybuf, sizeof(keybuf), target, reference, msgid);
@@ -2307,14 +2399,14 @@ int history_query_latest(const char *target, enum HistoryRefType ref_type,
   /* Convert reference to Unix timestamp format */
   if (ref_type == HISTORY_REF_MSGID) {
     msgid = reference;   /* floor is the ROW: same-ms rows after it stay */
-    if (history_msgid_to_timestamp(reference, timestamp) != 0)
+    if (history_msgid_ref_timestamp(target, reference, timestamp) < 0)
       return 0;
     reference = timestamp;
   } else if (ref_type == HISTORY_REF_TIMESTAMP) {
-    /* Client sends ISO 8601, convert to Unix for lookup */
-    if (history_iso_to_unix(reference, timestamp, sizeof(timestamp)) == 0)
-      reference = timestamp;
-    /* If conversion fails, assume it's already Unix format */
+    /* ISO 8601 from a client, or sec.mmm already; nothing else */
+    if (history_ref_to_unix(reference, timestamp, sizeof(timestamp)) != 0)
+      return -1;
+    reference = timestamp;
   }
 
   /* LATEST with anchor: walk backwards from the end, stop at anchor.
@@ -2344,11 +2436,10 @@ int history_query_latest_after(const char *target, int limit,
 
   *result = NULL;
 
-  /* Convert after_timestamp if ISO 8601 */
-  if (history_iso_to_unix(after_timestamp, timestamp, sizeof(timestamp)) == 0)
-    floor_ts = timestamp;
-  else
-    floor_ts = after_timestamp;
+  /* ISO 8601, or sec.mmm already; nothing else */
+  if (history_ref_to_unix(after_timestamp, timestamp, sizeof(timestamp)) != 0)
+    return -1;
+  floor_ts = timestamp;
 
   /* Start key: far future (scan backward from end of target's range) */
   keylen = build_key(keybuf, sizeof(keybuf), target, "32503680000.000", NULL);
@@ -2506,19 +2597,27 @@ int history_find_last_join(const char *channel, const char *nick,
 int history_query_around(const char *target, enum HistoryRefType ref_type,
                          const char *reference, int limit,
                          struct HistoryMessage **result,
-                         struct HistoryRowFilter *filter)
+                         struct HistoryRowFilter *filter, int *exhausted)
 {
   struct HistoryMessage *before = NULL, *after = NULL, *ref_msg = NULL;
   int half = limit / 2;
-  int count_before, count_after, count_ref = 0;
+  int count_before, count_after, count_ref = 0, after_limit;
+  char unix_ts[HISTORY_TIMESTAMP_LEN], prev_ts[HISTORY_TIMESTAMP_LEN];
+  enum HistoryRefType after_type = ref_type;
+  const char *after_ref = reference;
 
   *result = NULL;
+  if (exhausted)
+    *exhausted = 0;
 
   /* For msgid references, also look up the reference message itself.
    * BEFORE and AFTER both exclude the reference, but AROUND should include it.
    */
   if (ref_type == HISTORY_REF_MSGID) {
-    int rc = history_lookup_message(target, reference, &ref_msg);
+    /* A row of the channel's previous incarnation is no centre: the
+     * walks on either side skip such rows (row_incarnation_ok), and so
+     * does this one, without counting it. */
+    int rc = history_lookup_live_message(target, reference, &ref_msg);
     if (rc == 0 && ref_msg) {
       /* The reference row is subject to the same visibility rules as
        * the rows around it: type mask, veto, then the presence hook. */
@@ -2526,7 +2625,7 @@ int history_query_around(const char *target, enum HistoryRefType ref_type,
         int64_t skip_to = 0;
         int keep = 1;
         filter->scanned++;
-        if (filter->type_mask && !(filter->type_mask & (1u << ref_msg->type)))
+        if (!history_type_wanted(filter->type_mask, ref_msg->type))
           keep = 0;
         else if (filter->veto && filter->veto(ref_msg, filter->veto_ctx))
           keep = 0;
@@ -2559,25 +2658,60 @@ int history_query_around(const char *target, enum HistoryRefType ref_type,
    * the rows AT that millisecond belong to this page (the client asked
    * for the neighbourhood of that instant), so anchor the after-walk one
    * millisecond earlier (keys are millisecond-granular). */
+  after_limit = limit - count_before - count_ref;
   if (ref_type == HISTORY_REF_TIMESTAMP) {
-    char unix_ts[HISTORY_TIMESTAMP_LEN], prev_ts[HISTORY_TIMESTAMP_LEN];
     uint64_t ms;
-    if (history_iso_to_unix(reference, unix_ts, sizeof(unix_ts)) != 0)
-      ircd_strncpy(unix_ts, reference, sizeof(unix_ts));
+    if (history_ref_to_unix(reference, unix_ts, sizeof(unix_ts)) != 0) {
+      history_free_messages(before);
+      history_free_messages(ref_msg);
+      return -1;
+    }
     ms = history_parse_ms(unix_ts);
     history_format_ms(prev_ts, sizeof(prev_ts), ms > 0 ? ms - 1 : 0);
-    count_after = history_query_after(target, HISTORY_REF_TIMESTAMP, prev_ts,
-                                      limit - count_before - count_ref, &after,
-                                      filter);
-  } else
-  count_after = history_query_after(target, ref_type, reference,
-                                    limit - count_before - count_ref, &after,
-                                    filter);
+    after_type = HISTORY_REF_TIMESTAMP;
+    after_ref = prev_ts;
+  }
+  count_after = history_query_after(target, after_type, after_ref,
+                                    after_limit, &after, filter);
   if (count_after < 0) {
     history_free_messages(before);
     history_free_messages(ref_msg);
     history_free_messages(after);
     return -1;
+  }
+
+  /* An AROUND page has two ends, and the next page past either one is
+   * empty only when that side's walk ran out before its own limit: the
+   * page is the last only when BOTH did (#214: a reference past the
+   * newest row filled the back half from the two newest rows and stopped
+   * there -- fewer rows than the limit, so the page said "end" while
+   * older history remained; so did a found reference near the end).  A
+   * side whose limit was 0 (limit 1, or the back half's rows plus the
+   * reference using it all) did not look: it is probed with a one-row
+   * walk whose row is never sent, only counted (review A2: AROUND ... 1
+   * on an empty target lost the end tag).  The scan cap
+   * (filter->truncated) is the caller's to add. */
+  if (exhausted) {
+    struct HistoryMessage *probe = NULL;
+    int before_done, after_done;
+
+    if (half > 0)
+      before_done = count_before < half;
+    else {
+      before_done = history_query_before(target, ref_type, reference, 1,
+                                         &probe, filter) == 0;
+      history_free_messages(probe);
+      probe = NULL;
+    }
+    if (after_limit > 0)
+      after_done = count_after < after_limit;
+    else if (before_done) {
+      after_done = history_query_after(target, after_type, after_ref, 1,
+                                       &probe, filter) == 0;
+      history_free_messages(probe);
+    } else
+      after_done = 0;   /* not the last page either way: no need to look */
+    *exhausted = before_done && after_done;
   }
 
   /* Concatenate lists: before + ref_msg + after */
@@ -2669,8 +2803,11 @@ static int history_trim_delete_stored(struct htrim_slice *s, enum htrim_path pat
  * (history_trim_delete_stored), all of them in one unbudgeted slice: one
  * batch, the owner totals moved only once it commits, and the channel's
  * targets key dropped (CH A -) if that left it empty.  A row's replies
- * and reactions are not deleted with it (no cascade): those stored in the
- * same incarnation are pruned by this same walk, any other stays.
+ * and reactions are not deleted with it: those stored in the same
+ * incarnation are pruned by this same walk, any other stays.  So does an
+ * original from another incarnation when its REDACT row goes here: the
+ * losing side's redaction is undone, like its other actions, and the
+ * trim engine's REDACT cascade does not run on this path.
  * @return rows deleted, or -1. */
 int history_purge_incarnation(const char *channel, time_t incarnation)
 {
@@ -2776,28 +2913,26 @@ static int between_build_keys(const char *target,
 
   if (ref_type1 == HISTORY_REF_MSGID) {
     msgid1 = reference1;
-    if (history_msgid_to_timestamp(reference1, timestamp1) != 0)
+    if (history_msgid_ref_timestamp(target, reference1, timestamp1) < 0)
       return 1;
     ref1 = timestamp1;
   } else if (ref_type1 == HISTORY_REF_TIMESTAMP) {
-    if (history_iso_to_unix(reference1, timestamp1, sizeof(timestamp1)) == 0)
-      ref1 = timestamp1;
-    else
-      ref1 = reference1;  /* Assume already Unix format */
+    if (history_ref_to_unix(reference1, timestamp1, sizeof(timestamp1)) != 0)
+      return -1;
+    ref1 = timestamp1;
   } else {
     ref1 = reference1;
   }
 
   if (ref_type2 == HISTORY_REF_MSGID) {
     msgid2 = reference2;
-    if (history_msgid_to_timestamp(reference2, timestamp2) != 0)
+    if (history_msgid_ref_timestamp(target, reference2, timestamp2) < 0)
       return 1;
     ref2 = timestamp2;
   } else if (ref_type2 == HISTORY_REF_TIMESTAMP) {
-    if (history_iso_to_unix(reference2, timestamp2, sizeof(timestamp2)) == 0)
-      ref2 = timestamp2;
-    else
-      ref2 = reference2;
+    if (history_ref_to_unix(reference2, timestamp2, sizeof(timestamp2)) != 0)
+      return -1;
+    ref2 = timestamp2;
   } else {
     ref2 = reference2;
   }
@@ -2921,8 +3056,7 @@ int history_query_between(const char *target,
 
     /* Past the end of the window?  Compare on the shorter length so a
      * key can never dodge the check by being short. */
-    if (memcmp(kbase, end_prefix,
-               klen < (size_t)end_prefix_len ? klen : (size_t)end_prefix_len) >= 0)
+    if (htc_key_cmp_bound(kbase, klen, end_prefix, (size_t)end_prefix_len) >= 0)
       break;
 
     /* Parse and add message */
@@ -2976,110 +3110,135 @@ int history_query_between(const char *target,
   return count;
 }
 
-int history_query_targets(const char *timestamp1, const char *timestamp2,
-                          int include_newer, int limit,
-                          struct HistoryTarget **result,
-                          history_target_filter_fn filter, void *filter_ctx)
+int history_pm_index_whole(void)
 {
-  struct db_iter *it;
-  struct HistoryTarget *head = NULL, *tail = NULL, *tgt;
-  char unix_ts1[HISTORY_TIMESTAMP_LEN];
-  char unix_ts2[HISTORY_TIMESTAMP_LEN];
-  const char *ts1, *ts2;
-  int count = 0;
+  return history_available && history_pm_index_ok;
+}
+
+int history_target_latest(const char *target, char *ts, size_t tslen)
+{
+  char tkey[CHANNELLEN + 2];
+  struct db_val v = { NULL, 0 };
+  int tlen, rc;
+
+  if (!history_available || !target || !ts || tslen == 0)
+    return -1;
+  ts[0] = '\0';
+  tlen = build_target_key(tkey, sizeof(tkey), target);
+  if (tlen < 0)
+    return 1;   /* longer than any stored name: never stamped */
+  rc = db_get(history_db_env, history_cf_targets, tkey, (size_t)tlen, NULL, &v);
+  if (rc == DB_NOTFOUND)
+    return 1;
+  if (rc != DB_OK)
+    return -1;
+  if (!v.base || v.len == 0 || v.len >= tslen) {
+    db_val_free(&v);
+    return 1;   /* not a stamp: as good as none */
+  }
+  memcpy(ts, v.base, v.len);
+  ts[v.len] = '\0';
+  db_val_free(&v);
+  return 0;
+}
+
+/** history_identity_pm_targets' walk state. */
+struct pm_targets_walk {
+  uint64_t lo_ms, hi_ms;
+  int include_newer;
+  history_target_filter_fn filter;
+  void *filter_ctx;
+  struct HistoryTarget *head;
+  int count;
+  int error;
+};
+
+static int pm_targets_walk_cb(const char *pair, size_t plen, void *ctx)
+{
+  struct pm_targets_walk *w = (struct pm_targets_walk *)ctx;
+  char name[CHANNELLEN + 1], ts[HISTORY_TIMESTAMP_LEN];
+  struct HistoryTarget *t;
+  uint64_t ms;
   int rc;
 
+  if (plen >= sizeof(name))
+    return 0;
+  memcpy(name, pair, plen);
+  name[plen] = '\0';
+  rc = history_target_latest(name, ts, sizeof(ts));
+  if (rc < 0) {
+    w->error = 1;   /* fail closed: the caller answers "could not" */
+    return 1;
+  }
+  if (rc > 0)
+    return 0;       /* an orphan index row: the pair's rows are gone */
+  ms = history_parse_ms(ts);
+  if (ms <= w->lo_ms || (!w->include_newer && ms >= w->hi_ms))
+    return 0;
+  if (w->filter && !w->filter(name, ts, w->filter_ctx))
+    return 0;
+  t = (struct HistoryTarget *)MyCalloc(1, sizeof(*t));
+  ircd_strncpy(t->target, name, sizeof(t->target));
+  ircd_strncpy(t->last_timestamp, ts, sizeof(t->last_timestamp));
+  t->next = w->head;
+  w->head = t;
+  w->count++;
+  return 0;
+}
+
+/** Newest stamp first (history_identity_pm_targets' order). */
+static int pm_target_newest_first(const void *a, const void *b)
+{
+  const struct HistoryTarget *x = *(const struct HistoryTarget *const *)a;
+  const struct HistoryTarget *y = *(const struct HistoryTarget *const *)b;
+  uint64_t xm = history_parse_ms(x->last_timestamp);
+  uint64_t ym = history_parse_ms(y->last_timestamp);
+  if (xm != ym)
+    return xm > ym ? -1 : 1;
+  return strcmp(x->target, y->target);
+}
+
+int history_identity_pm_targets(const char *identity, uint64_t lo_ms, uint64_t hi_ms,
+                                int include_newer, int max,
+                                struct HistoryTarget **result,
+                                history_target_filter_fn filter, void *filter_ctx)
+{
+  struct pm_targets_walk w;
+  struct HistoryTarget **arr, *t;
+  int i, n;
+
   *result = NULL;
-
-  if (!history_available)
+  if (!history_available || !history_cf_pm_pairs)
     return -1;
-
-  /* Convert client ISO timestamps to Unix for comparison */
-  if (history_iso_to_unix(timestamp1, unix_ts1, sizeof(unix_ts1)) == 0)
-    ts1 = unix_ts1;
-  else
-    ts1 = timestamp1;  /* Assume already Unix format */
-
-  if (history_iso_to_unix(timestamp2, unix_ts2, sizeof(unix_ts2)) == 0)
-    ts2 = unix_ts2;
-  else
-    ts2 = timestamp2;  /* Assume already Unix format */
-
-  /* Ensure ts1 < ts2 */
-  if (strcmp(ts1, ts2) > 0) {
-    const char *tmp = ts1;
-    ts1 = ts2;
-    ts2 = tmp;
-  }
-
-  it = db_iter_open(history_db_env, history_cf_targets, NULL);
-  if (!it)
+  if (!identity || !*identity)
+    return 0;   /* nobody: no pairs */
+  memset(&w, 0, sizeof w);
+  w.lo_ms = lo_ms;
+  w.hi_ms = hi_ms;
+  w.include_newer = include_newer;
+  w.filter = filter;
+  w.filter_ctx = filter_ctx;
+  if (pm_pair_index_walk(history_db_env, history_cf_pm_pairs, identity,
+                         pm_targets_walk_cb, &w) < 0 || w.error) {
+    history_free_targets(w.head);
     return -1;
-
-  /* Iterate all targets */
-  rc = db_iter_seek_first(it);
-  while (rc == DB_OK && db_iter_valid(it) && count < limit) {
-    size_t klen, vlen;
-    const void *kbase = db_iter_key(it, &klen);
-    const void *vbase = db_iter_value(it, &vlen);
-
-    /* Check if target's last message is in range */
-    char last_ts[HISTORY_TIMESTAMP_LEN];
-    if (vlen >= sizeof(last_ts)) {
-      rc = db_iter_next(it);
-      continue;
-    }
-    memcpy(last_ts, vbase, vlen);
-    last_ts[vlen] = '\0';
-
-    /* include_newer: also return targets whose latest is ABOVE the
-     * window.  A federated requester needs those as VETO rows -- a
-     * remote server holding a newer latest pushes the network-wide
-     * latest out of the window, so the target must NOT be listed
-     * (#565 latest-message matching is a network-wide property).
-     * The requester re-filters to the window after the merge. */
-    if (strcmp(last_ts, ts1) >= 0
-        && (include_newer || strcmp(last_ts, ts2) <= 0)) {
-      tgt = (struct HistoryTarget *)MyMalloc(sizeof(struct HistoryTarget));
-      if (!tgt)
-        break;
-      memset(tgt, 0, sizeof(*tgt));
-
-      if (klen > CHANNELLEN) {
-        MyFree(tgt);
-        rc = db_iter_next(it);
-        continue;
-      }
-      memcpy(tgt->target, kbase, klen);
-      tgt->target[klen] = '\0';
-      ircd_strncpy(tgt->last_timestamp, last_ts, sizeof(tgt->last_timestamp));
-      tgt->next = NULL;
-
-      /* The caller's filter runs inside the walk so only ITS targets
-       * count toward the limit (2026-09-05: a 30-day TARGETS on a server
-       * with ~3000 targets listed one, because the first 3x<limit>
-       * window-matching keys in key order were other people's). */
-      if (filter && !filter(tgt->target, tgt->last_timestamp, filter_ctx)) {
-        MyFree(tgt);
-        rc = db_iter_next(it);
-        continue;
-      }
-
-      if (tail)
-        tail->next = tgt;
-      else
-        head = tgt;
-      tail = tgt;
-      count++;
-    }
-
-    rc = db_iter_next(it);
   }
-
-  db_iter_close(it);
-
-  *result = head;
-  return count;
+  if (w.count == 0)
+    return 0;
+  /* Newest first, then cut to max. */
+  arr = (struct HistoryTarget **)MyMalloc(sizeof(*arr) * (size_t)w.count);
+  for (i = 0, t = w.head; t; t = t->next)
+    arr[i++] = t;
+  qsort(arr, (size_t)w.count, sizeof(*arr), pm_target_newest_first);
+  n = (max > 0 && max < w.count) ? max : w.count;
+  for (i = 0; i < w.count; i++) {
+    arr[i]->next = (i + 1 < n) ? arr[i + 1] : NULL;
+    if (i >= n)
+      MyFree(arr[i]);
+  }
+  *result = arr[0];
+  MyFree(arr);
+  return n;
 }
 
 void history_free_messages(struct HistoryMessage *list)
@@ -3175,6 +3334,7 @@ void history_set_channel_removed_callback(history_channels_removed_cb cb)
  * next slice), never inside a store. */
 static void history_coverage_forward(void)
 {
+  (void)history_local_floor_ms();   /* an eviction raises the mark now (R40) */
   if (coverage_callback)
     coverage_callback();
 }
@@ -3193,6 +3353,963 @@ int history_coverage_days(void)
   return htc_effective_days(feature_int(FEAT_CHATHISTORY_RETENTION),
                             history_available ? htrim_coverage_floor_ms() : 0,
                             (uint64_t)time(NULL) * 1000ULL);
+}
+
+/* ---------------------------------------------------------------- */
+/* Receive windows (W5 Task 9, D2 = B)                                */
+/*                                                                    */
+/* A channel's record lists the windows during which this server had a */
+/* local member there, so received its traffic (P10 relays a channel's */
+/* messages only toward links with members behind them).  Only member  */
+/* transitions open and close windows -- never a row: a stored row,    */
+/* a REDACT tombstone for a parent this server does not hold included, */
+/* says nothing about what else was said meanwhile.  Every write is a  */
+/* read-modify-write of one small record (rcv_pack/rcv_unpack); the     */
+/* in-memory chptr->recv_open says whether this run has the window     */
+/* open and chptr->recv_open_since where it starts; history_recv_covers*/
+/* reads those, never the record's open_since, so while this run      */
+/* lasts a failed write leaves the record claiming LESS than was       */
+/* received (a stale open is ignored, and dropped by the next open).   */
+/* Not across a restart: a failed CLOSE leaves the record open, and    */
+/* the boot closes it at the last heartbeat less the slack             */
+/* (recv_boot_one), so it then claims the span from the real close to  */
+/* that heartbeat, which was not received (registered; W5 Task 15      */
+/* final fixes, M-3).  Every write                                     */
+/* takes the open start from memory too, so whatever narrows a window  */
+/* must narrow memory first: the local floor needs no clip there       */
+/* (history_recv_covers says no at or below it), a per-owner eviction  */
+/* does (history_recv_owner_trimmed).                                  */
+/* ---------------------------------------------------------------- */
+
+/** history_recv_link_up() ran: the first storage peer's burst after boot
+ * has ended, and windows open and close from now on. */
+static int history_recv_linked = 0;
+
+/** The receive windows' own heartbeat (fix round 1, R32): a meta row in
+ * the recv_windows CF holding the last time (epoch ms, 8 bytes LE) a build
+ * that keeps the windows was running -- written each minute, at shutdown,
+ * by no older build.  A restart closes what the last run left open there,
+ * never at a time an older build in between kept alive.  Its key starts
+ * with a NUL; a channel's key is its folded name (build_target_key), which
+ * is never empty and never holds a NUL, so the two cannot meet, and the
+ * casefold migration (mask 1u: the empty first component) leaves it as it
+ * is.  The boot walk skips it. */
+static const char recv_alive_key[] = "\0recv_alive";
+#define RECV_ALIVE_KLEN (sizeof(recv_alive_key) - 1)
+
+/** The received floor's high-water mark (Push D R40): the highest
+ * "rows at or before this may be gone" floor this store has applied --
+ * the trim's coverage floor or its retention cutoff -- which never goes
+ * down.  The floor history_local_floor_ms() computes can: CHATHISTORY_
+ * RETENTION is settable at run time (raised, or set to 0), the clock can
+ * step back, and the eviction floor is dropped once retention passes it.
+ * Rows deleted under a higher floor stay deleted, and a window or a stale
+ * closed interval over them would claim them again.  Kept in memory; on
+ * disk in recv_windows under its own NUL-prefixed meta key (as the
+ * heartbeat: no channel key can meet it, the casefold migration leaves
+ * it, the boot walk skips it), written with the heartbeat and at once on
+ * any rise the clock does not explain (recv_floor_note); read at boot
+ * before the boot close.  An older build ignores it. */
+static const char recv_floor_key[] = "\0recv_floor";
+#define RECV_FLOOR_KLEN (sizeof(recv_floor_key) - 1)
+static int64_t recv_floor_hw;           /**< the mark */
+static int64_t recv_floor_saved;        /**< the value last written */
+static int64_t recv_floor_saved_at;     /**< CurrentTime ms it was written */
+static int recv_floor_capping;          /**< the last raise was cut at now (R41) */
+
+/** The last time (epoch ms, 8 bytes LE) a storage peer was linked and caught
+ * up here (W5 Push F, I-1): a meta row in recv_windows under its own
+ * NUL-prefixed key, as the heartbeat and the floor (no channel key can meet
+ * it, the casefold migration leaves it, the boot walk skips it).  Written
+ * when the count of such peers turns non-zero (history_recv_peers_linked)
+ * and with every heartbeat while it is; never by an older build, which
+ * ignores it.  It outlives a restart, which the absence table (memory only)
+ * does not: read at boot, it says this server has had a storage peer, so
+ * until the first one is back (history_recv_link_up) a page over a span
+ * never received here may lack that peer's rows (history_recv_peer_missing)
+ * -- for at most the stale-data limit (STALE_AFTER) from the row's time.
+ * A server that never had a storage peer has none. */
+static const char recv_peer_key[] = "\0recv_peer";
+#define RECV_PEER_KLEN (sizeof(recv_peer_key) - 1)
+static uint64_t recv_peer_ms;           /**< the row's value (0: none) */
+static int recv_peers_now;              /**< storage peers linked right now */
+
+/** The heartbeat's period: ircd.c's minute timer (presence_alive_callback). */
+#define RECV_ALIVE_PERIOD_MS 60000LL
+/** How far a stored mark may legitimately pass the stored heartbeat (R42):
+ * the mark goes out in the heartbeat's batch, or alone by a raise between
+ * heartbeats -- at most one period after the last one -- plus one more
+ * period for a late tick (a main-loop stall delays the timer). */
+#define RECV_FLOOR_BOOT_SLACK_MS (2 * RECV_ALIVE_PERIOD_MS)
+
+static void recv_floor_write(void);
+
+uint64_t history_recv_now_ms(void)
+{
+  uint64_t wall = hlc_wall_clock_ms();
+  uint64_t hlc = hlc_global()->physical_ms;
+  return hlc > wall ? hlc : wall;
+}
+
+/** The floor as the trim applies it at @a now_ms with @a days of
+ * retention: the later of the coverage floor (the newest ms oldest-overall
+ * and emergency eviction deleted) and, when retention is set, one ms before
+ * now minus that many days (age-out deletes what is strictly older). */
+static uint64_t local_floor_at(uint64_t now_ms, int days)
+{
+  uint64_t floor = history_available ? htrim_coverage_floor_ms() : 0;
+
+  if (days > 0) {
+    uint64_t span = (uint64_t)days * 86400000ULL;
+    uint64_t gone = now_ms > span ? now_ms - span - 1 : 0;
+    if (gone > floor)
+      floor = gone;
+  }
+  return floor;
+}
+
+/** Raise the mark toward @a floor_ms during a run: max(mark, min(floor,
+ * now)), now being history_recv_now_ms() (the clock rows are stamped
+ * against), R41/R42.  A floor past now -- rows stamped ahead of this clock
+ * were deleted (a CH W row from the future, a clock that went back after
+ * an eviction) -- raises the mark only to now, so a run never writes a
+ * mark from the future.  Cutting never claims more: every span asked about
+ * is clamped to now (channel_span_clamp), so a floor at now refuses all of
+ * them as a floor past now would; while the floor stays past now, the mark
+ * keeps rising with now.  A mark already past now (one loaded while this
+ * clock is behind the store) is never lowered: that costs only federation
+ * until the clock passes it.  The cut is logged once per episode (the
+ * flag clears at the next raise that is not cut), not per call; the boot
+ * bound (history_recv_boot) is the only other cut, logged on its own.
+ * @return The mark. */
+static int64_t recv_floor_raise_now(uint64_t floor_ms, const char *what)
+{
+  int64_t now = (int64_t)history_recv_now_ms();
+  int capped = 0;
+  int64_t hw = rcv_floor_raise(&recv_floor_hw, (int64_t)floor_ms, now, &capped);
+
+  if (capped && !recv_floor_capping)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: the received floor's %s value %llu ms is past now "
+              "(%lld ms) -- rows stamped ahead of this clock were deleted, or "
+              "the clock is behind the store: raised only to now",
+              what, (unsigned long long)floor_ms, (long long)now);
+  recv_floor_capping = capped;
+  return hw;
+}
+
+/** Raise the high-water floor to @a floor_ms (recv_floor_raise_now) and
+ * write it at once when it rose by more than the clock explains: the
+ * retention horizon moving on rises with the clock and waits for the
+ * heartbeat; a lower retention or an eviction is written now.  Both the
+ * floor and its clock are whole seconds (CurrentTime, time(NULL)), so one
+ * second of rise beyond the elapsed time is still the clock's.
+ * @return The effective floor (the mark). */
+static uint64_t recv_floor_note(uint64_t floor_ms)
+{
+  int64_t now = (int64_t)CurrentTime * 1000LL;
+  int64_t hw = recv_floor_raise_now(floor_ms, "raised");
+
+  if (hw - recv_floor_saved > (now - recv_floor_saved_at) + 1000LL)
+    recv_floor_write();
+  return (uint64_t)hw;
+}
+
+uint64_t history_live_floor_ms(void)
+{
+  return local_floor_at((uint64_t)CurrentTime * 1000ULL,
+                        feature_int(FEAT_CHATHISTORY_RETENTION));
+}
+
+uint64_t history_local_floor_ms(void)
+{
+  return recv_floor_note(local_floor_at((uint64_t)CurrentTime * 1000ULL,
+                                        feature_int(FEAT_CHATHISTORY_RETENTION)));
+}
+
+/** The age-out about to run with @a p's clock and retention (history_trim_
+ * tick, before any slice): the floor it applies counts at once, at the
+ * trim's own clock, so a retention raised right after cannot lower what
+ * was deleted under it. */
+static void recv_floor_trim(uint64_t now_ms, int days)
+{
+  (void)recv_floor_note(local_floor_at(now_ms, days));
+}
+
+/** Write the high-water floor (recv_floor_key) alone. */
+static void recv_floor_write(void)
+{
+  unsigned char v[8];
+  struct db_writebatch *wb;
+  int64_t hw = recv_floor_hw;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  rcv_ms_pack(hw, v);
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return;
+  if (db_writebatch_put(wb, history_cf_recv, recv_floor_key, RECV_FLOOR_KLEN,
+                        v, sizeof v) == DB_OK
+      && db_writebatch_commit(wb, /*sync_durably=*/0) == DB_OK) {
+    recv_floor_saved = hw;
+    recv_floor_saved_at = (int64_t)CurrentTime * 1000LL;
+  }
+  db_writebatch_destroy(wb);
+}
+
+/** Write the heartbeat (recv_alive_key) as now, and the high-water floor
+ * (recv_floor_key, raised first to the floor as it is now) in the same
+ * batch. */
+static void recv_alive_write(void)
+{
+  unsigned char v[8], f[8];
+  uint64_t now = history_recv_now_ms();
+  struct db_writebatch *wb;
+  int64_t hw;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  hw = recv_floor_raise_now(history_live_floor_ms(), "heartbeat");
+  rcv_ms_pack((int64_t)now, v);
+  rcv_ms_pack(hw, f);
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return;
+  /* While a storage peer is linked the recv_peer row moves with the
+   * heartbeat (W5 Push F, I-1), in the same batch. */
+  if (db_writebatch_put(wb, history_cf_recv, recv_alive_key, RECV_ALIVE_KLEN,
+                        v, sizeof v) == DB_OK
+      && db_writebatch_put(wb, history_cf_recv, recv_floor_key, RECV_FLOOR_KLEN,
+                           f, sizeof f) == DB_OK
+      && (recv_peers_now <= 0
+          || db_writebatch_put(wb, history_cf_recv, recv_peer_key, RECV_PEER_KLEN,
+                               v, sizeof v) == DB_OK)
+      && db_writebatch_commit(wb, /*sync_durably=*/0) == DB_OK) {
+    recv_floor_saved = hw;
+    recv_floor_saved_at = (int64_t)CurrentTime * 1000LL;
+    if (recv_peers_now > 0)
+      recv_peer_ms = now;
+  }
+  db_writebatch_destroy(wb);
+}
+
+/** Write the recv_peer row (W5 Push F, I-1) alone, as now. */
+static void recv_peer_write(void)
+{
+  unsigned char v[8];
+  struct db_writebatch *wb;
+  uint64_t now = history_recv_now_ms();
+
+  if (!history_available || !history_cf_recv)
+    return;
+  rcv_ms_pack((int64_t)now, v);
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return;
+  if (db_writebatch_put(wb, history_cf_recv, recv_peer_key, RECV_PEER_KLEN,
+                        v, sizeof v) == DB_OK
+      && db_writebatch_commit(wb, /*sync_durably=*/0) == DB_OK)
+    recv_peer_ms = now;
+  else
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: the receive windows' storage-peer mark not stored (%s); "
+              "a restart before the next heartbeat may answer pages over spans "
+              "never received here complete until a storage peer links",
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
+  db_writebatch_destroy(wb);
+}
+
+void history_recv_peers_linked(int n)
+{
+  int was = recv_peers_now;
+
+  recv_peers_now = n > 0 ? n : 0;
+  if (recv_peers_now > 0 && was <= 0)
+    recv_peer_write();
+}
+
+int history_recv_peer_missing(void)
+{
+  uint64_t floor;
+
+  if (history_recv_linked || !recv_peer_ms)
+    return 0;
+  /* As an open absence is forgotten (m_chathistory.c absence_forget): a
+   * storage peer not linked for longer than the stale-data limit
+   * (STALE_AFTER) is forgotten, and what it stored is stale by then. */
+  if (stale_absence_forgotten((time_t)(recv_peer_ms / 1000ULL), 0,
+                              (time_t)(history_recv_now_ms() / 1000ULL),
+                              stale_limit()))
+    return 0;
+  /* As an absence ages out: once every row of the time this server last had
+   * a storage peer may be gone here, no page can be missing one of that
+   * peer's rows from then (Push D review I-1's rule, absence_overlap). */
+  floor = history_live_floor_ms();
+  return !floor || recv_peer_ms > floor;
+}
+
+void history_recv_alive_tick(void)
+{
+  recv_alive_write();
+}
+
+/** The meta row under @a key (epoch ms, rcv_ms_unpack), 0 when there is
+ * none or it cannot be read. */
+static uint64_t recv_meta_read(const char *key, size_t klen)
+{
+  struct db_val v = { NULL, 0 };
+  int64_t ms = 0;
+
+  if (db_get(history_db_env, history_cf_recv, key, klen, NULL, &v) != DB_OK)
+    return 0;
+  if (rcv_ms_unpack((const unsigned char *)v.base, v.len, &ms) != 0 || ms < 0)
+    ms = 0;
+  db_val_free(&v);
+  return (uint64_t)ms;
+}
+
+/** The heartbeat the last run left (epoch ms), 0 when there is none or it
+ * cannot be read. */
+static uint64_t recv_alive_read(void)
+{
+  return recv_meta_read(recv_alive_key, RECV_ALIVE_KLEN);
+}
+
+/** Read the record under @a key into *@a r (zeroed when there is none).
+ * @return 1 read, 0 none, -1 a read error or a record that does not
+ * decode (*@a r zeroed: the caller starts over, claiming less). */
+static int recv_read(const char *key, int klen, struct rcv_record *r)
+{
+  struct db_val v = { NULL, 0 };
+  int rc;
+
+  memset(r, 0, sizeof *r);
+  rc = db_get(history_db_env, history_cf_recv, key, (size_t)klen, NULL, &v);
+  if (rc == DB_NOTFOUND)
+    return 0;
+  if (rc != DB_OK)
+    return -1;
+  rc = (v.base && rcv_unpack((const unsigned char *)v.base, v.len, r) == 0) ? 1 : -1;
+  db_val_free(&v);
+  if (rc < 0)
+    memset(r, 0, sizeof *r);
+  return rc;
+}
+
+/** Stage *@a r under @a key on @a wb: a delete when it holds nothing (no
+ * interval, no open window).  @return DB_OK or the failing status. */
+static int recv_stage(struct db_writebatch *wb, const char *key, int klen,
+                      const struct rcv_record *r)
+{
+  unsigned char buf[2 + 8 + RCV_MAX * 16];
+  int n;
+
+  if (r->count == 0 && r->open_since == 0)
+    return db_writebatch_del(wb, history_cf_recv, key, (size_t)klen);
+  n = rcv_pack(r, buf, sizeof buf);
+  if (n < 0)
+    return DB_ERR_OTHER;
+  return db_writebatch_put(wb, history_cf_recv, key, (size_t)klen, buf, (size_t)n);
+}
+
+/** Write *@a r under @a key in its own batch; a failure is logged with
+ * @a what and @a chname (the record then claims less than was received,
+ * or a stale open that history_recv_covers ignores). */
+static void recv_write(const char *key, int klen, const struct rcv_record *r,
+                       const char *what, const char *chname)
+{
+  struct db_writebatch *wb = db_writebatch_new(history_db_env);
+  int rc = wb ? recv_stage(wb, key, klen, r) : DB_ERR_MEMORY;
+
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive window %s for %s not stored: %s (%s)", what,
+              chname, db_strerror(rc),
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
+  if (wb)
+    db_writebatch_destroy(wb);
+}
+
+/** Where a window that is not a creation opens: RCV_CLOSE_SLACK_MS after
+ * @a now (fix round 1, M4) -- traffic stamped after this server's JOIN,
+ * but sent before the JOIN reached the sender's server, is not routed
+ * here, as at the close (rcv_close backdates by the same slack). */
+static int64_t recv_open_late(uint64_t now)
+{
+  return (int64_t)(now + RCV_CLOSE_SLACK_MS);
+}
+
+/** Is @a chptr's one real member (users == 1) also everyone else there:
+ * every other member is one of its own session's aliases? */
+static int recv_sole_session(const struct Channel *chptr)
+{
+  const struct Membership *m;
+  const struct Client *real = NULL;
+
+  if (chptr->users != 1)
+    return 0;
+  for (m = chptr->members; m; m = m->next_member)
+    if (!IsMemberAlias(m)) {
+      real = m->user;
+      break;
+    }
+  if (!real)
+    return 0;
+  for (m = chptr->members; m; m = m->next_member)
+    if (IsMemberAlias(m) && cli_alias_primary(m->user) != real)
+      return 0;
+  return 1;
+}
+
+/** Where a window opened after link-up starts: the channel's creation when
+ * this very join created it (its creationtime is this second: get_channel
+ * stamps TStime() for a local creator), its one member's session is all
+ * that is there (its own devices may have joined with it, in either order:
+ * fix round 1, M7) -- nobody could have spoken there before -- and the
+ * store has kept the channel's rows since the creation (R43:
+ * chptr->recv_shut, set whenever channel_store_open() was seen failing --
+ * the creator's own rows were refused meanwhile); otherwise
+ * recv_open_late().  A channel kept alive empty (+z, an Apass, a delayed
+ * destruct) may have had remote members who spoke while this server had
+ * none: its creation is not a safe start. */
+static int64_t recv_open_start(const struct Channel *chptr, uint64_t now)
+{
+  if (rcv_creation_start_ok((int64_t)chptr->creationtime, (int64_t)TStime(),
+                            recv_sole_session(chptr), chptr->recv_shut)) {
+    uint64_t c = (uint64_t)chptr->creationtime * 1000ULL;
+    return (int64_t)(c < now ? c : now);
+  }
+  return recv_open_late(now);
+}
+
+/** history_recv_update()'s decision for @a chptr, made in memory: whether
+ * its window opens (1), closes (0) or stays as it is (-1).  On a
+ * transition chptr->recv_open and recv_open_since move here, whatever the
+ * record write does: this run received from here on (an open), or no
+ * longer does (a close); *@a was_since and *@a now are what the record
+ * write needs. */
+static int recv_decide(struct Channel *chptr, int64_t *was_since, uint64_t *now)
+{
+  int want;
+
+  /* The window is open only while a local member is here AND the store
+   * keeps the channel's rows (R43: channel_store_open, the storage gate's
+   * channel half), so storage covers whatever the window claims.  A
+   * failure of the latter is remembered: no later window starts at the
+   * creation (recv_open_start). */
+  if (!channel_store_open(chptr)) {
+    chptr->recv_shut = 1;
+    want = 0;
+  } else
+    want = channel_has_local_member(chptr);
+  if (!history_recv_linked)
+    return -1;
+  if (want == (chptr->recv_open != 0))
+    return -1;                                  /* no transition */
+  *now = history_recv_now_ms();
+  *was_since = chptr->recv_open_since;
+  chptr->recv_open = (unsigned char)want;
+  chptr->recv_open_since = want ? recv_open_start(chptr, *now) : 0;
+  return want;
+}
+
+/** The record @a chptr's transition (recv_decide: @a want, @a was_since,
+ * @a now) leaves, into *@a r, under the key built into @a key (*@a klen),
+ * clipped at @a floor (0: none).  @return 0, or -1 when there is no store
+ * or no key (nothing to write). */
+static int recv_transition_record(const struct Channel *chptr, int want,
+                                  int64_t was_since, uint64_t now,
+                                  uint64_t floor, char *key, size_t keysize,
+                                  int *klen, struct rcv_record *r)
+{
+  if (!history_available || !history_cf_recv)
+    return -1;
+  *klen = build_target_key(key, keysize, chptr->chname);
+  if (*klen < 0)
+    return -1;
+  (void)recv_read(key, *klen, r);               /* unreadable: start over */
+  /* The record's own open_since is never used: memory says where this
+   * run's window started.  A stale one on disk (a write that failed) is
+   * dropped on an open, and a close records the window memory had. */
+  if (want) {
+    r->open_since = 0;
+    rcv_open(r, chptr->recv_open_since);
+  } else {
+    r->open_since = was_since;
+    rcv_close(r, (int64_t)now);
+  }
+  if (floor)
+    rcv_clip(r, (int64_t)floor);
+  return 0;
+}
+
+void history_recv_update(struct Channel *chptr)
+{
+  char key[CHANNELLEN + 2];
+  struct rcv_record r;
+  uint64_t now = 0;
+  int64_t was_since = 0;
+  int want, klen;
+
+  if (!chptr)
+    return;
+  want = recv_decide(chptr, &was_since, &now);
+  if (want < 0)
+    return;
+  if (recv_transition_record(chptr, want, was_since, now,
+                             history_local_floor_ms(), key, sizeof key,
+                             &klen, &r) < 0)
+    return;
+  recv_write(key, klen, &r, want ? "open" : "close", chptr->chname);
+}
+
+/** A channel row this server received was not stored (a failed write, a
+ * row the trim record refuses, a key that does not fit; push review m1):
+ * the store no longer holds all of what the window claims.  The window is
+ * dropped in memory at once -- the channel counts as not received until
+ * its next local member change opens a new one -- and, best effort, on
+ * disk: the window memory had open is closed before the row's time when
+ * the row is inside it, else closed and every interval clipped up to the
+ * row's time (an older interval may hold it); an open on disk that memory
+ * does not have is stale and dropped.  @a timestamp is the row's
+ * "sec.mmm". */
+static void history_recv_store_lost(const char *target, const char *timestamp)
+{
+  char key[CHANNELLEN + 2];
+  struct rcv_record r;
+  struct Channel *chptr;
+  int64_t row, now, was_since = 0;
+  int klen;
+
+  if (!target || !IsChannelName(target))
+    return;
+  if ((chptr = FindChannel(target))) {
+    if (chptr->recv_open)
+      was_since = chptr->recv_open_since;
+    chptr->recv_open = 0;
+    chptr->recv_open_since = 0;
+  }
+  if (!history_available || !history_cf_recv
+      || (klen = build_target_key(key, sizeof key, target)) < 0
+      || recv_read(key, klen, &r) != 1)
+    return;
+  now = (int64_t)history_recv_now_ms();
+  row = timestamp ? (int64_t)history_parse_ms(timestamp) : 0;
+  /* The open window is the one memory had (0: none this run); a stale
+   * open on disk is never this run's. */
+  r.open_since = was_since;
+  if (r.open_since && row >= r.open_since)
+    rcv_close(&r, row < now ? row : now);
+  else {
+    rcv_close(&r, now);               /* no-op when none was open */
+    if (row > 0)
+      rcv_clip(&r, row);
+  }
+  recv_write(key, klen, &r, "drop (row not stored)", target);
+}
+
+void history_recv_link_up(void)
+{
+  struct Channel *chptr;
+  struct db_writebatch *wb;
+  uint64_t now, floor;
+  unsigned int opened = 0;
+  int rc = DB_OK;
+
+  if (history_recv_linked)
+    return;
+  history_recv_linked = 1;
+  if (!history_available || !history_cf_recv)
+    return;
+  wb = db_writebatch_new(history_db_env);
+  if (!wb) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows not opened at link-up (no batch); "
+              "they open as members join");
+    return;
+  }
+  now = history_recv_now_ms();
+  floor = history_local_floor_ms();
+  for (chptr = GlobalChannelList; chptr; chptr = chptr->next) {
+    char key[CHANNELLEN + 2];
+    struct rcv_record r;
+    int klen;
+
+    if (chptr->recv_open || !channel_has_local_member(chptr)
+        || !channel_store_open(chptr))       /* R43: the store refuses its rows */
+      continue;
+    klen = build_target_key(key, sizeof key, chptr->chname);
+    if (klen < 0)
+      continue;
+    (void)recv_read(key, klen, &r);
+    r.open_since = 0;   /* boot closed it; one left open is not this run's */
+    rcv_open(&r, recv_open_late(now));
+    if (floor)
+      rcv_clip(&r, (int64_t)floor);
+    if ((rc = recv_stage(wb, key, klen, &r)) != DB_OK)
+      break;
+    chptr->recv_open = 1;
+    chptr->recv_open_since = recv_open_late(now);
+    opened++;
+  }
+  if (rc == DB_OK && opened)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows at link-up not stored: %s (%s); "
+              "channels left unopened federate until a local member change "
+              "opens them, opened ones with no record yet until their window "
+              "closes (the last local member leaves)",
+              db_strerror(rc),
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
+  else
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "history: the first storage peer's burst ended: receive "
+              "windows opened for %u channel%s", opened, opened == 1 ? "" : "s");
+}
+
+void history_recv_recheck_all(void)
+{
+  struct Channel *chptr;
+  struct db_writebatch *wb = NULL;
+  uint64_t floor = 0;
+  unsigned int opened = 0, closed = 0;
+  int rc = DB_OK;
+
+  if (history_available && history_cf_recv && history_recv_linked) {
+    wb = db_writebatch_new(history_db_env);
+    floor = history_local_floor_ms();
+  }
+  /* Every channel's decision is made in memory (recv_decide), and the
+   * records of the ones that move go out in ONE batch, as at link-up: a
+   * SET or a rehash can move every channel at once.  A record not written
+   * (no batch, a staging or commit failure) stays as it was on disk.  While
+   * this run lasts that claims no more than was received: the windows are
+   * read from memory, and a stale open on disk is dropped by the next open.
+   * Across a restart a failed CLOSE claims more: the record is still open,
+   * and the boot closes it at the last heartbeat less the slack
+   * (recv_boot_one), past the real close (registered; W5 Task 15 final
+   * fixes, M-3). */
+  for (chptr = GlobalChannelList; chptr; chptr = chptr->next) {
+    char key[CHANNELLEN + 2];
+    struct rcv_record r;
+    uint64_t now = 0;
+    int64_t was_since = 0;
+    int want, klen;
+
+    want = recv_decide(chptr, &was_since, &now);
+    if (want < 0)
+      continue;
+    if (want)
+      opened++;
+    else
+      closed++;
+    if (!wb || rc != DB_OK
+        || recv_transition_record(chptr, want, was_since, now, floor, key,
+                                  sizeof key, &klen, &r) < 0)
+      continue;
+    rc = recv_stage(wb, key, klen, &r);
+  }
+  if (wb) {
+    if (rc == DB_OK && (opened || closed))
+      rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+    db_writebatch_destroy(wb);
+  } else if (opened || closed)
+    rc = DB_ERR_MEMORY;
+  if (rc != DB_OK && history_available && history_cf_recv)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows re-decided for "
+              "CHATHISTORY_REQUIRE_AUTH (%u opened, %u closed) not stored: "
+              "%s (%s); until rewritten those records claim less than was "
+              "received (a close not stored: more, after a restart)",
+              opened, closed, db_strerror(rc),
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
+  else if (opened || closed)
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "history: CHATHISTORY_REQUIRE_AUTH changed: receive windows "
+              "opened for %u channel%s, closed for %u", opened,
+              opened == 1 ? "" : "s", closed);
+}
+
+void history_recv_reset(struct Channel *chptr)
+{
+  char key[CHANNELLEN + 2];
+  struct rcv_record r;
+  int klen;
+
+  if (!chptr)
+    return;
+  /* The open window starts over in memory first, whatever the write does:
+   * nothing before now counts as received any more. */
+  if (chptr->recv_open)
+    chptr->recv_open_since = recv_open_late(history_recv_now_ms());
+  if (!history_available || !history_cf_recv)
+    return;
+  klen = build_target_key(key, sizeof key, chptr->chname);
+  if (klen < 0)
+    return;
+  /* Nothing recorded and nothing open: nothing to write (a burst resets
+   * every channel new to this server). */
+  if (!chptr->recv_open
+      && db_exists(history_db_env, history_cf_recv, key, (size_t)klen,
+                   NULL) == DB_NOTFOUND)
+    return;
+  memset(&r, 0, sizeof r);
+  if (chptr->recv_open)
+    rcv_open(&r, chptr->recv_open_since);
+  recv_write(key, klen, &r, "reset", chptr->chname);
+}
+
+void history_recv_rename(struct Channel *chptr, const char *oldname)
+{
+  char key[CHANNELLEN + 2];
+  struct rcv_record r;
+  int64_t was_since;
+  int klen;
+
+  if (!chptr || !oldname || !chptr->recv_open)
+    return;                                     /* nothing open */
+  was_since = chptr->recv_open_since;
+  chptr->recv_open = 0;
+  chptr->recv_open_since = 0;
+  if (history_available && history_cf_recv
+      && (klen = build_target_key(key, sizeof key, oldname)) >= 0) {
+    uint64_t floor = history_local_floor_ms();
+    (void)recv_read(key, klen, &r);
+    r.open_since = was_since;                   /* memory's window, never the disk's */
+    rcv_close(&r, (int64_t)history_recv_now_ms());
+    if (floor)
+      rcv_clip(&r, (int64_t)floor);
+    recv_write(key, klen, &r, "close (rename)", oldname);
+  }
+  history_recv_update(chptr);                   /* open under the new name */
+}
+
+int history_recv_covers(const char *chname, uint64_t lo_ms, uint64_t hi_ms)
+{
+  char key[CHANNELLEN + 2];
+  struct rcv_record r;
+  struct Channel *chptr;
+  uint64_t floor;
+  int klen;
+
+  if (!chname || !history_available || !history_cf_recv)
+    return 0;
+  floor = history_local_floor_ms();
+  if (floor && lo_ms <= floor)
+    return 0;           /* rows there may be gone (the floor is the newest
+                         * ms that may be deleted, as rcv_clip reads it) */
+  klen = build_target_key(key, sizeof key, chname);
+  if (klen < 0 || recv_read(key, klen, &r) != 1)
+    return 0;
+  /* The open window is this run's, as memory has it: the record's
+   * open_since is never trusted.  A failed write can leave it stale -- an
+   * open that was never closed on disk, or one from before a store loss
+   * (history_recv_store_lost) or a reset whose own write failed too -- and
+   * it would claim what this run never received (Push D review m2). */
+  chptr = FindChannel(chname);
+  r.open_since = (chptr && chptr->recv_open) ? chptr->recv_open_since : 0;
+  return rcv_covers(&r, (int64_t)lo_ms, (int64_t)hi_ms,
+                    (int64_t)history_recv_now_ms());
+}
+
+/** history_recv_boot's work on one stored record (@a k, @a kl; value
+ * @a v, @a vl): staged on @a wb when it changed, counted in @a n
+ * ([0] closed, [1] deleted, [2] rewritten).  A window left open closes at
+ * @a alive_ms (the heartbeat; less the slack), or, with no heartbeat
+ * (@a alive_ms 0), is dropped: nothing says how long it stayed open.
+ * @return DB_OK or the failing batch status. */
+static int recv_boot_one(struct db_writebatch *wb, const void *k, size_t kl,
+                         const void *v, size_t vl, uint64_t alive_ms,
+                         uint64_t floor, unsigned int n[3])
+{
+  unsigned char buf[2 + 8 + RCV_MAX * 16];
+  struct rcv_record r;
+  int len;
+
+  if (!k || !kl || kl > CHANNELLEN + 1 || ((const char *)k)[0] == '\0')
+    return DB_OK;                   /* a meta row (the heartbeat, the high-water
+                                     * floor, the storage-peer mark), not a
+                                     * channel's key */
+  if (!v || rcv_unpack((const unsigned char *)v, vl, &r) != 0) {
+    /* Undecodable: what it claimed is unknown, so it claims nothing. */
+    n[1]++;
+    return db_writebatch_del(wb, history_cf_recv, k, kl);
+  }
+  if (r.open_since) {
+    n[0]++;
+    if (alive_ms)
+      rcv_boot_close(&r, (int64_t)alive_ms);
+    else
+      r.open_since = 0;
+  }
+  if (floor)
+    rcv_clip(&r, (int64_t)floor);
+  if (r.count == 0) {
+    n[1]++;
+    return db_writebatch_del(wb, history_cf_recv, k, kl);
+  }
+  len = rcv_pack(&r, buf, sizeof buf);
+  if (len < 0 || ((size_t)len == vl && memcmp(buf, v, vl) == 0))
+    return DB_OK;                               /* unchanged */
+  n[2]++;
+  return db_writebatch_put(wb, history_cf_recv, k, kl, buf, (size_t)len);
+}
+
+void history_recv_boot(void)
+{
+  struct db_iter *it;
+  struct db_writebatch *wb;
+  uint64_t floor, alive_ms;
+  unsigned int n[3] = { 0, 0, 0 };
+  int rc;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  /* The last time a build that keeps the windows was running (R32): never
+   * the newest row or presence's stamp, which an older build in between
+   * keeps writing while it leaves the windows as they were. */
+  alive_ms = recv_alive_read();
+  /* The high-water floor the last run applied (R40), before anything
+   * clips: a retention raised across the restart must not lower it.  It is
+   * bounded by the last run's own clock, not this run's (R42): the HLC
+   * restarts from the wall clock, and a clock behind the store would cut a
+   * legitimate mark.  The bound is the later of the stored heartbeat plus
+   * RECV_FLOOR_BOOT_SLACK_MS (same clock, same batch) and this run's now; a
+   * mark beyond it is corrupt or forged, is cut there, logged and written
+   * back.  With no heartbeat (a first boot) now alone bounds it.  With no
+   * key the floor as it is now starts the mark.  An older build may have
+   * deleted under a higher floor (the Push C build runs age-out and writes
+   * no key), but no record it left matters: there are no window records
+   * before Push D, and R34 resets every pre-restart record at the first
+   * burst. */
+  {
+    int64_t saved = (int64_t)recv_meta_read(recv_floor_key, RECV_FLOOR_KLEN);
+    int64_t now = (int64_t)history_recv_now_ms();
+    int cut = 0;
+    int64_t keep = rcv_floor_boot_bound(saved, (int64_t)alive_ms,
+                                        RECV_FLOOR_BOOT_SLACK_MS, now, &cut);
+
+    if (keep > recv_floor_hw)
+      recv_floor_hw = keep;               /* never lowered, never cut to now */
+    recv_floor_saved = saved;
+    recv_floor_saved_at = (int64_t)CurrentTime * 1000LL;
+    if (cut) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "history: the stored received floor %lld ms is beyond the "
+                "last heartbeat (%llu ms) and now (%lld ms) -- a corrupt or "
+                "forged key: cut to %lld ms", (long long)saved,
+                (unsigned long long)alive_ms, (long long)now, (long long)keep);
+      recv_floor_write();
+    }
+  }
+  /* The last time the last run had a storage peer linked (W5 Push F, I-1),
+   * kept as it is: until a storage peer is back, a page over a span never
+   * received here may lack its rows (history_recv_peer_missing). */
+  recv_peer_ms = recv_meta_read(recv_peer_key, RECV_PEER_KLEN);
+  it = db_iter_open(history_db_env, history_cf_recv, NULL);
+  wb = it ? db_writebatch_new(history_db_env) : NULL;
+  if (!it || !wb) {
+    if (it)
+      db_iter_close(it);
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows not boot-closed (no iterator or "
+              "batch); a window left open is ignored until it reopens");
+    return;
+  }
+  floor = history_local_floor_ms();
+  rc = db_iter_seek_first(it);
+  if (rc == DB_NOTFOUND)
+    rc = DB_OK;                                 /* an empty CF */
+  while (rc == DB_OK && db_iter_valid(it)) {
+    size_t kl = 0, vl = 0;
+    const void *k = db_iter_key(it, &kl);
+    const void *v = db_iter_value(it, &vl);
+
+    rc = recv_boot_one(wb, k, kl, v, vl, alive_ms, floor, n);
+    if (rc == DB_OK)
+      (void)db_iter_next(it);
+  }
+  db_iter_close(it);
+  if (rc == DB_OK && db_writebatch_count(wb) > 0)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows not boot-closed: %s (%s); a window "
+              "left open is ignored until it reopens", db_strerror(rc),
+              db_env_last_error(history_db_env)
+                ? db_env_last_error(history_db_env) : "no backend detail");
+  else if (n[0] || n[1] || n[2])
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "history: receive windows: %u left open closed at %s%llu ms, "
+              "%u emptied records deleted, %u rewritten", n[0],
+              alive_ms ? "" : "(no heartbeat: dropped) ",
+              (unsigned long long)alive_ms, n[1], n[2]);
+}
+
+/** The trim's owner-trimmed callback (Q1): a per-owner eviction deleted
+ * rows up to @a newest_ms[i] in @a targets[i] while other owners' rows
+ * there stay, and it moves no floor, so nothing up to that time counts as
+ * received any more.  Each channel's open window is clipped there in
+ * memory first -- chptr->recv_open_since is what history_recv_covers
+ * reads and what every later write records (Push D final review) -- for a
+ * channel with no record too; then its record, all in one batch (a target
+ * with no record has nothing more to clip).  A PM pair key is not a
+ * channel (PM pages keep the short-page rule). */
+static void history_recv_owner_trimmed(const char *const *targets,
+                                       const uint64_t *newest_ms, int count)
+{
+  struct db_writebatch *wb = NULL;
+  int i, rc = DB_OK, staged = 0;
+
+  /* Memory first, every target, in a pass of its own: a failed batch
+   * below must not leave a later target's open window unclipped. */
+  for (i = 0; i < count; i++) {
+    struct Channel *chptr;
+
+    if (targets[i] && IsChannelName(targets[i])
+        && (chptr = FindChannel(targets[i])) && chptr->recv_open
+        && chptr->recv_open_since <= (int64_t)newest_ms[i])
+      chptr->recv_open_since = (int64_t)newest_ms[i] + 1;
+  }
+  if (!history_available || !history_cf_recv)
+    return;
+  for (i = 0; i < count && rc == DB_OK; i++) {
+    char key[CHANNELLEN + 2];
+    struct rcv_record r;
+    int klen;
+
+    if (!targets[i] || !IsChannelName(targets[i]))
+      continue;
+    klen = build_target_key(key, sizeof key, targets[i]);
+    if (klen < 0 || recv_read(key, klen, &r) != 1)
+      continue;
+    rcv_clip(&r, (int64_t)newest_ms[i]);
+    if (!wb && !(wb = db_writebatch_new(history_db_env))) {
+      rc = DB_ERR_MEMORY;
+      break;
+    }
+    rc = recv_stage(wb, key, klen, &r);
+    staged++;
+  }
+  if (rc == DB_OK && staged)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  if (wb)
+    db_writebatch_destroy(wb);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: receive windows not clipped after an owner trim: %s; "
+              "pages over the trimmed rows may not federate",
+              db_strerror(rc));
 }
 
 /* ---- redaction catch-up index: scan + watermark (design B) ---------- */
@@ -3302,10 +4419,13 @@ int history_pm_target_has_sessid(const char *target, const char *sessid)
   /* The vendor-tag forms prepended at store time: see ircd_relay.c
    * store_private_history's Phase 5a block.  Current records carry the
    * evilnet-org form; records stored before 2026-08-29 carry the
-   * legacy afternet form (both namespaces are reserved from client
-   * tags at capture -- is_reserved_vendor_tag -- so neither is
-   * forgeable in NEW records; pre-reservation legacy poison is the
-   * same accepted residue as 3ab3038's). */
+   * legacy afternet form.  `sid` is one of the specific NAMES
+   * reserved under `+evilnet.github.io/` from client tags at capture
+   * (is_reserved_vendor_tag) -- not the whole namespace anymore
+   * (Seance may use the rest of it) -- while the legacy
+   * `+afternet.org/` namespace stays reserved whole.  Either way
+   * `sid` is unforgeable in NEW records; pre-reservation legacy
+   * poison is the same accepted residue as 3ab3038's. */
   ircd_snprintf(0, needles[0], sizeof(needles[0]),
                 "+evilnet.github.io/sid=%s", sessid);
   ircd_snprintf(0, needles[1], sizeof(needles[1]),
@@ -3330,9 +4450,10 @@ int history_pm_target_has_sessid(const char *target, const char *sessid)
      * immediately after a ';' separator): the server prepends its sid
      * tag at position 0, so an unanchored strstr would also accept the
      * needle as a substring of a longer client-supplied tag value.
-     * (Both vendor namespaces are reserved from client tags at
-     * capture, so a client cannot plant either needle in new
-     * records.) */
+     * (`sid` is one of the specific NAMES reserved under
+     * `+evilnet.github.io/` from client tags at capture, and the
+     * legacy `+afternet.org/` namespace stays reserved whole, so a
+     * client cannot plant either needle in new records.) */
     if (!m->client_tags[0])
       continue;
     for (ni = 0; ni < n_needles && !found; ni++) {
@@ -3350,6 +4471,53 @@ int history_pm_target_has_sessid(const char *target, const char *sessid)
 
   history_free_messages(messages);
   return found;
+}
+
+/** The mint time a msgid a client handed back as a CHATHISTORY selector
+ * carries, as a key timestamp ("sec.mmm"): only an id of exactly the form
+ * this server family mints, stamped no further ahead than the HLC's
+ * forward slack past the later of the wall clock and this server's own
+ * HLC (msgid_decode_ref_time_ms, hlc_reference_now_ms: after a clock step
+ * back the HLC stays ahead, and the ids this server mints meanwhile with
+ * it).
+ * @return 0 (@a timestamp filled), or -1: not a time. */
+static int msgid_ref_mint_timestamp(const char *msgid, char *timestamp)
+{
+  uint64_t ms = msgid_decode_ref_time_ms(msgid,
+                                         hlc_reference_now_ms(hlc_global(),
+                                                              hlc_wall_clock_ms()),
+                                         hlc_max_forward_ms());
+  if (!ms)
+    return -1;
+  ircd_snprintf(0, timestamp, HISTORY_TIMESTAMP_LEN, "%llu.%03llu",
+                (unsigned long long)(ms / 1000),
+                (unsigned long long)(ms % 1000));
+  return 0;
+}
+
+int history_msgid_ref_timestamp(const char *target, const char *msgid,
+                                char *timestamp)
+{
+  char held[CHANNELLEN + PM_PAIRKEY_BUFSIZE + 2];
+  int rc;
+
+  if (!history_available || !target || !*target || !msgid || !*msgid)
+    return -1;
+
+  /* A row of @a target: its own index row (msgid\0target), or a legacy
+   * bare-msgid row whose value names this target.  Never another target's
+   * row -- its stamp would say when a message the requester may not see
+   * was stored, and a legacy id (no time inside) would resolve only
+   * because some other conversation holds it (#214). */
+  rc = msgid_index_resolve(msgid, target, NULL, timestamp, held, sizeof(held));
+  if (rc == 0 && ircd_strcmp(held, target) == 0)
+    return 0;
+
+  /* Not this target's (never stored here, aged out, another target's):
+   * the id's own mint time, when it is an id this family mints. */
+  if (msgid_ref_mint_timestamp(msgid, timestamp) == 0)
+    return 1;
+  return -1;
 }
 
 int history_msgid_to_timestamp(const char *msgid, char *timestamp)
@@ -3370,9 +4538,12 @@ int history_msgid_to_timestamp(const char *msgid, char *timestamp)
      * itself carries its mint time since the 2026-09 repack -- decode
      * it so cursors and refs degrade to a time anchor instead of
      * failing.  Legacy/garbage ids decode to 0 and keep the old
-     * failure path. */
+     * failure path.  No forward bound here: the callers are this
+     * server's own reads (an ATTACH cursor naming the last message the
+     * client saw, a stored REDACT's target), and an id minted while
+     * this server's clock ran ahead is still that message's time. */
     uint64_t ms = msgid_decode_time_ms(msgid);
-    if (ms != 0) {
+    if (ms) {
       ircd_snprintf(0, timestamp, HISTORY_TIMESTAMP_LEN, "%llu.%03llu",
                     (unsigned long long)(ms / 1000),
                     (unsigned long long)(ms % 1000));
@@ -3390,6 +4561,21 @@ int history_msgid_to_timestamp(const char *msgid, char *timestamp)
     return -1;
   }
   return 0;
+}
+
+/** See include/history.h. */
+int history_lookup_live_message(const char *target, const char *msgid,
+                                struct HistoryMessage **msg)
+{
+  int rc = history_lookup_message(target, msgid, msg);
+
+  if (rc == 0 && *msg
+      && !row_incarnation_ok(*msg, history_live_incarnation(target))) {
+    history_free_messages(*msg);
+    *msg = NULL;
+    return 1;
+  }
+  return rc;
 }
 
 int history_lookup_message(const char *target, const char *msgid,
@@ -3504,8 +4690,14 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
   /* Pin a snapshot so the reply-index walks and main-DBI gets see the
    * same point-in-time view. */
   snap = db_snapshot_new(history_db_env);
-  if (!snap)
+  if (!snap) {
+    /* No child of any row can be read: each may be redacted (fail closed,
+     * W5 Task 15 fix round 1; the page's redaction filter hides them). */
+    for (msg = messages; msg; msg = msg->next)
+      if (!msg->is_context)
+        msg->ctx_unread = 1;
     return 0;
+  }
 
   /* One iterator per message, bounded to exactly that message's
    * children (history_prefix_iter): most messages have none, and an
@@ -3528,8 +4720,10 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
     if (plen < 0)
       continue;
     ri_it = history_prefix_iter(history_cf_reply, snap, prefix, (size_t)plen);
-    if (!ri_it)
+    if (!ri_it) {
+      msg->ctx_unread = 1;   /* its children cannot be walked: fail closed */
       continue;
+    }
 
     rc = db_iter_seek_first(ri_it);
     while (rc == DB_OK && db_iter_valid(ri_it)) {
@@ -3585,13 +4779,21 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
 
         grc = db_get(history_db_env, history_cf_messages,
                      main_keybuf, main_keylen, snap, &main_val);
-        if (grc != DB_OK)
+        if (grc != DB_OK) {
+          /* A child that is gone is not a REDACT.  One that could not be
+           * read may be: the row is hidden rather than shown with a
+           * redaction this walk could not see (W5 Task 15 fix round 1,
+           * as history_message_is_redacted's -1). */
+          if (grc != DB_NOTFOUND)
+            msg->ctx_unread = 1;
           goto next_child;
+        }
 
         ctx = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
         if (history_deserialize_record(main_val.base, main_val.len, ctx) != 0) {
           MyFree(ctx);
           db_val_free(&main_val);
+          msg->ctx_unread = 1;   /* an undecodable child may be a REDACT */
           goto next_child;
         }
         db_val_free(&main_val);
@@ -3629,6 +4831,8 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
 next_child:
       rc = db_iter_next(ri_it);
     }
+    if (rc != DB_OK && rc != DB_NOTFOUND)
+      msg->ctx_unread = 1;   /* the walk ended on an error, not at its end */
     db_iter_close(ri_it);
   }
 
@@ -3659,17 +4863,25 @@ int history_redact_message(const char *target, const char *msgid)
   return 0;
 }
 
-int history_message_is_redacted(const char *target, const char *msgid)
+/** history_message_is_redacted's walk, read in @a snap.  Each child's
+ * entry value says what links it (ri_link_kind): a REDACT link answers
+ * yes with no fetch; any other typed child is skipped with no fetch and
+ * never counted -- one iterator step each, uncapped, the same O(children)
+ * the local attach already pays.  Only an entry an older build wrote
+ * (empty value) is fetched and read, and at most @a max_children of those
+ * (0 = all): past that many, with no REDACT among them, the answer is
+ * unknown (-1).  No one can add legacy entries after the upgrade, so no
+ * one can push a REDACT past the cap (W5 Task 15 fix round 1, S2). */
+static int message_is_redacted_in(struct db_snapshot *snap, const char *target,
+                                  const char *msgid, int max_children)
 {
-  struct db_snapshot *snap;
   struct db_iter *ri_it;
   char prefix[CHANNELLEN + HISTORY_MSGID_LEN + 4];
   int plen;
   int rc;
   int redacted = 0;
-
-  if (!history_available || !target || !msgid || !*msgid)
-    return -1;
+  int unread = 0;
+  int seen = 0;
 
   /* A redaction is a REDACT context row whose reply-index parent is the
    * message (history_store_message links it; history_redact_message
@@ -3679,16 +4891,11 @@ int history_message_is_redacted(const char *target, const char *msgid)
   if (plen < 0)
     return -1;
 
-  snap = db_snapshot_new(history_db_env);
-  if (!snap)
-    return -1;
   /* Exactly this message's children (history_prefix_iter): an unredacted,
    * childless message must not walk on into its neighbours' ranges. */
   ri_it = history_prefix_iter(history_cf_reply, snap, prefix, (size_t)plen);
-  if (!ri_it) {
-    db_snapshot_destroy(snap);
+  if (!ri_it)
     return -1;
-  }
 
   for (rc = db_iter_seek_first(ri_it);
        rc == DB_OK && db_iter_valid(ri_it) && !redacted;
@@ -3707,6 +4914,23 @@ int history_message_is_redacted(const char *target, const char *msgid)
 
     if (klen <= (size_t)plen || memcmp(kbase, prefix, plen) != 0)
       break;
+    {
+      size_t vlen = 0;
+      const void *vbase = db_iter_value(ri_it, &vlen);
+      enum ri_link link = ri_link_kind(vbase, vlen);
+
+      if (link == RI_LINK_IS_REDACT) {
+        redacted = 1;
+        continue;
+      }
+      if (link == RI_LINK_NOT_REDACT)
+        continue;
+    }
+    /* A legacy entry: read the child row, and count it. */
+    if (max_children > 0 && ++seen > max_children) {
+      unread = 1;   /* more legacy children than the caller will read */
+      break;
+    }
 
     /* After the prefix: timestamp\0child_msgid */
     child_part = (const char *)kbase + plen;
@@ -3725,19 +4949,128 @@ int history_message_is_redacted(const char *target, const char *msgid)
     main_keylen = build_key(main_keybuf, sizeof(main_keybuf), target, child_ts, child_mid);
     if (main_keylen < 0)
       continue;
-    if (db_get(history_db_env, history_cf_messages, main_keybuf, main_keylen,
-               snap, &main_val) != DB_OK)
-      continue;
+    {
+      int grc = db_get(history_db_env, history_cf_messages, main_keybuf,
+                       main_keylen, snap, &main_val);
+      /* A child row that is gone is not a REDACT.  One that could not be
+       * read may be one: unless another child is, the answer is unknown. */
+      if (grc != DB_OK) {
+        if (grc != DB_NOTFOUND)
+          unread = 1;
+        continue;
+      }
+    }
     memset(&child, 0, sizeof(child));
-    if (history_deserialize_record(main_val.base, main_val.len, &child) == 0
-        && child.type == HISTORY_REDACT)
+    if (history_deserialize_record(main_val.base, main_val.len, &child) != 0)
+      unread = 1;   /* an undecodable child may be a REDACT (as the attach) */
+    else if (child.type == HISTORY_REDACT)
       redacted = 1;
     db_val_free(&main_val);
   }
 
   db_iter_close(ri_it);
+  if (redacted)
+    return 1;
+  /* The children were not all read (a read error, the walk ended on one
+   * rather than at its end, or past @a max_children): the answer is
+   * unknown, not "no".  SEARCH hides such a message; a REDACT store retries
+   * (rdx_row_decide); a page hides such a context row (W5 Task 15). */
+  if (unread || (rc != DB_OK && rc != DB_NOTFOUND))
+    return -1;
+  return 0;
+}
+
+int history_message_is_redacted(const char *target, const char *msgid)
+{
+  struct db_snapshot *snap;
+  int r;
+
+  if (!history_available || !target || !msgid || !*msgid)
+    return -1;
+  snap = db_snapshot_new(history_db_env);
+  if (!snap)
+    return -1;
+  r = message_is_redacted_in(snap, target, msgid, 0);
   db_snapshot_destroy(snap);
-  return redacted;
+  return r;
+}
+
+struct HistoryView *history_view_open(void)
+{
+  struct HistoryView *view;
+  struct db_snapshot *snap;
+
+  if (!history_available)
+    return NULL;
+  snap = db_snapshot_new(history_db_env);
+  if (!snap)
+    return NULL;
+  view = (struct HistoryView *)MyMalloc(sizeof(*view));
+  view->snap = snap;
+  return view;
+}
+
+void history_view_close(struct HistoryView *view)
+{
+  if (!view)
+    return;
+  db_snapshot_destroy(view->snap);
+  MyFree(view);
+}
+
+int history_message_is_redacted_view(struct HistoryView *view,
+                                     const char *target, const char *msgid)
+{
+  int then, now;
+
+  if (!view)
+    return history_message_is_redacted(target, msgid);
+  if (!history_available || !target || !msgid || !*msgid)
+    return -1;
+  then = message_is_redacted_in(view->snap, target, msgid, 0);
+  if (then == 1)
+    return 1;
+  now = history_message_is_redacted(target, msgid);
+  if (now == 1)
+    return 1;
+  return (then < 0 || now < 0) ? -1 : 0;
+}
+
+/** One page's redaction lookups (W5 Task 15 fix round 1): one snapshot. */
+struct HistoryRedactLookup {
+  struct db_snapshot *snap;
+};
+
+struct HistoryRedactLookup *history_redact_lookup_open(void)
+{
+  struct HistoryRedactLookup *h;
+  struct db_snapshot *snap;
+
+  if (!history_available)
+    return NULL;
+  snap = db_snapshot_new(history_db_env);
+  if (!snap)
+    return NULL;
+  h = (struct HistoryRedactLookup *)MyMalloc(sizeof(*h));
+  h->snap = snap;
+  return h;
+}
+
+int history_redact_lookup(struct HistoryRedactLookup *h, const char *target,
+                          const char *msgid, int max_children)
+{
+  if (!h || !history_available || !target || !msgid || !*msgid)
+    return -1;
+  return message_is_redacted_in(h->snap, target, msgid, max_children);
+}
+
+void history_redact_lookup_close(struct HistoryRedactLookup *h)
+{
+  if (!h)
+    return;
+  if (history_available)
+    db_snapshot_destroy(h->snap);
+  MyFree(h);
 }
 
 /** Build a readmarker key from account and target.
@@ -3749,9 +5082,8 @@ int history_message_is_redacted(const char *target, const char *msgid)
  */
 /* Read marker functions removed - now in metadata.c (metadata_readmarker_get/set) */
 
-/** \brief Force sync/flush the history database to disk.
- * Backend-agnostic — db_env_sync dispatches to mdbx_env_sync_ex or
- * rocksdb_flush_wal as appropriate.
+/** \brief Force a durable sync of the history database (db_env_sync:
+ * an fsync of the RocksDB WAL).
  * \return 0 on success, -1 on error */
 int
 history_sync(void)
@@ -3878,6 +5210,19 @@ history_report_stats(struct Client *to, const struct StatDesc *sd, char *param)
                history_coverage_days(), feature_int(FEAT_CHATHISTORY_RETENTION),
                floor);
   }
+  /* The pages this server federated, by reason (W5 Task 9). */
+  chathistory_fed_report(to);
+  /* The PM pair index (W5 Task 11): rebuilt at every start, on the init
+   * worker before any client or link, so it is never seen rebuilding here;
+   * a failed rebuild lasts until a start whose rebuild completes (no
+   * runtime retry: registered).  Task 11 leftover, W5 Push F. */
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "H :  PM pair index: %s",
+             history_pm_index_ok
+             ? "whole"
+             : "rebuild FAILED at this start -- TARGETS with CHATHISTORY_PRIVATE "
+               "is partial here and answered U to peers until a start whose "
+               "rebuild completes");
   if (htrim_backfill_done())
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
                "H :  Trim: backfill done, accounting %s",

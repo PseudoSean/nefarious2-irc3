@@ -27,6 +27,7 @@
 #include "config.h"
 
 #include "s_misc.h"
+#include "chathistory.h"
 #include "bouncer_session.h"
 #include "m_batch.h"
 #include "IPcheck.h"
@@ -294,6 +295,13 @@ static void store_quit_events(struct Client *sptr, const char *comment,
     /* Skip channels with +P (no storage) mode */
     if (member->channel->mode.exmode & EXMODE_NOSTORAGE)
       continue;
+    /* The storage gate every channel row passes (channel_store_wanted, W5
+     * Task 13), per channel: our own user's QUIT is ours; a remote one is
+     * stored only where a member of ours is in the channel; and the
+     * CHATHISTORY_REQUIRE_AUTH rule.  The quitter is still a member here,
+     * so it still counts toward the channel's authenticated members. */
+    if (!channel_store_wanted(member->channel, MyUser(sptr)))
+      continue;
 
     history_store_message(msgid, timestamp, member->channel->chname, NULL,
                           sender, account, HISTORY_QUIT,
@@ -389,6 +397,16 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
   struct SLink *lp;
   struct Ban *bp;
 
+  /* Its numeric is free for the next client once this returns: a
+   * federated page or SEARCH still out for it must not be answered to,
+   * or counted against, whoever takes the numeric. */
+  if (MyUser(bcptr))
+    chathistory_forget_client(bcptr);
+
+  /* Forwarded commands sent to it, or out over the link it was, will
+   * not be answered: their labels are answered now (forwarded_label.c). */
+  if (IsServer(bcptr))
+    fwd_label_server_gone(bcptr);
   if (cli_serv(bcptr) && cli_serv(bcptr)->client_list) {  /* Was SetServerYXX called ? */
     ClearServerYXX(bcptr);      /* Removes server from server_list[] */
     clear_server_ad(bcptr);     /* Clear chathistory advertisement */
@@ -402,7 +420,15 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
     s2s_multiline_cleanup_link(bcptr);
     s2s_bxm_cleanup_link(bcptr);
     pending_bx_cleanup_link(bcptr);
+    /* A record whose away decision waited on its merge window is decided
+     * now, the clients behind it gone (W3 Task 16 fix round 5). */
+    bounce_away_merge_link_gone(bcptr);
     chathistory_fed_cleanup_link(bcptr);
+    /* The paced link-time presence sync to it, if one runs (W5 Task 7). */
+    presence_burst_sync_link_gone(bcptr);
+    /* Renames waiting on its answer, if it is the services server they
+     * asked: it will not come. */
+    pending_rename_server_exit(bcptr);
   }
   if (IsUser(bcptr)) {
     /* (A client whose registration was deferred leaves the pending queue
@@ -430,36 +456,19 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
      * then, so they have nothing to decrement. */
     if (IsBouncerAlias(bcptr)) {
       /* Network KILL on an alias ends the entire session per design
-       * intent invariant #12.  Propagate the KILL to the primary (if
-       * local) — the primary's exit will trigger the existing
-       * ACTIVE-killed session-end logic which handles sibling aliases
-       * and session destroy.  If the primary is remote, the KILL token
-       * has already been broadcast network-wide by m_kill and will
+       * intent invariant #12.  If the primary is ours, the session ends
+       * here and the primary leaves with its QUIT toward every link
+       * (bounce_device_killed(): the device off every roster first,
+       * F-CN2; never FLAG_KILLED on the primary, whose KILL no server
+       * received -- each would keep it, race survey #8 section 3).  The
+       * alias's exit comment goes on to the primary, so its connection
+       * sees the actual KILL reason.  If the primary is remote, the KILL
+       * token has already been broadcast network-wide by m_kill and will
        * reach the primary's home server, where session-end fires
-       * locally there. */
-      if (HasFlag(bcptr, FLAG_KILLED)) {
-        struct Client *primary = cli_alias_primary(bcptr);
-        if (primary && MyConnect(primary) && IsUser(primary)
-            && !HasFlag(primary, FLAG_KILLED)) {
-          /* F-CN2: remove this alias from the session roster BEFORE
-           * exiting the primary.  The primary's KILL-cascade sibling
-           * loop (s_misc.c ~663-671) iterates hs_aliases[] and would
-           * exit_client() us again — freeing bcptr while this
-           * exit_one_client() frame is still unwinding it (UAF +
-           * double free).  After untrack the loop can't construct our
-           * numeric, so bcptr is torn down exactly once, by the code
-           * below.  The bounce_alias_untrack() call further down (~383)
-           * stays as a safe idempotent no-op. */
-          bounce_alias_untrack(bcptr);
-          SetFlag(primary, FLAG_KILLED);
-          /* Forward the alias's exit comment so the primary's local
-           * connection sees the actual KILL reason (e.g. "Killed
-           * (server (overruled by older nick))") rather than a generic
-           * "Session killed" — without it the user can't tell why. */
-          exit_client(primary, primary, &me,
-                      comment && *comment ? comment : "Session killed");
-        }
-      }
+       * locally there.  The bounce_alias_untrack() call further down
+       * stays as a safe idempotent no-op. */
+      if (HasFlag(bcptr, FLAG_KILLED))
+        bounce_device_killed(bcptr, comment);
       if (MyConnect(bcptr)) {
         if (IsIPChecked(bcptr))
           IPcheck_disconnect(bcptr);
@@ -968,10 +977,13 @@ int exit_client(struct Client *cptr,
 
     on_for = CurrentTime - cli_firsttime(victim);
 
+    /* iauth's "<fd> D" goes from close_connection() below, which every
+     * close of a user socket runs through (a bouncer hold and BX X's
+     * close do not come here; a hold ends a SASL exchange itself,
+     * bounce_hold_session()). */
     if (IsUser(victim) || IsUserPort(victim)) {
       sasl_session_free(victim);  /* Clean up local SASL session if present */
       abort_sasl(victim, 0);
-      auth_send_exit(victim);
       pending_rename_client_exit(victim);
     }
 
@@ -990,6 +1002,12 @@ int exit_client(struct Client *cptr,
      * Include IsUserPort to cover pre-registration rejections (e.g.,
      * SASL required) where SetUser has not been called yet. */
     if ((IsUser(victim) || IsUserPort(victim)) && !IsConnecting(victim) && !IsDead(victim)) {
+      /* The batches open on the answer being sent end before the ERROR
+       * ("For every started batch, server MUST end that batch"), and the
+       * lines a deferred labeled batch holds go out with them
+       * (labeled_batch_defer()), rather than with the connection. */
+      if (MyConnect(victim))
+        batch_end_all(victim, 1);
       sendrawto_one(victim, MSG_ERROR " :Closing Link: %s by %s (%s)",
                     cli_name(victim) && *cli_name(victim) ? cli_name(victim) : "*",
                     cli_name(IsServer(killer) ? &his : killer),

@@ -2,7 +2,12 @@ top_srcdir = @top_srcdir@
 srcdir = @srcdir@
 VPATH = @srcdir@
 CPPFLAGS = -I${top_srcdir}/include -I../..
-CFLAGS   = -g -Wall
+# -MMD -MP: each object records the headers (and included .c files) it
+# was compiled with, read back at the end of this file.  "make depend"
+# takes DEP_CFLAGS, without them: with both -MM and -MMD clang writes the
+# dependencies to .d files and the preprocessed source to the list.
+DEP_CFLAGS = -g -Wall
+CFLAGS   = ${DEP_CFLAGS} -MMD -MP
 LDFLAGS  =
 CC = @CC@
 
@@ -16,7 +21,7 @@ TESTPROGS = \
 # CMocka test programs (proper assertions)
 #
 # @KC_CMOCKA_TESTPROGS@ is kc_url_cmocka kc_base64_cmocka kc_cache_cmocka ... webhook_subject_cmocka
-# kc_jwt_cmocka kc_cred_derive_cmocka kc_error_classify_cmocka
+# kc_jwt_cmocka kc_cred_derive_cmocka kc_error_classify_cmocka kc_keycloak_cmocka kc_http_cmocka
 # ircd_kc_adapter_cmocka under --enable-keycloak, and empty otherwise: the
 # kc suites link ../kc/*.o, which ircd/Makefile only builds when Keycloak
 # is enabled (see configure.in's Keycloak block), and the adapter's body is
@@ -31,24 +36,42 @@ CMOCKA_TESTPROGS = \
 	@EPOLL_CMOCKA_TESTPROGS@ \
 	ircd_chattr_cmocka \
 	ircd_match_cmocka \
+	fwd_match_cmocka \
 	ircd_string_cmocka \
+	msgq_cmocka \
+	ml_split_cmocka \
 	numnicks_cmocka \
 	ircd_in_addr_cmocka \
 	ircd_compress_cmocka \
 	ircd_cloaking_cmocka \
 	dbuf_cmocka \
 	ircd_crypt_cmocka \
+	ircd_crypt_pbkdf2_cmocka \
+	ircd_crypt_concurrency_cmocka \
 	crule_cmocka \
 	history_cmocka \
+	redact_judge_cmocka \
 	history_trim_codec_cmocka \
 	history_trim_cmocka \
 	chathistory_presence_cmocka \
+	chathistory_merge_cmocka \
+	chathistory_recv_cmocka \
+	pm_pair_index_cmocka \
+	cap_line_cmocka \
 	recv_classify_cmocka \
+	ml_route_cmocka \
+	nick_route_cmocka \
+	ml_fallback_cmocka \
+	send_s2s_tags_cmocka \
 	register_throttle_cmocka \
 	ipcheck_refund_cmocka \
 	ipcheck_cmocka \
 	fakelag_cmocka \
+	nick_delay_cmocka \
+	nick_request_cmocka \
+	iauth_respawn_cmocka \
 	webpush_mute_cmocka \
+	webpush_endpoint_cmocka \
 	webpush_expiry_cmocka \
 	webpush_keyring_cmocka \
 	webpush_attention_cmocka \
@@ -61,21 +84,74 @@ CMOCKA_TESTPROGS = \
 	bouncer_transplant_cmocka \
 	sessid_index_cmocka \
 	metadata_lww_cmocka \
+	metadata_prereg_cmocka \
+	metadata_store_cmocka \
+	stale_cmocka \
+	chathistory_absence_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	websocket_cmocka \
 	db_casefold_cmocka \
 	account_id_cmocka \
+	cap_version_cmocka \
+	cap_notify_cmocka \
+	sasl_mechs_cmocka \
+	markread_wire_cmocka \
+	markread_join_cmocka \
+	sasl_turn_cmocka \
+	cap_offer_cmocka \
+	cap_handlers_cmocka \
+	rename_proto_cmocka \
+	chathistory_ref_cmocka \
+	conf_precheck_cmocka \
+	rename_handlers_cmocka \
+	sasl_handler_cmocka \
+	auth_recheck_cmocka \
+	iauth_held_cmocka \
+	channel_speak_cmocka \
+	burst_modes_cmocka \
+	reveal_handlers_cmocka \
+	dbuf_find_line_cmocka \
+	input_hold_cmocka \
+	s2s_handlers_cmocka \
+	services_reply_cmocka \
 	webhook_eventlog_cmocka \
 	crdt_hlc_cmocka \
 	db_api_fake_cmocka \
-	db_api_rocksdb_cmocka
+	db_api_rocksdb_cmocka \
+	ssl_teardown_cmocka \
+	close_connection_cmocka \
+	send_tags_cmocka \
+	log_async_cmocka \
+	parse_line_cmocka \
+	conf_reattach_cmocka \
+	nickask_cmocka \
+	listener_rehash_cmocka \
+	oper_verify_cmocka \
+	sethost_verify_cmocka \
+	webirc_verify_cmocka \
+	dnsbl_cmocka \
+	persistence_profile_cmocka \
+	conf_include_cmocka \
+	gitsync_timer_cmocka \
+	gitsync_content_cmocka \
+	send_label_cmocka \
+	ml_discard_cmocka \
+	store_job_cmocka \
+	history_view_cmocka \
+	alloc_nomem_cmocka \
+	chathistory_search_job_cmocka \
+	persistence_cmocka
 
 CMOCKA_LIBS = -lcmocka
 ZSTD_LIBS = -lzstd
 CURL_LIBS = -lcurl
 JANSSON_LIBS = -ljansson
 SSL_LIBS = -lssl -lcrypto
+# The library configure found crypt() in (AC_SEARCH_LIBS: -lcrypt or
+# -ldescrypt, or none where libc has it, as on macOS); GNU make's filter
+# picks it out of the ircd's own link line.
+CRYPT_LIBS = $(filter -lcrypt -ldescrypt,@LIBS@)
 ROCKSDB_LIBS = -lrocksdb -lstdc++ -lpthread
 
 DEP_SRC = \
@@ -85,24 +161,42 @@ DEP_SRC = \
 	ircd_string_t.c \
 	ircd_chattr_cmocka.c \
 	ircd_match_cmocka.c \
+	fwd_match_cmocka.c \
 	ircd_string_cmocka.c \
+	msgq_cmocka.c \
+	ml_split_cmocka.c \
 	numnicks_cmocka.c \
 	ircd_in_addr_cmocka.c \
 	ircd_compress_cmocka.c \
 	ircd_cloaking_cmocka.c \
 	dbuf_cmocka.c \
 	ircd_crypt_cmocka.c \
+	ircd_crypt_pbkdf2_cmocka.c \
+	ircd_crypt_concurrency_cmocka.c \
 	crule_cmocka.c \
 	history_cmocka.c \
+	redact_judge_cmocka.c \
 	history_trim_codec_cmocka.c \
 	history_trim_cmocka.c \
 	chathistory_presence_cmocka.c \
+	chathistory_merge_cmocka.c \
+	chathistory_recv_cmocka.c \
+	pm_pair_index_cmocka.c \
+	cap_line_cmocka.c \
 	recv_classify_cmocka.c \
+	ml_route_cmocka.c \
+	nick_route_cmocka.c \
+	ml_fallback_cmocka.c \
+	send_s2s_tags_cmocka.c \
 	register_throttle_cmocka.c \
 	ipcheck_refund_cmocka.c \
 	ipcheck_cmocka.c \
 	fakelag_cmocka.c \
+	nick_delay_cmocka.c \
+	nick_request_cmocka.c \
+	iauth_respawn_cmocka.c \
 	webpush_mute_cmocka.c \
+	webpush_endpoint_cmocka.c \
 	webpush_expiry_cmocka.c \
 	webpush_keyring_cmocka.c \
 	webpush_attention_cmocka.c \
@@ -115,6 +209,10 @@ DEP_SRC = \
 	bouncer_transplant_cmocka.c \
 	sessid_index_cmocka.c \
 	metadata_lww_cmocka.c \
+	metadata_prereg_cmocka.c \
+	metadata_store_cmocka.c \
+	stale_cmocka.c \
+	chathistory_absence_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -124,14 +222,59 @@ DEP_SRC = \
 	kc_jwt_cmocka.c \
 	kc_cred_derive_cmocka.c \
 	kc_error_classify_cmocka.c \
+	kc_keycloak_cmocka.c \
+	kc_http_cmocka.c \
 	ircd_kc_adapter_cmocka.c \
 	websocket_cmocka.c \
 	db_casefold_cmocka.c \
 	account_id_cmocka.c \
+	cap_version_cmocka.c \
+	cap_notify_cmocka.c \
+	sasl_mechs_cmocka.c \
+	markread_wire_cmocka.c \
+	markread_join_cmocka.c \
+	sasl_turn_cmocka.c \
+	cap_offer_cmocka.c \
+	cap_handlers_cmocka.c \
+	rename_proto_cmocka.c \
+	chathistory_ref_cmocka.c \
+	conf_precheck_cmocka.c \
+	rename_handlers_cmocka.c \
+	sasl_handler_cmocka.c \
+	auth_recheck_cmocka.c \
+	iauth_held_cmocka.c \
+	channel_speak_cmocka.c \
+	burst_modes_cmocka.c \
+	reveal_handlers_cmocka.c \
+	dbuf_find_line_cmocka.c \
+	input_hold_cmocka.c \
+	s2s_handlers_cmocka.c \
+	services_reply_cmocka.c \
 	webhook_subject_cmocka.c \
 	kc_webhook_sig_cmocka.c \
 	ircd_events_cmocka.c \
 	paste_listener_cmocka.c \
+	close_connection_cmocka.c \
+	send_tags_cmocka.c \
+	parse_line_cmocka.c \
+	conf_reattach_cmocka.c \
+	nickask_cmocka.c \
+	listener_rehash_cmocka.c \
+	oper_verify_cmocka.c \
+	sethost_verify_cmocka.c \
+	webirc_verify_cmocka.c \
+	dnsbl_cmocka.c \
+	persistence_profile_cmocka.c \
+	conf_include_cmocka.c \
+	gitsync_timer_cmocka.c \
+	gitsync_content_cmocka.c \
+	send_label_cmocka.c \
+	ml_discard_cmocka.c \
+	store_job_cmocka.c \
+	history_view_cmocka.c \
+	alloc_nomem_cmocka.c \
+	chathistory_search_job_cmocka.c \
+	persistence_cmocka.c \
 	crdt_hlc_cmocka.c \
 	db_api_cmocka.c \
 	fake_db.c \
@@ -151,7 +294,7 @@ depend: ${DEP_SRC}
 	else \
 	  mv Makefile.in Makefile.in.bak && \
 	  grep -A1 -B10000 '^# DO NOT DELETE THIS LINE' Makefile.in.bak > Makefile.in && \
-	  ${CC} ${CFLAGS} -MM ${CPPFLAGS} ${DEP_SRC} >> Makefile.in; \
+	  ${CC} ${DEP_CFLAGS} -MM ${CPPFLAGS} ${DEP_SRC} >> Makefile.in; \
 	fi
 
 install:
@@ -182,9 +325,28 @@ IRCD_MATCH_CMOCKA_OBJS = ircd_match_cmocka.o test_stub.o ../ircd_string.o ../mat
 ircd_match_cmocka: $(IRCD_MATCH_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IRCD_MATCH_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# Forwarded-reply matching (fwd_match.c): pure, ircd_string only
+FWD_MATCH_CMOCKA_OBJS = fwd_match_cmocka.o test_stub.o ../ircd_string.o ../fwd_match.o
+fwd_match_cmocka: $(FWD_MATCH_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(FWD_MATCH_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 IRCD_STRING_CMOCKA_OBJS = ircd_string_cmocka.o test_stub.o ../ircd_string.o
 ircd_string_cmocka: $(IRCD_STRING_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IRCD_STRING_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# msgq_make()'s body cut (the client-line backstop under the relay's
+# origin cut): the real msgq/ircd_snprintf/ircd_string/ircd_alloc, the
+# rest stubbed in the test.
+MSGQ_CMOCKA_OBJS = msgq_cmocka.o test_stub.o ../msgq.o ../ircd_snprintf.o \
+	../ircd_string.o ../ircd_alloc.o
+msgq_cmocka: $(MSGQ_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(MSGQ_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_split_lines(): a multiline batch's long lines split into concat parts.
+ML_SPLIT_CMOCKA_OBJS = ml_split_cmocka.o test_stub.o ../ml_split.o \
+	../ircd_string.o ../ircd_alloc.o
+ml_split_cmocka: $(ML_SPLIT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(ML_SPLIT_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 NUMNICKS_CMOCKA_OBJS = numnicks_cmocka.o test_stub.o ../numnicks.o ../ircd_string.o ../ircd_alloc.o ../match.o
 numnicks_cmocka: $(NUMNICKS_CMOCKA_OBJS)
@@ -215,6 +377,30 @@ IRCD_CRYPT_CMOCKA_OBJS = ircd_crypt_cmocka.o test_stub.o ../ircd_string.o ../irc
 ircd_crypt_cmocka: $(IRCD_CRYPT_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IRCD_CRYPT_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# ircd_crypt_pbkdf2 tests - base64 codec (sized decode, canary-guarded
+# overflow regression) and the PBKDF2-SHA256/SHA512 hash/verify round
+# trip.  Uses #include .c (like ircd_cloaking_cmocka.c) to reach the
+# static base64_decode()/base64_encode()/parse_pbkdf2_*_hash(); needs
+# SSL_LIBS for the real EVP_KDF/RAND_bytes calls in do_pbkdf2().
+IRCD_CRYPT_PBKDF2_CMOCKA_OBJS = ircd_crypt_pbkdf2_cmocka.o test_stub.o
+ircd_crypt_pbkdf2_cmocka: $(IRCD_CRYPT_PBKDF2_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(IRCD_CRYPT_PBKDF2_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# ircd_crypt_concurrency tests - password checks running at once (the
+# async ones on the thread pool's workers, the synchronous ones on the main
+# thread) never read each other's result from a mechanism's static buffer,
+# and the async check frees the hash it computed.  Links the REAL
+# ircd_crypt.o, ircd_crypt_async.o, thread_pool.o and every mechanism (so
+# CRYPT_LIBS and SSL_LIBS); DoMalloc() lives in the test and free() is
+# wrapped (--wrap=free) to count the blocks the ircd code holds.
+IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS = ircd_crypt_concurrency_cmocka.o \
+	../ircd_crypt.o ../ircd_crypt_async.o ../thread_pool.o \
+	../ircd_crypt_plain.o ../ircd_crypt_smd5.o ../ircd_crypt_native.o \
+	../ircd_crypt_bcrypt.o ../ircd_crypt_pbkdf2.o ../ircd_md5.o \
+	../ircd_string.o
+ircd_crypt_concurrency_cmocka: $(IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=free $(IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS) $(CMOCKA_LIBS) $(CRYPT_LIBS) $(SSL_LIBS) -lpthread
+
 # crule tests - connection rule parser (uses CR_DEBUG mode, includes crule.c)
 CRULE_CMOCKA_OBJS = crule_cmocka.o test_stub.o ../ircd_string.o
 crule_cmocka: $(CRULE_CMOCKA_OBJS)
@@ -225,6 +411,12 @@ crule_cmocka: $(CRULE_CMOCKA_OBJS)
 HISTORY_CMOCKA_OBJS = history_cmocka.o test_stub.o ../history_record.o ../ircd_snprintf.o ../ircd_alloc.o ../ircd_compress.o ../ircd_string.o ../redact_index.o
 history_cmocka: $(HISTORY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(HISTORY_CMOCKA_OBJS) $(CMOCKA_LIBS) $(ZSTD_LIBS)
+
+# redact_judge tests - the real m_redact.o judging a redaction that reached
+# this server from elsewhere; the store is stubbed (see the test's head).
+REDACT_JUDGE_CMOCKA_OBJS = redact_judge_cmocka.o redact_judge_stubs.o test_stub.o ../m_redact.o ../redact_index.o ../ircd_snprintf.o ../ircd_alloc.o ../ircd_string.o
+redact_judge_cmocka: $(REDACT_JUDGE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(REDACT_JUDGE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # history_trim_codec tests - the pure key/record/owner-key codec for the
 # chathistory trim project's by_time/by_owner indexes.  Links the real
@@ -260,10 +452,78 @@ CHATHISTORY_PRESENCE_CMOCKA_OBJS = chathistory_presence_cmocka.o test_stub.o ../
 chathistory_presence_cmocka: $(CHATHISTORY_PRESENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_PRESENCE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# chathistory_merge tests - the federated page merge (hm_merge: dedup,
+# tag adoption, same-ms msgid order, trim direction, the heap-content
+# hand-off to the copy) and its duplicate test (hm_find_dup).  Links the
+# REAL ../chathistory_merge.o; history_free_messages is defined in the
+# suite itself (history.c needs the store).
+CHATHISTORY_MERGE_CMOCKA_OBJS = chathistory_merge_cmocka.o test_stub.o ../chathistory_merge.o ../ircd_alloc.o ../ircd_string.o
+chathistory_merge_cmocka: $(CHATHISTORY_MERGE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_MERGE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# chathistory_recv tests - receive windows (W5 Task 8): what a peer
+# relationship has already received of one channel's history
+# federation, so a later request only pulls the gap.  The module is
+# pure (no ircd deps); links the REAL ../chathistory_recv.o only, no
+# test_stub.o.
+CHATHISTORY_RECV_CMOCKA_OBJS = chathistory_recv_cmocka.o ../chathistory_recv.o
+chathistory_recv_cmocka: $(CHATHISTORY_RECV_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_RECV_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# pm_pair_index tests - the PM pairs each identity takes part in (W5
+# Task 11: CHATHISTORY TARGETS finds a requester's own PM pairs without
+# walking every target).  Links the REAL ../pm_pair_index.o against the
+# in-memory store (fake_db.o is the whole db_* backend here), with
+# ../db_casefold.o + ../ircd_string.o for the name folding; no RocksDB.
+PM_PAIR_INDEX_CMOCKA_OBJS = pm_pair_index_cmocka.o test_stub.o ../pm_pair_index.o \
+	../db_casefold.o ../ircd_string.o fake_db.o
+pm_pair_index_cmocka: $(PM_PAIR_INDEX_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(PM_PAIR_INDEX_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# cap_line tests - how CAP LS / LIST replies are laid out in lines
+# (include/cap_line.h; header only).
+CAP_LINE_CMOCKA_OBJS = cap_line_cmocka.o test_stub.o
+cap_line_cmocka: $(CAP_LINE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CAP_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 # recv_classify tests - per-class recv-path byte classifier
 RECV_CLASSIFY_CMOCKA_OBJS = recv_classify_cmocka.o test_stub.o ../recv_classify.o
 recv_classify_cmocka: $(RECV_CLASSIFY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(RECV_CLASSIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_route tests - ml_route_carries_multiline(), the test the originating
+# server of a multiline batch decides by (ML batch or single-line
+# fallback), over hand-built server trees.  Links the REAL ../ml_route.o
+# only: the suite defines &me itself and the module calls nothing.
+ML_ROUTE_CMOCKA_OBJS = ml_route_cmocka.o ../ml_route.o
+ml_route_cmocka: $(ML_ROUTE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(ML_ROUTE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# nick_route tests - the BX W route walk, linked as it is, and the pure
+# rules beside it in bouncer_wire.c
+NICK_ROUTE_CMOCKA_OBJS = nick_route_cmocka.o ../nick_route.o bouncer_wire_test.o
+nick_route_cmocka: $(NICK_ROUTE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(NICK_ROUTE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_fallback tests - the one rule for a multiline fallback's preview and
+# its "[N more lines]" count (blank lines neither shown nor counted).
+# Links the REAL ../ml_fallback.o only (pure).
+ML_FALLBACK_CMOCKA_OBJS = ml_fallback_cmocka.o ../ml_fallback.o
+ml_fallback_cmocka: $(ML_FALLBACK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(ML_FALLBACK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# send_s2s_tags tests - the S2S compact tag region send.c builds for the
+# multiline fallback mark ,F: placed before the terminal ,C, consumed, put
+# on lines toward an IRCv3-aware link, cleared toward a legacy link or with
+# P10_MESSAGE_TAGS off.  Includes the real send.c, compiled with
+# -ffunction-sections and linked with --gc-sections; what the kept code
+# reaches is stubbed in the suite (no test_stub.o).
+send_s2s_tags_cmocka.o: ${srcdir}/send_s2s_tags_cmocka.c ../send.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/send_s2s_tags_cmocka.c
+
+SEND_S2S_TAGS_CMOCKA_OBJS = send_s2s_tags_cmocka.o
+send_s2s_tags_cmocka: $(SEND_S2S_TAGS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SEND_S2S_TAGS_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # register_throttle tests - the module is recompiled with a 1-bucket,
 # 4-slot table so eviction is reachable without hash-collision gymnastics.
@@ -299,10 +559,33 @@ IPCHECK_REFUND_CMOCKA_OBJS = ipcheck_refund_cmocka.o ipcheck_refund_test.o
 ipcheck_refund_cmocka: $(IPCHECK_REFUND_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IPCHECK_REFUND_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
-# fake-lag credit: header-only (include/fakelag.h)
-FAKELAG_CMOCKA_OBJS = fakelag_cmocka.o
+# fake-lag credit (include/fakelag.h) and the shared pool (ircd/fakelag.c),
+# the latter recompiled with -DCMOCKA_TEST for its reset hook; the clock,
+# the features and get_lag_factor() are stubbed in fakelag_cmocka.c.
+fakelag_test.o: ../fakelag.c ../../include/fakelag.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -DCMOCKA_TEST -c -o $@ ../fakelag.c
+
+fakelag_cmocka.o: fakelag_cmocka.c ../../include/fakelag.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -DCMOCKA_TEST -c -o $@ fakelag_cmocka.c
+
+FAKELAG_CMOCKA_OBJS = fakelag_cmocka.o fakelag_test.o test_stub.o ../ircd_string.o
 fakelag_cmocka: $(FAKELAG_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(FAKELAG_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# NICKDELAY rule: header-only (include/nick_delay.h)
+NICK_DELAY_CMOCKA_OBJS = nick_delay_cmocka.o
+nick_delay_cmocka: $(NICK_DELAY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(NICK_DELAY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# nick change meeting a holder: header-only (include/nick_request.h)
+NICK_REQUEST_CMOCKA_OBJS = nick_request_cmocka.o
+nick_request_cmocka: $(NICK_REQUEST_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(NICK_REQUEST_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# IAuth respawn backoff: header-only (include/iauth_respawn.h)
+IAUTH_RESPAWN_CMOCKA_OBJS = iauth_respawn_cmocka.o
+iauth_respawn_cmocka: $(IAUTH_RESPAWN_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(IAUTH_RESPAWN_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # kc_url tests - vendored libkc URL builders.  kc_url.c calls
 # curl_easy_escape in kc_url_group_by_path, hence -lcurl.  The test
@@ -343,6 +626,25 @@ KC_ERROR_CLASSIFY_CMOCKA_OBJS = kc_error_classify_cmocka.o ../kc/kc_error_classi
 kc_error_classify_cmocka: $(KC_ERROR_CLASSIFY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(KC_ERROR_CLASSIFY_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS)
 
+# kc_keycloak tests - the Keycloak REST client.  kc_http_request is a fake
+# in the test (records each request, lets the test answer it), so neither
+# kc_http.o nor kc.o is linked; the test stubs kc_get_log_ops and
+# kc_get_event_ops.  kc_jwt.o is real (a parsed access token's created_at
+# claim), and brings kc_base64.o and kc_http_sync.o, which no test calls.
+KC_KEYCLOAK_CMOCKA_OBJS = kc_keycloak_cmocka.o ../kc/kc_keycloak.o ../kc/kc_url.o ../kc/kc_error_classify.o ../kc/kc_jwt.o ../kc/kc_base64.o ../kc/kc_http_sync.o
+kc_keycloak_cmocka: $(KC_KEYCLOAK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(KC_KEYCLOAK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
+
+# kc_http tests - the async and sync HTTP clients' easy-handle setup and
+# the async client's libcurl capability warnings.  The link wraps curl_easy_setopt (records each option,
+# then calls the real one; libcurl has no getter) and curl_version_info (lets
+# a test present a libcurl without AsynchDNS, or older than 7.87.0).  The
+# real kc_http.o, kc_url.o (Location capture) and kc_http_sync.o are linked;
+# no async transfer runs, and the sync one is refused by 127.0.0.1:1.
+KC_HTTP_CMOCKA_OBJS = kc_http_cmocka.o ../kc/kc_http.o ../kc/kc_url.o ../kc/kc_http_sync.o
+kc_http_cmocka: $(KC_HTTP_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=curl_easy_setopt -Wl,--wrap=curl_version_info $(KC_HTTP_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
+
 # ircd_kc_adapter tests - libkc's socket and timer bridge onto the event
 # engine.  The event layer is a fake in the test with the kernel's fd
 # semantics (lowest free number on open, epoll registrations keyed by the
@@ -372,6 +674,247 @@ ACCOUNT_ID_CMOCKA_OBJS = account_id_cmocka.o ../account_id.o ../webpush_keyring.
 account_id_cmocka: $(ACCOUNT_ID_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(ACCOUNT_ID_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# cap_version tests - a connection's CAP version is the highest it ever
+# sent in CAP LS (cap_version_after_ls(), capab.h; pure)
+CAP_VERSION_CMOCKA_OBJS = cap_version_cmocka.o
+cap_version_cmocka: $(CAP_VERSION_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CAP_VERSION_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# cap_notify tests - CAP NEW / DEL against fake clients: the REAL m_cap.o
+# and the ircd's printf (so the lines asserted are the lines that go on
+# the wire), with the send layer, the features and the SASL / services
+# facts stubbed in the test.  Defines its own log_write()/me, so
+# test_stub.o is not linked.
+CAP_NOTIFY_CMOCKA_OBJS = cap_notify_cmocka.o ../m_cap.o \
+	../ircd_snprintf.o ../ircd_string.o
+cap_notify_cmocka: $(CAP_NOTIFY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CAP_NOTIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# sasl_mechs tests - what clients are told when the stored SASL mechanism
+# list changes (services' SASL * * M list, IAuth's, the clear when a server
+# matching SASL_SERVER leaves): the REAL sasl_mechs.o and m_cap.o against
+# fake clients and servers; the Keycloak tier, IAuth and the features are
+# stubbed in the test.
+SASL_MECHS_CMOCKA_OBJS = sasl_mechs_cmocka.o ../sasl_mechs.o ../m_cap.o \
+	../ircd_snprintf.o ../ircd_string.o ../match.o
+sasl_mechs_cmocka: $(SASL_MECHS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SASL_MECHS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# markread_wire tests - the MARKREAD parameter forms of draft/read-marker
+# (markread_arg_kind(), markread_ts_unknown(), markread_wire.h; pure)
+MARKREAD_WIRE_CMOCKA_OBJS = markread_wire_cmocka.o
+markread_wire_cmocka: $(MARKREAD_WIRE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(MARKREAD_WIRE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# chathistory_ref tests - CHATHISTORY references on the S2S wire: the
+# form a CH Q query carries a client's reference in, and how a responder
+# reads it (a msgid from a digit-led numeric is not a timestamp).  Pure
+# apart from ircd_string.o (whose asserts want test_stub.o's log stubs).
+CHATHISTORY_REF_CMOCKA_OBJS = chathistory_ref_cmocka.o test_stub.o \
+	../chathistory_ref.o ../ircd_string.o
+chathistory_ref_cmocka: $(CHATHISTORY_REF_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_REF_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# markread_join tests - the MARKREAD of a JOIN goes out as one of its
+# replies (send_reply_line(): tagged like the TOPIC and NAMES around it):
+# the REAL m_markread.o with the marker store and the send layer stubbed
+# in the test.  Defines its own
+# log_write()/me, so test_stub.o is not linked.
+MARKREAD_JOIN_CMOCKA_OBJS = markread_join_cmocka.o ../m_markread.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+markread_join_cmocka: $(MARKREAD_JOIN_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(MARKREAD_JOIN_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# sasl_turn tests - whose turn a SASL exchange in flight is, which
+# decides which side a SASL timeout is charged to (sasl_turn.h; pure)
+SASL_TURN_CMOCKA_OBJS = sasl_turn_cmocka.o
+sasl_turn_cmocka: $(SASL_TURN_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SASL_TURN_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# conf_precheck tests - the REHASH precheck, a fresh "ircd -k" run on the
+# configuration before the running one is discarded; a shell script
+# stands in for the binary.  Standalone.
+CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o
+conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CONF_PRECHECK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# cap_offer tests - which capabilities CAP LS offers and which CAP REQ
+# entries are refused (cap_offered(), cap_req_refused(), capab.h; pure)
+CAP_OFFER_CMOCKA_OBJS = cap_offer_cmocka.o
+cap_offer_cmocka: $(CAP_OFFER_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CAP_OFFER_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# cap_handlers tests - CAP LS / REQ and CAP NEW / DEL against fake
+# clients: the REAL m_cap.o and the ircd's printf (so the lines asserted
+# are the lines that go on the wire), with the send layer, the features
+# and the SASL / services facts stubbed in the test.  Defines its own
+# log_write()/me, so test_stub.o is not linked.
+CAP_HANDLERS_CMOCKA_OBJS = cap_handlers_cmocka.o ../m_cap.o \
+	../ircd_snprintf.o ../ircd_string.o
+cap_handlers_cmocka: $(CAP_HANDLERS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CAP_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# rename_proto tests - the argument-only parts of channel RENAME: the
+# services query cookie codec ("<numeric>.<n>") and the rules a rename's
+# two names must pass.  Pure apart from the character tables and string
+# checks in ircd_string.o (whose asserts want test_stub.o's log stubs).
+RENAME_PROTO_CMOCKA_OBJS = rename_proto_cmocka.o test_stub.o ../rename_proto.o \
+	../ircd_string.o
+rename_proto_cmocka: $(RENAME_PROTO_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(RENAME_PROTO_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# rename_handlers tests - channel RENAME's handlers against a fake
+# network: the REAL m_rename.o, rename_proto.o, numnicks.o and the ircd's
+# printf (so the lines asserted are the lines that go on the wire), with
+# the send layer, the channel table and the timers stubbed in the test.
+# Defines its own log_write()/me, so test_stub.o is not linked.
+RENAME_HANDLERS_CMOCKA_OBJS = rename_handlers_cmocka.o ../m_rename.o \
+	../rename_proto.o ../numnicks.o ../ircd_snprintf.o ../ircd_string.o \
+	../ircd_alloc.o ../match.o
+rename_handlers_cmocka: $(RENAME_HANDLERS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(RENAME_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# sasl_handler tests - what AUTHENTICATE answers its parser when the SASL
+# exchange ends inside it, and where a Keycloak answer lets registration go
+# on: the REAL sasl_auth.o, m_authenticate.o and m_register.o, with the
+# registration hold, the event loop, the send layer and libkc faked in the
+# test (the Keycloak cases are #ifdef USE_LIBKC); m_defaults.o for the
+# 462 a registered non-302 connection gets.  SSL_LIBS for the real
+# SCRAM and ECDSA checks.  Defines its own log_write()/me, so test_stub.o
+# is not linked.  The real bouncer_rebind_auth.o (pure) decides whether
+# two Keycloak ids conflict.
+SASL_HANDLER_CMOCKA_OBJS = sasl_handler_cmocka.o ../sasl_auth.o \
+	../m_authenticate.o ../m_register.o ../m_defaults.o ../ircd_string.o \
+	../ircd_alloc.o ../account_id.o ../webpush_keyring.o \
+	../bouncer_rebind_auth.o
+sasl_handler_cmocka: $(SASL_HANDLER_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SASL_HANDLER_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# auth_recheck tests - the registration checks a Keycloak answer owes run
+# from the event loop's timer pass, once, for requests still there.  The
+# test includes the real s_auth.c, compiled with -ffunction-sections and
+# linked with --gc-sections (the program keeps what the queue's code
+# reaches; that world is stubbed in the test), with the real event core
+# and this build's engines (@ENGINE_C@), so the timer pass and the engine
+# loop's order are the server's own.  -Wno-address: s_auth.c tests array
+# members against NULL, which -Wall reports (the ircd's own build has no
+# -Wall).  timer_add is wrapped to count the queue timer's arms.
+AUTH_RECHECK_ENGINE_OBJS = $(patsubst %.c,../%.o,@ENGINE_C@)
+AUTH_RECHECK_CMOCKA_OBJS = auth_recheck_cmocka.o ../ircd_events.o \
+	$(AUTH_RECHECK_ENGINE_OBJS) ../ircd_alloc.o ../ircd_string.o
+auth_recheck_cmocka.o: ${srcdir}/auth_recheck_cmocka.c ../s_auth.c
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/auth_recheck_cmocka.c
+
+auth_recheck_cmocka: $(AUTH_RECHECK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=timer_add $(AUTH_RECHECK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# iauth_held tests - what becomes of an IAuth instance's program and of the
+# clients it was checking when it goes away.  Built as auth_recheck is: the
+# real s_auth.c, included and garbage-collected, with the real event core
+# and engines; the queue to the program records what it is told, and
+# kill() is wrapped to see which process is signalled.
+IAUTH_HELD_CMOCKA_OBJS = iauth_held_cmocka.o ../ircd_events.o \
+	$(AUTH_RECHECK_ENGINE_OBJS) ../ircd_alloc.o ../ircd_string.o \
+	../ircd_snprintf.o
+iauth_held_cmocka.o: ${srcdir}/iauth_held_cmocka.c ../s_auth.c
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/iauth_held_cmocka.c
+
+iauth_held_cmocka: $(IAUTH_HELD_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=kill $(IAUTH_HELD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# channel_speak tests - may a bouncer device of ours speak in a channel
+# (by its primary's face and membership; +Z by its own connection): the
+# REAL predicates.  The test includes channel.c, compiled with
+# -ffunction-sections and linked with --gc-sections, so the program keeps
+# client_can_send_to_channel(), member_can_send_to_channel(), find_ban(),
+# make_ban() and what they call; the rest of the ircd they reach is
+# stubbed in the test.  -Wno-address as for auth_recheck.  The ban cache
+# cases drive the REAL realname handlers (m_setname.c, m_svsinfo.c) and
+# add_mark() (s_conf.c), each compiled here with -ffunction-sections, so
+# only what they reach is linked.
+CHANNEL_SPEAK_REAL = cs_m_setname.o cs_m_svsinfo.o cs_s_conf.o
+cs_m_setname.o: ../m_setname.c
+cs_m_svsinfo.o: ../m_svsinfo.c
+cs_s_conf.o: ../s_conf.c
+${CHANNEL_SPEAK_REAL}:
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
+
+CHANNEL_SPEAK_CMOCKA_OBJS = channel_speak_cmocka.o ${CHANNEL_SPEAK_REAL} \
+	../match.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
+channel_speak_cmocka.o: ${srcdir}/channel_speak_cmocka.c ../channel.c
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/channel_speak_cmocka.c
+
+channel_speak_cmocka: $(CHANNEL_SPEAK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHANNEL_SPEAK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# burst_modes tests - the modes a relayed BURST carries: the REAL
+# modebuf_extract() and mode_parse().  The test includes channel.c,
+# compiled with -ffunction-sections and linked with --gc-sections, as
+# channel_speak does; what they reach of the rest of the ircd is stubbed
+# in the test.
+BURST_MODES_CMOCKA_OBJS = burst_modes_cmocka.o ../match.o ../ircd_string.o \
+	../ircd_snprintf.o ../ircd_alloc.o
+burst_modes_cmocka.o: ${srcdir}/burst_modes_cmocka.c ../channel.c
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/burst_modes_cmocka.c
+
+burst_modes_cmocka: $(BURST_MODES_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BURST_MODES_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# reveal_handlers tests - the JOIN that shows a hidden (+D) member, as a
+# TOPIC and a MODE send it and relay their line: the REAL
+# handlers with the real channel.c and send.c (each compiled here with
+# -ffunction-sections, the program linked with --gc-sections) and the
+# real HLC; the lines are formatted and kept, the rest is stubbed in the
+# test.
+REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o
+rv_channel.o: ../channel.c
+rv_send.o: ../send.c
+rv_m_topic.o: ../m_topic.c
+rv_m_mode.o: ../m_mode.c
+${REVEAL_HANDLERS_REAL}:
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused-function -Wno-format-truncation -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
+
+REVEAL_HANDLERS_CMOCKA_OBJS = reveal_handlers_cmocka.o ${REVEAL_HANDLERS_REAL} \
+	../crdt_hlc.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o \
+	../match.o ../numnicks.o
+reveal_handlers_cmocka: $(REVEAL_HANDLERS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(REVEAL_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# dbuf_find_line tests - a receive queue's first complete line a matcher
+# accepts, found without removing anything (the orphan hold's QUIT scan):
+# the REAL dbuf.c, included, with the pool, allocator and flusher stubbed.
+DBUF_FIND_LINE_CMOCKA_OBJS = dbuf_find_line_cmocka.o ../ircd_alloc.o ../ircd_string.o
+dbuf_find_line_cmocka.o: ${srcdir}/dbuf_find_line_cmocka.c ../dbuf.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/dbuf_find_line_cmocka.c
+
+dbuf_find_line_cmocka: $(DBUF_FIND_LINE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(DBUF_FIND_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# input_hold tests - the orphan hold's pure rules (ircd/input_hold.c):
+# hold, the bound's sweep request, release, the receive allowance, QUIT.
+INPUT_HOLD_CMOCKA_OBJS = input_hold_cmocka.o input_hold_test.o
+input_hold_test.o: ../input_hold.c
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../input_hold.c
+input_hold_cmocka: $(INPUT_HOLD_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(INPUT_HOLD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# s2s_handlers tests - server-to-server handlers against a fake network:
+# the REAL m_burst.o, m_destruct.o, m_endburst.o, m_join.o, m_svsnick.o,
+# m_svsquit.o and m_topic.o, with numnicks.o, match.o and the ircd's printf (so the lines asserted are the lines that go on the wire);
+# the send layer, the channel table, the client hash and the modebuf are
+# stubbed in the test.  Defines its own log_write()/me, so test_stub.o is
+# not linked.
+S2S_HANDLERS_CMOCKA_OBJS = s2s_handlers_cmocka.o ../m_burst.o ../m_destruct.o \
+	../m_endburst.o ../m_join.o ../m_svsnick.o \
+	../m_svsquit.o ../m_topic.o \
+	../numnicks.o ../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o \
+	../match.o
+s2s_handlers_cmocka: $(S2S_HANDLERS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(S2S_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# services_reply tests - which local client a services reply reaches and
+# what it does to it: the REAL m_account.o and m_sasl.o, with numnicks.o
+# and the ircd's printf; everything else they call is stubbed in the test.
+# Defines its own log_write()/me, so test_stub.o is not linked.
+SERVICES_REPLY_CMOCKA_OBJS = services_reply_cmocka.o ../m_account.o ../m_sasl.o \
+	../numnicks.o ../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o \
+	../match.o
+services_reply_cmocka: $(SERVICES_REPLY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SERVICES_REPLY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 # webhook_subject tests - the pure webhook subject decision over real
 # Keycloak admin-event shapes (fixtures/webhook); links no ircd objects
 WEBHOOK_SUBJECT_CMOCKA_OBJS = webhook_subject_cmocka.o ../webhook_subject.o ../account_id.o ../webpush_keyring.o
@@ -391,13 +934,14 @@ kc_webhook_sig_cmocka: $(KC_WEBHOOK_SIG_CMOCKA_OBJS)
 # fail; the few ircd symbols around them are stubbed in the test.  The
 # event core is compiled with its assert() routed to the test
 # (events_assert.h), so a case can see an assert fire, or run past it as a
-# release build does.
+# release build does.  epoll_ctl() is wrapped so a case can make the engine
+# refuse the signal pipe at start-up.
 ircd_events_test.o: ../ircd_events.c ../../include/ircd_events.h events_assert.h
 	${CC} ${CFLAGS} ${CPPFLAGS} -include ${srcdir}/events_assert.h -c -o $@ ../ircd_events.c
 
 IRCD_EVENTS_CMOCKA_OBJS = ircd_events_cmocka.o test_stub.o ircd_events_test.o ../engine_epoll.o
 ircd_events_cmocka: $(IRCD_EVENTS_CMOCKA_OBJS)
-	${CC} -o $@ $(LDFLAGS) $(IRCD_EVENTS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=epoll_ctl $(IRCD_EVENTS_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # paste_listener tests - a paste connection is freed only by the last
 # ET_DESTROY of the two event generators inside it (its socket and its
@@ -416,6 +960,311 @@ PASTE_LISTENER_CMOCKA_OBJS = paste_listener_cmocka.o ircd_events_test.o \
 	../engine_epoll.o ../ircd_string.o
 paste_listener_cmocka: $(PASTE_LISTENER_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(PASTE_LISTENER_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# store_job tests - a store read run on the thread pool: where a job runs
+# (a muted worker, or the caller when there is no pool, the pool refuses it
+# or too many wait), the cap on the jobs in the pool, and one of run() /
+# abandon() then done() exactly once when the link leaves, the store closes
+# or the pool shuts down.  Links the real ../store_job.o and
+# ../thread_pool.o; DoMalloc() and the per-thread log mute live in the test.
+STORE_JOB_CMOCKA_OBJS = store_job_cmocka.o ../store_job.o ../thread_pool.o
+store_job_cmocka: $(STORE_JOB_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(STORE_JOB_CMOCKA_OBJS) $(CMOCKA_LIBS) -lpthread
+
+# history_view tests - a history walk on a thread pool worker (the
+# federated SEARCH responder's scan): through a view it returns the store
+# as it was, on a worker it returns what the main thread's walk did while
+# the main thread keeps writing, it calls into no main-thread state, and
+# history_shutdown() waits for it.  Links the REAL ../history.o and
+# ../db_rocksdb.o on a mkdtemp()'d store ($TMPDIR, else /tmp), with the
+# real ../store_job.o and ../thread_pool.o; the test stands in for the
+# rest of the ircd.
+HISTORY_VIEW_CMOCKA_OBJS = history_view_cmocka.o ../history.o ../db_rocksdb.o \
+	../db_casefold.o ../ml_content.o ../history_record.o \
+	../history_trim_codec.o ../history_trim.o ../redact_index.o \
+	../pm_pair_index.o ../chathistory_recv.o ../recv_classify.o \
+	../ircd_compress.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o \
+	../store_job.o ../thread_pool.o ../stale.o
+history_view_cmocka: $(HISTORY_VIEW_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(HISTORY_VIEW_CMOCKA_OBJS) $(CMOCKA_LIBS) $(ROCKSDB_LIBS) $(ZSTD_LIBS)
+
+# chathistory_search_job tests - the federated SEARCH responder's job
+# (CH Q <target> S): what ms_chathistory() copies into it, and what
+# search_job_done() sends -- the rows and E, T, E 0 U, or nothing once
+# the asking server has left.  Built as auth_recheck is: the real
+# m_chathistory.c, included and garbage-collected, here with the real
+# ../store_job.o; the thread pool, the store and the rest of the ircd are
+# the test's.  -Wno-comment and -Wno-unused: m_chathistory.c under -Wall
+# (the ircd's own build has none).
+CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS = chathistory_search_job_cmocka.o \
+	../store_job.o ../chathistory_merge.o ../chathistory_ref.o \
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o ../stale.o
+chathistory_search_job_cmocka.o: ${srcdir}/chathistory_search_job_cmocka.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_search_job_cmocka.c
+
+chathistory_search_job_cmocka: $(CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# chathistory_absence tests - the storage-server absence table and the
+# partial decision over it: an absent store is forgotten after
+# STALE_AFTER.  Built as chathistory_search_job is: the real
+# m_chathistory.c, included and garbage-collected; what the table reaches
+# of the rest of the ircd is the test's.
+CHATHISTORY_ABSENCE_CMOCKA_OBJS = chathistory_absence_cmocka.o \
+	../stale.o ../ircd_alloc.o
+chathistory_absence_cmocka.o: ${srcdir}/chathistory_absence_cmocka.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_absence_cmocka.c
+
+chathistory_absence_cmocka: $(CHATHISTORY_ABSENCE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_ABSENCE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# alloc_nomem tests - an allocation that fails off the main thread never
+# runs the out-of-memory handler (the restart): the other handler says
+# so, then _exit().  Links the real ../ircd_alloc.o; malloc() and
+# realloc() are wrapped to fail, _exit() to end the thread and record
+# the status.
+ALLOC_NOMEM_CMOCKA_OBJS = alloc_nomem_cmocka.o ../ircd_alloc.o
+alloc_nomem_cmocka: $(ALLOC_NOMEM_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=_exit $(ALLOC_NOMEM_CMOCKA_OBJS) $(CMOCKA_LIBS) -lpthread
+
+# log_async tests - the async log writer never writes to a descriptor the
+# log has closed: log_close() and log_file_destroy() drain the queue first,
+# and log_async_flush() waits for the write in flight; and after
+# log_shutdown() nothing reopens a log until log_resume().  Links the real
+# ircd_log.o and ircd_log_async.o; the writer thread's write() is wrapped
+# (--wrap=write) behind a gate the cases open, to hold a write in flight.
+# Also the line a muted thread's failed assert() still gets out
+# (log_dying_line): descriptor 2 and syslog, both wrapped.
+LOG_ASYNC_CMOCKA_OBJS = log_async_cmocka.o ../ircd_log.o ../ircd_log_async.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+log_async_cmocka: $(LOG_ASYNC_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=write -Wl,--wrap=syslog -Wl,--wrap=__syslog_chk -Wl,--wrap=pthread_cond_wait $(LOG_ASYNC_CMOCKA_OBJS) $(CMOCKA_LIBS) -lpthread
+
+# ssl_teardown tests - a TLS teardown writes only to a descriptor its
+# socket still owns (ssl_abort after an ET_ERROR EBADF dropped cli_fd) and
+# never reads the peer's stream (a one-way close_notify, so a drain that
+# stopped inside a record cannot desync it).  Links the real ssl.o; the
+# sessions are real handshakes over socketpairs, hence libssl.
+SSL_TEARDOWN_CMOCKA_OBJS = ssl_teardown_cmocka.o ../ssl.o ../ircd_string.o \
+	../ircd_snprintf.o ../ircd_alloc.o
+ssl_teardown_cmocka: $(SSL_TEARDOWN_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SSL_TEARDOWN_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# close_connection tests - a closed user socket tells iauth the client is
+# gone ("<fd> D") while the descriptor is still the client's, whichever
+# path closed it (exit_client, a bouncer hold, BX X); a held ghost's exit
+# (no descriptor) and a server link send nothing.  Includes ../s_bsd.c,
+# compiled with -ffunction-sections and linked with --gc-sections: the
+# program keeps close_connection() and what it calls, so only those are
+# stubbed in the test, not everything else s_bsd.c reaches.
+close_connection_cmocka.o: ${srcdir}/close_connection_cmocka.c ../s_bsd.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/close_connection_cmocka.c
+
+# The orphan hold's pure rules (close_connection() forgets a hold) are
+# the real ones.
+close_connection_cmocka: close_connection_cmocka.o input_hold_test.o
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections close_connection_cmocka.o input_hold_test.o $(CMOCKA_LIBS)
+
+# send_tags tests - the tag region a channel fan-out builds for each member
+# (format_message_tags_ex() into 128 bytes) is well formed and stays in its
+# buffer: no "@ " region when no tag applies (account-tag only, a source
+# with no account), every tag whole or not at all, and a long draft/oper
+# value falls back to the bare tag.  Includes ../send.c, compiled with
+# -ffunction-sections and linked with --gc-sections; every line sent is
+# captured at msgq_add().
+send_tags_cmocka.o: ${srcdir}/send_tags_cmocka.c ../send.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/send_tags_cmocka.c
+
+SEND_TAGS_CMOCKA_OBJS = send_tags_cmocka.o ../ircd_snprintf.o ../ircd_string.o
+send_tags_cmocka: $(SEND_TAGS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SEND_TAGS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# parse_line tests - a line that ends after its tags or its source prefix
+# ("@x ", "@A<time><msgid> ", ":prefix ", "AC ") is parsed from its own
+# bytes only: never from what a longer earlier line left after its
+# terminator in the reused input buffer (parse_server stepped over the NUL
+# and ran the earlier line's tail).  Includes ../parse.c, compiled with
+# -ffunction-sections and linked with --gc-sections: the program keeps
+# parse_server(), parse_client() and what they call, not the message table
+# and its handlers, so only those are stubbed in the test.
+# ../ircd_string.o supplies the character table msg_tree_parse() reads;
+# ../recv_classify.o the overlong-line check parse_client() makes first.
+parse_line_cmocka.o: ${srcdir}/parse_line_cmocka.c ../parse.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/parse_line_cmocka.c
+
+# The orphan hold's pure rules (parse_client() asks whether a PONG is free).
+PARSE_LINE_CMOCKA_OBJS = parse_line_cmocka.o ../ircd_string.o ../recv_classify.o input_hold_test.o
+parse_line_cmocka: $(PARSE_LINE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(PARSE_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# conf_reattach tests - after a rehash, a registered server link is put
+# under the new Connect block that admits it (same name, its recorded host
+# or address, its SSL fingerprint), or keeps the one it linked under; the
+# ConfItem and class reference counts follow, and no block another link
+# holds is freed.  Includes ../s_conf.c, compiled with -ffunction-sections
+# and linked with --gc-sections: the program keeps rehash_reattach_server()
+# and the conf code it calls, so only those are stubbed in the test.
+conf_reattach_cmocka.o: ${srcdir}/conf_reattach_cmocka.c ../s_conf.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/conf_reattach_cmocka.c
+
+CONF_REATTACH_CMOCKA_OBJS = conf_reattach_cmocka.o ../ircd_string.o ../match.o \
+	../ircd_snprintf.o
+conf_reattach_cmocka: $(CONF_REATTACH_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CONF_REATTACH_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# nickask tests - a refusal numeric answers a bouncer device's pending
+# NICK request only when its first word is the nick asked for last.
+# Includes ../s_numeric.c with --gc-sections; what do_numeric() calls
+# past that check is a stub.
+nickask_cmocka.o: ${srcdir}/nickask_cmocka.c ../s_numeric.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/nickask_cmocka.c
+
+NICKASK_CMOCKA_OBJS = nickask_cmocka.o ../ircd_string.o ../match.o
+nickask_cmocka: $(NICKASK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(NICKASK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# listener_rehash tests - a listener a REHASH leaves with no socket stays
+# linked (inactive) until close_listeners() or its last
+# release_listener() closes it, never freed while clients hold it.
+# Includes ../listener.c with --gc-sections; sockets, events and the
+# rest of the server are stubs, and free() is wrapped to watch it.
+listener_rehash_cmocka.o: ${srcdir}/listener_rehash_cmocka.c ../listener.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/listener_rehash_cmocka.c
+
+LISTENER_REHASH_CMOCKA_OBJS = listener_rehash_cmocka.o
+listener_rehash_cmocka: $(LISTENER_REHASH_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=free $(LISTENER_REHASH_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# oper_verify tests - an OPER whose password check finishes after a REHASH
+# is judged by the Operator block the configuration in force then gives
+# the client (name, host, same password, SSL fingerprint), never by the
+# block it started with.  Includes ../m_oper.c with --gc-sections; the
+# conf lookups are stubs.
+oper_verify_cmocka.o: ${srcdir}/oper_verify_cmocka.c ../m_oper.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/oper_verify_cmocka.c
+
+OPER_VERIFY_CMOCKA_OBJS = oper_verify_cmocka.o ../ircd_alloc.o ../ircd_string.o \
+	../ircd_snprintf.o
+oper_verify_cmocka: $(OPER_VERIFY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(OPER_VERIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# sethost_verify tests - SETHOST's asynchronous password check: judged by
+# the Spoofhost block in force when it finishes, refused while a WEBIRC
+# check holds the shared cookie, and its result for nobody once the
+# descriptor is another connection's.  Includes ../m_sethost.c with
+# --gc-sections; the conf lookups and the thread pool are stubs.
+SETHOST_VERIFY_CMOCKA_OBJS = sethost_verify_cmocka.o ../ircd_alloc.o ../ircd_string.o \
+	../ircd_snprintf.o
+sethost_verify_cmocka.o: ${srcdir}/sethost_verify_cmocka.c ../m_sethost.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/sethost_verify_cmocka.c
+
+sethost_verify_cmocka: $(SETHOST_VERIFY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SETHOST_VERIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# webirc_verify tests - WEBIRC's asynchronous password check: registration
+# held until it finishes, the real address applied before the hold ends,
+# judged by the WebIRC block in force then, a refusal never registered.
+# Includes ../m_webirc.c with --gc-sections; the conf lookups, the auth
+# request calls and the thread pool are stubs.
+WEBIRC_VERIFY_CMOCKA_OBJS = webirc_verify_cmocka.o ../ircd_alloc.o ../ircd_string.o \
+	../ircd_snprintf.o ../match.o
+webirc_verify_cmocka.o: ${srcdir}/webirc_verify_cmocka.c ../m_webirc.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/webirc_verify_cmocka.c
+
+webirc_verify_cmocka: $(WEBIRC_VERIFY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(WEBIRC_VERIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# dnsbl tests - the native DNSBL, modelled on the iauthd scripts: the reply
+# value (an answer's last octet, on every host) against an entry's index
+# (exact values 0-255) or bitmask (value & mask), and an answer that
+# arrives after a REHASH judged by the entry in force then, never read
+# from the freed one.  Includes ../dnsbl.c with --gc-sections; the
+# resolver is a stub the cases answer.
+DNSBL_CMOCKA_OBJS = dnsbl_cmocka.o ../ircd_alloc.o ../ircd_string.o \
+	../ircd_snprintf.o
+dnsbl_cmocka.o: ${srcdir}/dnsbl_cmocka.c ../dnsbl.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/dnsbl_cmocka.c
+
+dnsbl_cmocka: $(DNSBL_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(DNSBL_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# persistence_profile tests - profile delete, rename and listing reach
+# every stored profile key, including those of 64 bytes or more.
+PERSISTENCE_PROFILE_CMOCKA_OBJS = persistence_profile_cmocka.o \
+	../ircd_alloc.o ../ircd_string.o ../ircd_snprintf.o
+persistence_profile_cmocka.o: ${srcdir}/persistence_profile_cmocka.c ../persistence_profile.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/persistence_profile_cmocka.c
+
+persistence_profile_cmocka: $(PERSISTENCE_PROFILE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(PERSISTENCE_PROFILE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# conf_include tests - an include whose file does not exist is decided
+# once the configuration has been read: GitSync's file with GitSync
+# enabled is empty until the first sync (a placeholder is written, not
+# under ircd -k); any other missing include is the error it was, at its
+# own file and line, before the IAuth step reads the error flag.  Includes
+# ../s_conf.c with --gc-sections, as conf_reattach does; the parse is a
+# stub.
+conf_include_cmocka.o: ${srcdir}/conf_include_cmocka.c ../s_conf.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/conf_include_cmocka.c
+
+CONF_INCLUDE_CMOCKA_OBJS = conf_include_cmocka.o ../ircd_string.o ../match.o \
+	../ircd_snprintf.o
+conf_include_cmocka: $(CONF_INCLUDE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CONF_INCLUDE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# gitsync_timer tests - GitSync's first sync runs a second after GitSync
+# starts, from the event loop, once (a rehash while it runs schedules none,
+# off then on schedules one again), and arms the periodic timer; interval
+# changes re-arm only that, from inside its own expiry too.  Includes the
+# real ../ircd_events.c (the timer queue) and ../gitsync_timer.c with
+# --gc-sections; the sync itself is a stub.  Empty without libgit2.
+gitsync_timer_cmocka.o: ${srcdir}/gitsync_timer_cmocka.c ../ircd_events.c ../gitsync_timer.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/gitsync_timer_cmocka.c
+
+gitsync_timer_cmocka: gitsync_timer_cmocka.o
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections gitsync_timer_cmocka.o $(CMOCKA_LIBS)
+
+# gitsync_content tests - what a sync does with the content it pulled:
+# the change hash covers every byte.  Links the pure ../gitsync_content.c.
+gitsync_content_test.o: ../gitsync_content.c ../../include/gitsync_content.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../gitsync_content.c
+
+GITSYNC_CONTENT_CMOCKA_OBJS = gitsync_content_cmocka.o gitsync_content_test.o
+gitsync_content_cmocka: $(GITSYNC_CONTENT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(GITSYNC_CONTENT_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# send_label tests - labeled-response (issue #216): a channel event a
+# client's own command caused (its PART, TOPIC, KICK, MODE) carries the
+# command's label, or its labeled batch, on that client's copy alone --
+# not on a bouncer sibling's; a message a client sent itself is delivered
+# without the label and outside the batch.  Includes ../send.c, compiled
+# with -ffunction-sections and linked with --gc-sections: the program
+# keeps the functions under test and what they call, so only those are
+# stubbed in the test, and every line sent is captured at msgq_add().
+# ../ircd_snprintf.o formats the lines (%C, %H, %v).
+send_label_cmocka.o: ${srcdir}/send_label_cmocka.c ../send.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/send_label_cmocka.c
+
+SEND_LABEL_CMOCKA_OBJS = send_label_cmocka.o ../ircd_snprintf.o ../ircd_string.o
+send_label_cmocka: $(SEND_LABEL_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SEND_LABEL_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_discard tests - an open client multiline batch never ended: its label
+# answered when draft/multiline goes inert, its lines freed with the
+# Connection.  Includes ../m_batch.c, compiled with -ffunction-sections and
+# linked with --gc-sections (as send_label_cmocka does with send.c).
+ml_discard_cmocka.o: ${srcdir}/ml_discard_cmocka.c ../m_batch.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_discard_cmocka.c
+
+ML_DISCARD_CMOCKA_OBJS = ml_discard_cmocka.o ../ircd_string.o
+ml_discard_cmocka: $(ML_DISCARD_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_DISCARD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
+# REPLAY) are dispatched for every connection, with or without the vendor
+# cap.  The real m_persistence.o; the ircd around it is stubbed in the test.
+PERSISTENCE_CMOCKA_OBJS = persistence_cmocka.o ../m_persistence.o \
+	../ircd_string.o ../ircd_snprintf.o
+persistence_cmocka: $(PERSISTENCE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(PERSISTENCE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 .c.o:
 	${CC} ${CFLAGS} ${CPPFLAGS} -c $< -o $@
@@ -468,7 +1317,9 @@ distclean: clean
 	rm -f Makefile
 
 clean:
-	rm -f core *.o *.log ${TESTPROGS} ${CMOCKA_TESTPROGS}
+	rm -f core *.o *.d *.log ${TESTPROGS} ${CMOCKA_TESTPROGS}
+
+-include *.d
 
 # DO NOT DELETE THIS LINE (or the blank line after it) -- make depend depends on them.
 
@@ -495,6 +1346,14 @@ webpush_mute_test.o: ../webpush_mute.c ../../include/webpush_mute.h
 WEBPUSH_MUTE_CMOCKA_OBJS = webpush_mute_cmocka.o webpush_mute_test.o
 webpush_mute_cmocka: $(WEBPUSH_MUTE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_MUTE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# webpush_endpoint tests - the module is pure (no log_write, no ircd deps)
+webpush_endpoint_test.o: ../webpush_endpoint.c ../../include/webpush_endpoint.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../webpush_endpoint.c
+
+WEBPUSH_ENDPOINT_CMOCKA_OBJS = webpush_endpoint_cmocka.o webpush_endpoint_test.o
+webpush_endpoint_cmocka: $(WEBPUSH_ENDPOINT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_ENDPOINT_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # webpush_expiry tests - the module is pure (no log_write, no ircd deps)
 webpush_expiry_test.o: ../webpush_expiry.c ../../include/webpush_expiry.h
@@ -584,6 +1443,37 @@ METADATA_LWW_CMOCKA_OBJS = metadata_lww_cmocka.o metadata_lww_test.o
 metadata_lww_cmocka: $(METADATA_LWW_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(METADATA_LWW_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# metadata_prereg tests - the before-connect merge rule; pure, on top of
+# the pure LWW rule
+metadata_prereg_test.o: ../metadata_prereg.c ../../include/metadata_prereg.h ../../include/metadata_lww.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../metadata_prereg.c
+
+METADATA_PREREG_CMOCKA_OBJS = metadata_prereg_cmocka.o metadata_prereg_test.o metadata_lww_test.o
+metadata_prereg_cmocka: $(METADATA_PREREG_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(METADATA_PREREG_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# metadata_store tests - the metadata store's account reads (METADATA
+# GET's offline-target check against the listing) and the periodic purge,
+# on the REAL ../metadata.o over the in-memory storage fake (fake_db.o is
+# the whole db_* backend; db_env_open is wrapped to hand out a fake env,
+# db_iter_next to count a read's steps).
+# test_stub.o supplies log_write; the rest of the ircd is the test's.
+METADATA_STORE_CMOCKA_OBJS = metadata_store_cmocka.o test_stub.o ../metadata.o \
+	../metadata_lww.o ../metadata_prereg.o ../db_casefold.o ../ircd_compress.o \
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o ../stale.o \
+	../crdt_hlc.o fake_db.o
+metadata_store_cmocka: $(METADATA_STORE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=db_env_open -Wl,--wrap=db_iter_next $(METADATA_STORE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(ZSTD_LIBS)
+
+# stale tests - the stale-data limit's decisions; the module is pure (no
+# ircd deps)
+stale_test.o: ../stale.c ../../include/stale.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../stale.c
+
+STALE_CMOCKA_OBJS = stale_cmocka.o stale_test.o
+stale_cmocka: $(STALE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(STALE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 # bouncer_record tests - the record decoder calls nothing in the ircd
 bouncer_record_test.o: ../bouncer_record.c ../../include/bouncer_record.h ../../include/bouncer_session.h
 	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../bouncer_record.c
@@ -627,7 +1517,7 @@ webpush_line_cmocka: $(WEBPUSH_LINE_CMOCKA_OBJS)
 # crdt_hlc tests - the HLC_MAX_FORWARD_MS bound on hlc_receive_bounded.
 # Links the real crdt_hlc.o (built by the top-level `make` before this
 # runs); test_stub.o supplies log_write for the overflow warning path.
-CRDT_HLC_CMOCKA_OBJS = crdt_hlc_cmocka.o test_stub.o ../crdt_hlc.o
+CRDT_HLC_CMOCKA_OBJS = crdt_hlc_cmocka.o test_stub.o ../crdt_hlc.o ../ircd_string.o
 crdt_hlc_cmocka: $(CRDT_HLC_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CRDT_HLC_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

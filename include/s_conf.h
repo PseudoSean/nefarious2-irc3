@@ -278,10 +278,12 @@ extern struct ConfItem* find_conf_byname(struct SLink* lp, const char *name, int
 extern struct ConfItem* conf_find_server(const char* name);
 
 extern void det_confs_butmask(struct Client *cptr, int mask);
+extern void conf_detach(struct Client *cptr, struct ConfItem *aconf);
 extern enum AuthorizationCheckResult attach_conf(struct Client *cptr, struct ConfItem *aconf);
 extern struct ConfItem* find_conf_exact(const char* name, struct Client *cptr, int statmask);
 extern enum AuthorizationCheckResult conf_check_client(struct Client *cptr);
 extern int  conf_check_server(struct Client *cptr);
+extern void conf_precheck_init(void);
 extern int rehash(struct Client *cptr, int sig);
 extern int find_kill(struct Client *cptr);
 extern const char *find_quarantine(const char* chname);
@@ -291,6 +293,7 @@ extern struct ConfItem *conf_debug_iline(const char *client);
 extern void free_mapping(struct s_map *smap);
 extern struct WebIRCConf* find_webirc_conf(struct Client *cptr, char *passwd, int* status);
 extern struct WebIRCConf* find_webirc_conf_by_host(struct Client *cptr);
+extern struct WebIRCConf* find_webirc_conf_by_host_nth(struct Client *cptr, int n);
 extern struct SHostConf* find_shost_conf(struct Client *cptr, char *host, char *passwd, int *status);
 extern struct SHostConf* find_shost_conf_by_host(struct Client *cptr, const char *host);
 extern int get_except_flags(struct Client *cptr);
@@ -312,5 +315,10 @@ extern void clear_sslcert_confs(void);
 #endif
 
 extern int conf_get_error_flag(void);
+extern int conf_rehash_abandoned(void);
+
+extern void conf_include_absent(const char *name);
+extern void conf_set_check_only(void);
+extern int conf_is_check_only(void);
 
 #endif /* INCLUDED_s_conf_h */

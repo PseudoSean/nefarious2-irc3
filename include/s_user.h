@@ -4,6 +4,7 @@
  */
 #ifndef INCLUDED_s_user_h
 #define INCLUDED_s_user_h
+#include <stdint.h>
 #ifndef INCLUDED_sys_types_h
 #include <sys/types.h>
 #define INCLUDED_sys_types_h
@@ -80,6 +81,30 @@ extern void         user_count_memory(size_t* count_out, size_t* bytes_out);
 extern int set_nick_name(struct Client* cptr, struct Client* sptr,
                          const char* nick, int parc, char* parv[],
                          int svsnick);
+/* The msgid and time (epoch ms) the next set_nick_name() gives its NICK
+ * event, instead of minting or reading the link's tags: SVSNICK, which
+ * every server applies itself, so the first one's msgid travels on the
+ * relayed SVSNICK (N067).  Consumed by that call; NULL disarms. */
+extern void set_nick_name_event(const char *msgid, uint64_t time_ms);
+/* set_nick_name() for a nick change another server's bouncer device asked
+ * its session user, our client, for: the refusal numerics also go to
+ * @a device, and the user's resulting nick goes back toward @a cptr. */
+extern int set_nick_name_device(struct Client* cptr, struct Client* sptr,
+                                struct Client* device, const char* nick,
+                                int parc, char* parv[], int svsnick);
+/* Refuse that request before set_nick_name()'s checks (@a reply: 433 for a
+ * nick held or juped here, 432 for one invalid here): the user and the
+ * device told, the user's nick back toward @a cptr when it is a link. */
+extern int set_nick_name_refused(struct Client *cptr, struct Client *sptr,
+                                 struct Client *device, int reply,
+                                 const char *nick);
+/* A device's rename request for our session user @a sptr, judged here,
+ * the primary's server: from BX W (@a from_bxw, nothing renamed yet: an
+ * accepted rename goes to every link), or from an alias-numeric N of a
+ * device's server that renamed already (@a link answered). */
+extern int nick_device_request(struct Client *link, struct Client *sptr,
+                               struct Client *device, const char *asked,
+                               const char *ts, int from_bxw);
 /* One-shot: the next register_user() of a remote client relays its N to
  * IRCv3-aware links only (legacy links learn that user some other way,
  * e.g. a BX P renumbering a face they already hold).  Every
@@ -99,8 +124,28 @@ extern void clear_nick_relay_withhold_legacy(void);
  * @param[in] on Nonzero to set it, zero to clear it.
  */
 extern void umode_sync_apply(struct Client *cptr, int flag, int on);
+/** Does the default user mode of @a cptr's connection class (the umode a
+ * Client block gives at registration) set @a flag?  The value of a
+ * mode-synced flag for a connection whose account has no row for it, as
+ * for a connection that registered without an account.
+ * @param[in] cptr Our connection.
+ * @param[in] flag The mode flag (enum Flag).
+ * @return Nonzero when the class default sets it. */
+extern int umode_class_default(struct Client *cptr, int flag);
+/** umode_sync_apply(), except that @a untold -- @a cptr itself or a device
+ * of its session, still in its registration burst -- is not told: its flag
+ * changes silently and its sign-on mode line (send_umode_signon()) says
+ * it, once.  NULL: as umode_sync_apply(). */
+extern void umode_sync_apply_butone(struct Client *cptr, int flag, int on,
+                                    struct Client *untold);
 extern void send_umode_out(struct Client* cptr, struct Client* sptr,
                           struct Flags* old, int prop);
+extern void send_umode_out_device_toward_primary(struct Client *device,
+                                                 struct Client *primary,
+                                                 struct Flags *device_old);
+extern void send_umode_out_device_oper(struct Client *device,
+                                       struct Client *primary,
+                                       struct Flags *primary_old);
 extern int whisper(struct Client* source, const char* nick,
                    const char* channel, const char* text, int is_notice);
 extern void send_user_info(struct Client* to, char* names, int rpl,
@@ -132,6 +177,10 @@ extern void away_notify_common(struct Client *sptr, struct Client *one,
 extern void away_notify_channel(struct Client *sptr, struct Channel *chptr,
                                 const char *text);
 extern int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg);
+/** Whether @a cptr's SILENCE list holds a positive (non-~) mask: channel
+ * messages from a matching sender skip it (FEAT_SILENCE_CHANMSGS, applied
+ * on the sender's server), so the receive windows never count it. */
+extern int has_positive_silence(const struct Client *cptr);
 extern int hunt_server_cmd(struct Client *from, const char *cmd,
 			   const char *tok, struct Client *one,
 			   int MustBeOper, const char *pattern, int server,
@@ -174,7 +223,11 @@ extern void send_isupport_update(void);
 
 void do_names(struct Client* sptr, struct Channel* chptr, int filter);
 
+/* abort_sasl()'s second argument: the reply the client gets. */
+#define SASL_ABORT_REPLY_ABORTED 0  /**< 906 ERR_SASLABORTED */
+#define SASL_ABORT_REPLY_TIMEOUT 1  /**< 904 ERR_SASLFAIL ":request timed out" */
+#define SASL_ABORT_REPLY_NONE    2  /**< none: the caller sent the failure (905) */
+
 extern int abort_sasl(struct Client* cptr, int timeout);
-extern void sasl_resume_registration_later(struct Client *cptr);
 
 #endif /* INCLUDED_s_user_h */

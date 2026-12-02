@@ -72,11 +72,33 @@ extern void log_debug_init(int usetty);
 extern void log_init(const char *process_name);
 extern void log_reopen(void);
 extern void log_close(void);
+extern void log_shutdown(void);
+extern void log_resume(void);
 
 extern void log_write(enum LogSys subsys, enum LogLevel severity,
 		      unsigned int flags, const char *fmt, ...);
 extern void log_vwrite(enum LogSys subsys, enum LogLevel severity,
 		       unsigned int flags, const char *fmt, va_list vl);
+
+/** Mute logging on the calling thread (@a on nonzero) or unmute it.  For
+ * a thread pool worker running code that logs on the main thread:
+ * log_vwrite() opens log files, stamps with localtime(), checks features
+ * and sends server notices -- none of it safe beside the main thread --
+ * so a muted thread's log_write() and Debug() lines are dropped, and the
+ * job hands what it must report back to the main thread instead.  Per
+ * thread: the main thread is never muted by a worker. */
+extern void log_thread_mute(int on);
+/** Is the calling thread muted (log_thread_mute)? */
+extern int log_thread_muted(void);
+/** Descriptor 2 is (@a ours nonzero) or is no longer the process's
+ * stderr or debug log: a daemon closes it, and the number is reused. */
+extern void log_stderr_is_ours(int ours);
+/** Say @a text as the process dies, from any thread, muted or not: the
+ * one line of a failed assert() or a failed allocation on a thread that
+ * may not log.  It goes to descriptor 2 while that is ours
+ * (log_stderr_is_ours) and to syslog, and touches nothing else of the
+ * log. */
+extern void log_dying_line(const char *text);
 
 extern void log_write_kill(const struct Client *victim,
 			   const struct Client *killer,

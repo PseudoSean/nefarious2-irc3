@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include "bouncer_session.h"
+#include "recv_classify.h"
 #include "bouncer_record.h"
 #include "bouncer_converge.h"
 #include "bouncer_wire.h"
@@ -42,6 +43,7 @@
 #include "capab.h"
 #include "channel.h"
 #include "class.h"
+#include "fakelag.h"
 #include "authtoken.h"
 #include "client.h"
 #include "history.h"
@@ -61,6 +63,7 @@
 #include "ircd_snprintf.h"
 #include "random.h"
 #include "ircd_string.h"
+#include "forwarded_label.h"
 #include "m_batch.h"
 #include "match.h"
 #include "metadata.h"
@@ -83,6 +86,7 @@
 #include "s_misc.h"
 #include "s_serv.h"
 #include "s_user.h"
+#include "sasl_auth.h"
 #include "msgq.h"
 #include "struct.h"
 #include "motd.h"
@@ -123,6 +127,37 @@ static struct AccountSessions *accountHash[BOUNCE_ACCOUNT_HASHSIZE];
 /* Forward declarations for MDBX persistence (defined after bounce_snapshot_channels) */
 static int bounce_db_put(struct BouncerSession *session);
 static int bounce_db_del(const char *sessid);
+
+static void orphan_arm(void);
+
+/** Set the primary an alias follows.  Every write of a LOCAL alias's
+ * alias_primary goes through here (the BX C filings of another server's
+ * alias set theirs directly: no socket, no sweep), so the two things that
+ * hang on that pointer cannot be missed:
+ * - a pointer made non-NULL, or a client that is no longer an alias (a
+ *   promote), ends any hold of its input (s_bsd.c client_input_wake());
+ *   a promote also forgets its memberships' cached ban verdicts;
+ * - a local alias left with none is an orphan: the orphan sweep is armed,
+ *   which re-points or exits it within its window.  Before, only two of
+ *   the five NULL writes armed it, and a device the D.2 demote left
+ *   without a primary (its finish refused) waited for an unrelated orphan.
+ * @param[in] a The client (an alias, or one just promoted from one).
+ * @param[in] p Its primary, or NULL. */
+static void alias_set_primary(struct Client *a, struct Client *p)
+{
+  cli_user(a)->alias_primary = p;   /* alias-primary-write: allowed (the setter) */
+  /* A promote (the client is no longer an alias): the ban verdicts its
+   * memberships cached were made under another face -- a primary that
+   * the D.2 demote or the reconcile made an alias kept them, and its nick
+   * was rewritten since without a clear (the alias face, orphan_follow(),
+   * the session rename) -- and are read again from now on. */
+  if (!p && !IsBouncerAlias(a))
+    member_ban_cache_clear(a);
+  if (p || !IsBouncerAlias(a))
+    client_input_wake(a);
+  else if (MyConnect(a))
+    orphan_arm();
+}
 
 /* ---------------------------------------------------------------- */
 /* Connection stats accumulation helpers                              */
@@ -225,9 +260,11 @@ static int dirty_persist_timer_active;
 /* Forward declarations for persistence functions */
 static int bounce_db_put(struct BouncerSession *session);
 
-/** Timer callback: persist all dirty ACTIVE sessions.
- * Iterates all sessions, snapshots and persists those marked dirty,
- * then clears the dirty flag and reschedules the timer.
+/** Timer callback: write every dirty session we hold
+ * (bounce_session_persist_now(): a live one with its channels snapshotted
+ * and its stamp recomputed, a held one as it is -- a change marked on our
+ * held ghost (BS O, BX K, BOUNCER SET SESSION) would otherwise wait for
+ * the next hold or shutdown), then reschedule.
  *
  * IMPORTANT: Use timer_chg() to reschedule, NOT timer_init() + timer_add().
  * timer_init() clears GEN_MARKED which corrupts the event system state.
@@ -260,19 +297,12 @@ static void bounce_dirty_persist_cb(struct Event *ev)
       if (!session_has_local_holder(s))
         continue;
 
-      /* Only persist ACTIVE sessions that are dirty */
-      if (s->hs_state != BOUNCE_ACTIVE || !s->hs_dirty || !s->hs_client)
+      if (!s->hs_dirty || !s->hs_client)
         continue;
 
-      /* Snapshot current channel state from live client */
-      bounce_snapshot_channels(s, s->hs_client);
-
-      /* Persist to MDBX */
-      if (bounce_db_put(s) == 0) {
-        s->hs_dirty = 0;
+      /* On failure the session stays dirty: retried next interval. */
+      if (bounce_session_persist_now(s, 0) == 0)
         count++;
-      }
-      /* On failure, leave dirty flag set to retry next interval */
     }
   }
 
@@ -332,6 +362,58 @@ void bounce_dirty_persist_restart_timer(void)
   timer_chg(&dirty_persist_timer, TT_RELATIVE, interval);
 }
 
+/** See include/bouncer_session.h. */
+void bounce_hold_pref_changed(struct Client *cptr, int on)
+{
+  struct BouncerSession *s = bounce_get_session(cptr);
+
+  if (!s)
+    return;
+  if (on)
+    bounce_session_mark_dirty(s);
+  else
+    bounce_session_persist_now(s, 0);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_restamp_sessions(void)
+{
+  struct BouncerSession *s;
+  int i;
+
+  for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
+    for (s = tokenHash[i]; s; s = s->hs_tnext)
+      if (s->hs_state == BOUNCE_ACTIVE && s->hs_client
+          && MyUser(s->hs_client) && !IsBouncerAlias(s->hs_client))
+        bounce_session_mark_dirty(s);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_session_mark_dirty(struct BouncerSession *session)
+{
+  if (!session)
+    return;
+
+  session->hs_dirty = 1;
+
+  /* Ensure the persist timer is running */
+  bounce_start_dirty_persist_timer();
+}
+
+/** @a session is live again: the hold reason is the last hold's, and
+ * /CHECK shows it only while held.  A revive or attach (@a resumed) gives
+ * it to the resume summary's "Previous disconnect"; another way out of
+ * the hold (a device taking over, the KEEP repair, our held copy yielding
+ * to another server's live one) drops it (review m4). */
+static void bounce_hold_reason_done(struct BouncerSession *session,
+                                    int resumed)
+{
+  if (resumed)
+    ircd_strncpy(session->hs_resume_reason, session->hs_hold_reason,
+                 sizeof(session->hs_resume_reason));
+  session->hs_hold_reason[0] = '\0';
+}
+
 /** Mark a bouncer session as dirty (needs periodic persist).
  * Called from channel.c on JOIN/PART/KICK and MODE changes.
  * @param[in] cptr Client whose session to mark dirty.
@@ -347,10 +429,7 @@ void bounce_mark_dirty(struct Client *cptr)
   if (!session || session->hs_state != BOUNCE_ACTIVE)
     return;
 
-  session->hs_dirty = 1;
-
-  /* Ensure the persist timer is running */
-  bounce_start_dirty_persist_timer();
+  bounce_session_mark_dirty(session);
 }
 
 /* ---------------------------------------------------------------- */
@@ -704,9 +783,26 @@ static void unmirrored_clear(const char *account, const char *sessid);
 static void bounce_send_bsc(struct BouncerSession *s, struct Client *link);
 static void bounce_send_primary_bsa(struct BouncerSession *s, struct Client *link);
 static int session_own_alias_count(struct BouncerSession *s);
+static int session_own_remote_alias_count(struct BouncerSession *s);
+static void bounce_boot_clean_exit(void);
+/** This start's first pass rewrote the last run's restart markers (and
+ * committed): from then on the heartbeat on disk is this run's. */
+static int bounce_markers_rewritten;
+static int session_hold_wanted(struct BouncerSession *s, struct Client *cptr);
 static void session_roster_add(struct BouncerSession *session,
                                const char *alias_numeric,
                                const char *alias_profile);
+static void member_own_away_set(struct Client *c,
+                                const struct bounce_away_report *r,
+                                uint64_t ms, const char *msgid);
+static void own_away_send(struct Client *who, struct Client *link);
+static int member_away_changed(struct Client *c);
+static void session_away_decide(struct BouncerSession *s, struct Client *told);
+static void session_away_decide_as(struct BouncerSession *s,
+                                   struct Client *told, int force);
+static void away_merge_promote(struct BouncerSession *s);
+static void face_keeps_shown_away(struct BouncerSession *s, struct Client *from,
+                                  struct Client *face);
 static void bounce_retract_crossed_face(struct BouncerSession *s,
                                         const char *reason);
 static void bounce_bsx_end_devices(struct BouncerSession *s,
@@ -875,6 +971,10 @@ static void bounce_hold_expire(struct Event *ev)
        * (bounce_accrue_active). */
       if (!session->hs_attach_time)
         session->hs_attach_time = CurrentTime;
+      /* The record on disk says held: re-written live at the next tick
+       * (bounce_record_stamp()). */
+      bounce_session_mark_dirty(session);
+      bounce_hold_reason_done(session, 0);
     }
     return;
   case BOUNCE_HOLD_DROP:
@@ -1148,6 +1248,8 @@ struct BouncerSession *bounce_find_best_held(const char *account)
  * means the entire session is treated as non-TLS for +Z purposes.
  * @param[in] cptr Client to check (must be the primary).
  * @return 1 if any connection (primary or alias) lacks TLS, 0 otherwise.
+ * Local primaries only: for a remote primary cli_socket() is the server
+ * link's socket, so the primary check would read the link's TLS state.
  */
 int bounce_session_has_plaintext(struct Client *cptr)
 {
@@ -1314,7 +1416,7 @@ static void bounce_emit_session_kc_id(struct BouncerSession *session)
   ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s kcid=%s", full_numeric, session->hs_kc_id);
+                        "U %s :kcid=%s", full_numeric, session->hs_kc_id);
 }
 
 /** Give the session's members here that carry no id the session's. */
@@ -1449,8 +1551,9 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
     /* The primary is the session's identity for this login (ruling
      * W3-T12c-2b-f1b): a user of the session's account, not an alias, and
      * of the login's Keycloak id (a missing id never conflicts).  An
-     * account change under the session (an OAUTHBEARER re-auth of its
-     * primary) leaves it listed here with a primary of another identity:
+     * account change under the session (a services rename of its primary,
+     * AC M; a SASL re-authentication can no longer change an account,
+     * #223) leaves it listed here with a primary of another identity:
      * never joined, revived or aliased into. */
     r->primary_other = p && !bounce_session_primary_is_identity(s,
                               cli_user(cptr) ? cli_user(cptr)->kc_id : NULL);
@@ -1917,6 +2020,7 @@ int bounce_create(struct Client *cptr, struct BouncerSession **out)
   session->hs_hold_override = -1; /* Use default */
   session->hs_effective_away = 0;
   session->hs_effective_away_msg[0] = '\0';
+  session->hs_effective_away_ms = 0;
   session->hs_chancount = 0;
   session->hs_created = CurrentTime;
   session->hs_last_active = CurrentTime;
@@ -2223,6 +2327,20 @@ static void session_roster_drop_account(struct Client *c,
     session_roster_drop(s, c, s == into);
 }
 
+/** Take @a c off every roster before an end of @a s that must not exit
+ * it -- the connection being handled, left to its command or the orphan
+ * sweep, or a device its caller exits: every record of its account, and
+ * @a s itself (the record the end walks).  bounce_alias_untrack() stops
+ * at the first record that lists the client; a device on two records of
+ * one primary (split-brain residue) stayed on the other, and if that was
+ * @a s, bounce_kill_session(s) exited it -- freed mid-command, or exited
+ * a second time by its caller (review I-3, 2026-11-06). */
+static void session_roster_leave(struct BouncerSession *s, struct Client *c)
+{
+  session_roster_drop_account(c, NULL);
+  session_roster_drop(s, c, 0);
+}
+
 static int bounce_in_session_by_id(struct BouncerSession *s, struct Client *c);
 
 /** How bounce_repoint_aliases() tells the network of a re-point. */
@@ -2334,7 +2452,7 @@ static void bounce_alias_take_face(struct Client *x, struct Client *p,
   else if (live)
     ClearHiddenHost(x);
   cli_lastnick(x) = cli_lastnick(p);
-  user->alias_primary = p;
+  alias_set_primary(x, p);
 
   if (!live)
     return;
@@ -2429,8 +2547,8 @@ static void bounce_alias_take_channels(struct Client *c, struct Client *p)
  *     socket told first (#2), the session's modes;
  *  4. with @a take_channels, P's channels (a joiner has none of its own
  *     left; a re-pointed alias keeps the ones it has);
- *  5. the BX C (its channel list), then its caps and its own away state
- *     (BX U), which a receiver's re-file starts afresh. */
+ *  5. the BX C (its channel list) and its own away state (BX U, both from
+ *     bounce_announce_alias()), then its caps. */
 static void bounce_alias_enter_record(struct BouncerSession *record,
                                       struct Client *c, struct Client *p,
                                       int take_channels)
@@ -2445,8 +2563,6 @@ static void bounce_alias_enter_record(struct BouncerSession *record,
     bounce_alias_take_channels(c, p);
   bounce_announce_alias(record, c, p);
   bounce_emit_alias_caps(c);
-  if (cli_connect(c) && con_pre_away(cli_connect(c)) != 0)
-    bounce_note_away_state(c, con_pre_away(cli_connect(c)));
 }
 
 /** Every device of @a old follows @a new_primary when @a old stops being
@@ -2505,7 +2621,7 @@ static void bounce_repoint_aliases(struct Client *old, struct Client *new_primar
                                MyConnect(c));
     if (take == BOUNCE_REPOINT_SKIP)
       continue;
-    cli_user(c)->alias_primary = new_primary;
+    alias_set_primary(c, new_primary);
     if (mode != BOUNCE_REPOINT_ANNOUNCE)
       continue;
     if (take == BOUNCE_REPOINT_REMOTE) {
@@ -2731,6 +2847,23 @@ static int session_own_alias_count(struct BouncerSession *s)
   return n;
 }
 
+/** The live aliases on @a s's roster that are its own copy's and live on
+ * another server: the devices that server's split promote would carry the
+ * session to if this server went (bounce_record_stamp()). */
+static int session_own_remote_alias_count(struct BouncerSession *s)
+{
+  int i, n = 0;
+
+  if (!s)
+    return 0;
+  for (i = 0; i < s->hs_alias_count; i++) {
+    struct Client *a = findNUser(s->hs_aliases[i].ba_numeric);
+    if (a && IsBouncerAlias(a) && !MyConnect(a) && session_alias_is_own(s, a))
+      n++;
+  }
+  return n;
+}
+
 /** See include/bouncer_session.h. */
 int bounce_session_has_live_alias(struct BouncerSession *s)
 {
@@ -2899,18 +3032,23 @@ void bounce_post_burst_reconcile(void)
          * no outsider; a different Keycloak user never passed the
          * candidate test above; and this pass runs after a burst, never
          * for a gated link.  A held ghost of ours never gets here (the
-         * candidate test refuses a held face), and the verdict would
-         * leave it alone too: classic.  Ours is read held from s, the
-         * session the demote acts on.
+         * candidate test refuses a held face), and the verdict never
+         * demotes one anyway: only a demote acts here.  Ours is read held
+         * from s, the session the demote acts on.
          *
-         * The candidate is held when its server announced this session
-         * "holding" (BS C): its copy of the session yields to ours there,
-         * our live primary taking its place, so ours is never demoted
-         * into it -- live beats held.  That is what a held ghost with a
-         * live alias is too: it carries a "p" hold mark (read live at a
-         * same-nick meeting), yet the yield ends it.  A hold flag is our
-         * own and a remote client never shows one.  Otherwise its state is
-         * not known here. */
+         * The candidate's state is known: the candidate test proved it a
+         * member of our session by its id, which no hold mark carries
+         * (the same-nick verdict reads a live client of unknown state at a
+         * differing nick timestamp as a meeting with no trusted mark,
+         * classic: user, 2026-11-06).
+         * It is held when its server announced this session "holding"
+         * (BS C): its copy of the session yields to ours there, our live
+         * primary taking its place, so ours is never demoted into it --
+         * live beats held.  That is what a held ghost with a live alias
+         * is too: it carries a "p" hold mark (read live at a same-nick
+         * meeting), yet the yield ends it.  A hold flag is our own and a
+         * remote client never shows one.  Otherwise it is a live member:
+         * the older nick keeps the slot. */
         {
           struct bounce_nick_side ours, theirs;
           char our_full[6], their_full[6];
@@ -2930,7 +3068,7 @@ void bounce_post_burst_reconcile(void)
           ours.sessid      = s->hs_sessid;
           ours.numeric     = our_full;
           memset(&theirs, 0, sizeof theirs);
-          theirs.state_known = peer_holds;
+          theirs.state_known = 1;
           theirs.held        = peer_holds;
           theirs.non_member  = 0;
           theirs.lastnick    = cli_lastnick(peer_primary);
@@ -3108,22 +3246,35 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   /* Record connect event in connection history */
   bounce_history_connect(session, cli_sock_ip(cptr), cli_sockhost(cptr));
 
-  /* Session is live again — remove persisted state (re-persisted at next hold or shutdown) */
-  bounce_db_del(session->hs_sessid);
+  /* Session is live again: its record is re-written at the next persist
+   * tick, stamped for an unclean exit (bounce_record_stamp()).  Until
+   * then it is the hold's (or none), as before the attach (or already the
+   * live one, when the id adopt above wrote it). */
+  bounce_session_mark_dirty(session);
+  /* The hold is over: its reason goes to the resume summary, not /CHECK. */
+  bounce_hold_reason_done(session, 1);
 
   /* Recompute session union caps for the new primary + existing aliases */
   bounce_recompute_session_caps(cptr);
 
-  /* Membership changed (HOLDING ghost replaced by live primary) — refresh
-   * effective away so any prior auto-away or stale aggregate clears. */
-  bounce_recompute_session_away(session);
+  /* Not a renumber in place: the ghost QUITs everywhere and the network
+   * sees the attaching client's own face -- its new N at registration, or
+   * the face it has (BOUNCER RESUME).  It keeps its own away, never the
+   * ghost's, and the record follows it (fix round 2, Part C). */
+  face_keeps_shown_away(session, cptr, cptr);
 
   /* A client already on the network (a BOUNCER RESUME): every server
    * re-points its copy to it now, before our ghost's QUIT -- a copy still
    * naming the ghost would end itself on that QUIT (and send BS X back).
-   * A registering client's caller announces it once its N is due. */
-  if (announce)
+   * Then the session's away is decided, the face being on the network.
+   * A registering client's caller announces it once its N is due, and
+   * registration decides after its N (a pre-registration AWAY,
+   * register_user()); deciding here, with no numeric yet, would send an
+   * AWAY from the server and move the record past the real line. */
+  if (announce) {
     bounce_broadcast(session, 'A', cli_yxx(cptr));
+    bounce_recompute_session_away(session);
+  }
   bounce_emit_connect_count(session);
 
   /* The ghost leaves.  The record names the client, so its exit ends
@@ -3153,21 +3304,24 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
 /** The hold a session has earned, before idle decay: base, plus a
  * quarter of base per connection, plus an hour per 24 h attached, capped
  * at BOUNCER_MAX_HOLD.  A session that never connected gets base. */
+/** The adaptive hold's figures, from the features. */
+static struct bounce_hold_rule bounce_hold_rule_now(void)
+{
+  struct bounce_hold_rule r;
+
+  r.base = feature_int(FEAT_BOUNCER_SESSION_HOLD);   /* default 4h */
+  r.max = feature_int(FEAT_BOUNCER_MAX_HOLD);        /* default 14d */
+  r.decay_pct = feature_int(FEAT_BOUNCER_HOLD_DECAY_PERCENT);
+  return r;
+}
+
 static time_t bounce_hold_earned(struct BouncerSession *session)
 {
-  time_t base = feature_int(FEAT_BOUNCER_SESSION_HOLD);  /* default 4h */
-  time_t max  = feature_int(FEAT_BOUNCER_MAX_HOLD);      /* default 14d */
-  time_t computed;
+  struct bounce_hold_rule r = bounce_hold_rule_now();
 
-  if (session->hs_connect_count == 0)
-    return base;
-
-  computed = base + (base * session->hs_connect_count / 4);
-
-  if (session->hs_total_active > 0)
-    computed += (session->hs_total_active / 86400) * 3600;
-
-  return (computed > max) ? max : computed;
+  r.decay_pct = 0;   /* the earned hold, before any decay */
+  return (time_t)bounce_hold_length(&r, session->hs_connect_count,
+                                    (int64_t)session->hs_total_active, 0);
 }
 
 /** The hold a holding session gets, after idle decay (spec: the
@@ -3179,26 +3333,16 @@ static time_t bounce_hold_earned(struct BouncerSession *session)
  * session would get if it were held now. */
 static time_t bounce_compute_hold_time(struct BouncerSession *session)
 {
-  time_t base = feature_int(FEAT_BOUNCER_SESSION_HOLD);
-  time_t earned = bounce_hold_earned(session);
-  int decay_pct = feature_int(FEAT_BOUNCER_HOLD_DECAY_PERCENT);
+  struct bounce_hold_rule r = bounce_hold_rule_now();
+  time_t idle = 0;
 
-  if (decay_pct > 0 && session->hs_state == BOUNCE_HOLDING
-      && session->hs_disconnect_time > 0) {
-    time_t idle = CurrentTime - session->hs_disconnect_time;
-    time_t decay_start = earned * decay_pct / 100;
-    time_t decay_unit = earned / 4;
-    if (idle > decay_start && decay_unit > 0) {
-      time_t remaining = earned - decay_start;
-      time_t halvings = (idle - decay_start) / decay_unit;
-      time_t computed;
-      while (halvings-- > 0 && remaining > 0)
-        remaining /= 2;
-      computed = decay_start + remaining;
-      return computed < base ? base : computed;
-    }
-  }
-  return earned;
+  /* bounce_hold_length() (bouncer_record.c, cmocka): the one rule the
+   * restore reads too. */
+  if (session->hs_state == BOUNCE_HOLDING && session->hs_disconnect_time > 0)
+    idle = CurrentTime - session->hs_disconnect_time;
+  return (time_t)bounce_hold_length(&r, session->hs_connect_count,
+                                    (int64_t)session->hs_total_active,
+                                    (int64_t)idle);
 }
 
 /** Seconds until a holding session expires, by the decayed hold; 0 when
@@ -3390,6 +3534,81 @@ static void bounce_end_session(struct BouncerSession *session,
 void bounce_kill_session(struct BouncerSession *session, const char *comment)
 {
   bounce_end_session(session, BOUNCE_END_KILL, comment);
+}
+
+/** See include/bouncer_session.h. */
+int bounce_kill_spare_killer(struct Client *killer, struct Client *victim)
+{
+  struct BouncerSession *s = NULL;
+  int device, in_session = 0;
+
+  if (!killer || !victim || !IsUser(killer) || !cli_user(killer))
+    return 0;
+  device = MyConnect(killer) && IsBouncerAlias(killer);
+  if (device && killer != victim) {
+    s = bounce_get_session(victim);
+    in_session = s && (session_roster_has(s, killer)
+                       || cli_alias_primary(killer) == victim);
+  }
+  if (!bounce_kill_takes_killer(device, killer == victim, in_session,
+                                s && s->hs_client == victim))
+    return 0;
+  /* Off the roster: neither bounce_kill_session() nor exit_one_client()'s
+   * KILLED cascade (the two ends a KILL of the primary runs) can exit it.
+   * Off every record that lists it, not only @a s: the end walks the
+   * record bounce_get_session() picks for the victim, which prefers one
+   * with a device of ours on its roster -- with the KILLer gone from @a s,
+   * that can be another record naming the same primary.  It leaves the
+   * session anyway (its own exit would untrack it). */
+  session_roster_leave(s, killer);
+  log_write(LS_USER, L_INFO, 0, "Bouncer: %s%s (%s), a device of %s's "
+            "session %s, KILLs its primary %s: it leaves the session's "
+            "roster and exits after it", cli_yxx(&me), cli_yxx(killer),
+            cli_name(killer), s->hs_account, s->hs_sessid, cli_name(victim));
+  return 1;
+}
+
+/** See include/bouncer_session.h. */
+void bounce_device_killed(struct Client *device, const char *comment)
+{
+  struct Client *primary = cli_alias_primary(device);
+  struct BouncerSession *s;
+  const char *why = (comment && *comment) ? comment : "Session killed";
+  int ours = primary && MyConnect(primary) && IsUser(primary);
+
+  switch (bounce_device_kill_action(ours, ours
+                                    && (HasFlag(primary, FLAG_KILLED)
+                                        || HasFlag(primary, FLAG_CLOSING)))) {
+  case BOUNCE_DEVICE_KILL_ELSEWHERE:
+  case BOUNCE_DEVICE_KILL_UNDER_WAY:
+    return;
+  case BOUNCE_DEVICE_KILL_END_HERE:
+    break;
+  }
+  /* F-CN2: the device leaves every roster first.  The session's end below
+   * exits each device on the roster, and the device is still in the
+   * numeric table, mid-exit: found there, it would be exited (freed)
+   * again under the exit_one_client() frame unwinding it. */
+  session_roster_drop_account(device, NULL);
+  s = bounce_get_session(primary);
+  log_write(LS_USER, L_INFO, 0, "Bouncer: a KILL of %s%s, a device of %s's "
+            "session %s, ends the session; its primary %s leaves with a QUIT",
+            cli_yxx(cli_user(device)->server), cli_yxx(device),
+            cli_account(device), s ? s->hs_sessid : "-", cli_name(primary));
+  /* Every other device, everywhere (their BX X), BS X, the record -- so
+   * the primary's exit below finds no record naming it. */
+  if (s && s->hs_client == primary)
+    bounce_kill_session(s, why);
+  /* Then the primary, with its QUIT toward every link, as a KILL decided
+   * on its own server leaves (do_kill() relays no KILL of a client of
+   * ours that a client of ours KILLs).  No FLAG_KILLED: the KILL on the
+   * wire named the device, so no server would remove the primary for it
+   * -- not the other fork server (its BS X ends the record, never another
+   * server's client), not a legacy one.  A held ghost leaves as a user
+   * does, with its QUIT, not a ghost's silent BX X. */
+  if (IsBouncerHold(primary))
+    ClearBouncerHold(primary);
+  exit_client(primary, primary, &me, why);
 }
 
 /** @a c when it is a held ghost of ours (a socket we may exit), else
@@ -3787,9 +4006,9 @@ int bounce_convergence_pending(struct Client *exclude_peer)
  * as a fallback for stalled-convergence cases.
  *
  * For each gated peer, re-check bounce_convergence_pending — if it
- * now returns 0, clear the gate and run server_finish_burst.  Safe
- * iteration via cached `next`; server_finish_burst doesn't add/remove
- * down-list entries.
+ * now returns 0, release it (server_release_burst_gate: the ban bursts
+ * again, then server_finish_burst).  Safe iteration via cached `next`;
+ * the release doesn't add/remove down-list entries.
  */
 void bounce_release_idle_gates(void)
 {
@@ -3815,9 +4034,7 @@ void bounce_release_idle_gates(void)
            "(deadline was %lds away)",
            cli_name(peer),
            (long)(cli_burst_gate_deadline(peer) - CurrentTime)));
-    cli_burst_gate_deadline(peer) = 0;
-    ClearBurstGated(peer);
-    server_finish_burst(peer);
+    server_release_burst_gate(peer);
   }
 }
 
@@ -3879,9 +4096,7 @@ void bounce_legacy_burst_gate_tick(void)
     Debug((DEBUG_INFO,
            "Bouncer: burst gate expired for %s — releasing",
            cli_name(peer)));
-    cli_burst_gate_deadline(peer) = 0;
-    ClearBurstGated(peer);
-    server_finish_burst(peer);
+    server_release_burst_gate(peer);
   }
 }
 
@@ -4199,8 +4414,9 @@ void bounce_legacy_face_change(struct Client *face, struct BouncerSession *sess,
 static struct Timer orphan_sweep_timer;
 static time_t orphan_first;   /**< when the oldest unswept orphan was made */
 static time_t orphan_due;     /**< the latest orphan's grace ends */
-#define ORPHAN_GRACE     2
-#define ORPHAN_WAIT_MAX  10
+static unsigned int orphan_sweeps;  /**< sweeps run (bounce_orphan_sweep_count()) */
+#define ORPHAN_GRACE     BOUNCE_ORPHAN_GRACE
+#define ORPHAN_WAIT_MAX  BOUNCE_ORPHAN_WAIT_MAX
 
 /** The record of @a alias's session: the one that lists it, else the one
  * of its session id; NULL when none. */
@@ -4247,7 +4463,7 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
   struct Membership *member;
   char full[6];
 
-  cli_user(alias)->alias_primary = p;
+  alias_set_primary(alias, p);
   if (0 != ircd_strcmp(cli_name(alias), cli_name(p))) {
     sendcmdto_one(alias, CMD_NICK, alias, "%s", cli_name(p));
     ircd_strncpy(cli_name(alias), cli_name(p), NICKLEN + 1);
@@ -4329,6 +4545,31 @@ static void bounce_orphan_alias_sweep(struct Event *ev)
       break;
     }
   }
+  orphan_sweeps++;
+  /* An orphan made inside this pass (an exit above left the devices that
+   * followed the exited one with no primary) armed nothing: the timer is
+   * the one running.  It comes back for them after their grace. */
+  if (orphan_first)
+    timer_chg(&orphan_sweep_timer, TT_RELATIVE, ORPHAN_GRACE);
+}
+
+/** See include/bouncer_session.h. */
+unsigned int bounce_orphan_sweep_count(void)
+{
+  return orphan_sweeps;
+}
+
+/** See include/bouncer_session.h. */
+void bounce_orphan_sweep_now(void)
+{
+  if (!orphan_first)
+    orphan_first = CurrentTime;
+  orphan_due = CurrentTime;     /* the pass runs, grace or not */
+  if (!t_active(&orphan_sweep_timer))
+    timer_add(timer_init(&orphan_sweep_timer), bounce_orphan_alias_sweep,
+              NULL, TT_RELATIVE, 0);
+  else if (t_onqueue(&orphan_sweep_timer))
+    timer_chg(&orphan_sweep_timer, TT_ABSOLUTE, CurrentTime);
 }
 
 /** A device of ours was left without a primary: the sweep decides for it
@@ -4348,7 +4589,6 @@ static void orphan_arm(void)
 void bounce_null_alias_primary_pointing_at(struct Client *gone)
 {
   struct Client *cptr;
-  int orphaned_here = 0;
 
   if (!gone)
     return;
@@ -4356,14 +4596,9 @@ void bounce_null_alias_primary_pointing_at(struct Client *gone)
   for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
     if (!IsBouncerAlias(cptr) || !cli_user(cptr))
       continue;
-    if (cli_user(cptr)->alias_primary == gone) {
-      cli_user(cptr)->alias_primary = NULL;
-      if (MyConnect(cptr))
-        orphaned_here = 1;
-    }
+    if (cli_user(cptr)->alias_primary == gone)
+      alias_set_primary(cptr, NULL);   /* ours: arms the sweep */
   }
-  if (orphaned_here)
-    orphan_arm();
 }
 
 void bounce_null_hs_client_pointing_at(struct Client *cli)
@@ -4464,12 +4699,91 @@ int bounce_hs_client_assign_checked(struct BouncerSession *session,
   return 1;
 }
 
-/** Persist a bouncer session to MDBX.
+/** The facts @a session's record stamp is decided from
+ * (bounce_record_stamp()). */
+static void bounce_stamp_facts_of(struct BouncerSession *session,
+                                  struct bounce_stamp_facts *f)
+{
+  struct Client *p = session->hs_client;
+
+  memset(f, 0, sizeof(*f));
+  if (session->hs_state == BOUNCE_ACTIVE) {
+    f->active = 1;
+    f->primary_live = p && MyUser(p) && !IsBouncerHold(p) && !IsBouncerAlias(p);
+    if (f->primary_live) {
+      f->logged_in = IsAccount(p) ? 1 : 0;
+      f->bouncer_on = bounce_enabled_for(p);
+      f->wants_hold = f->logged_in ? session_hold_wanted(session, p) : 0;
+      f->remote_devices = session_own_remote_alias_count(session);
+    }
+  } else if (session->hs_state == BOUNCE_HOLDING) {
+    f->held_here = p && MyConnect(p) && IsBouncerHold(p);
+    f->brief_hold = session->hs_hold_brief ? 1 : 0;
+  }
+}
+
+/** The bsr_disconnect_time @a session's record carries now
+ * (bounce_record_stamp()): a hold's time while our own ghost holds it for
+ * its full hold; for a live session, the restart marker when an unclean
+ * exit of this server now should bring it back held; else 0.  Every write
+ * recomputes it.  What it reads changes at a write, a dirty mark or a
+ * write at once (the bouncer-architecture skill, invariant #20). */
+static int64_t bounce_record_stamp_of(struct BouncerSession *session)
+{
+  struct bounce_stamp_facts f;
+
+  bounce_stamp_facts_of(session, &f);
+  return bounce_record_stamp(&f, (int64_t)session->hs_disconnect_time);
+}
+
+static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
+                           int durable);
+
+/** Persist a bouncer session to MDBX, stamped by its own facts.
  * Only persists local sessions. Guarded by FEAT_BOUNCER_PERSIST.
  * @param[in] session Session to persist.
  * @return 0 on success, -1 on error.
  */
 static int bounce_db_put(struct BouncerSession *session)
+{
+  return bounce_db_write(session, bounce_record_stamp_of(session), 0);
+}
+
+/** See include/bouncer_session.h. */
+int bounce_session_persist_now(struct BouncerSession *s, int durable)
+{
+  struct Client *p;
+  int rc;
+
+  if (!s || !s->hs_client || s->hs_state == BOUNCE_DESTROYING)
+    return 0;
+  if (!feature_bool(FEAT_BOUNCER_PERSIST) || !metadata_lmdb_is_available()
+      || !session_has_local_holder(s)) {
+    s->hs_dirty = 0;   /* nothing of ours to write */
+    return 0;
+  }
+  /* A live primary of ours: its channels now.  A held ghost's are the
+   * hold's snapshot; another server's primary's are not ours to keep. */
+  p = s->hs_client;
+  if (s->hs_state == BOUNCE_ACTIVE && MyUser(p) && !IsBouncerHold(p)
+      && !IsBouncerAlias(p))
+    bounce_snapshot_channels(s, p);
+  rc = bounce_db_write(s, bounce_record_stamp_of(s), durable);
+  if (rc == 0)
+    s->hs_dirty = 0;
+  else
+    bounce_session_mark_dirty(s);   /* the timer retries */
+  return rc;
+}
+
+/** Write @a session's record with @a stamp as its bsr_disconnect_time
+ * (bounce_record_stamp(), or the clean shutdown's rule), committed
+ * durably (fsync) when @a durable.
+ * Only persists local sessions. Guarded by FEAT_BOUNCER_PERSIST.
+ * @return 0 on success, -1 on error.
+ */
+static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
+                           int durable)
 {
   struct db_env *env;
   struct db_cf  *cf;
@@ -4501,7 +4815,7 @@ static int bounce_db_put(struct BouncerSession *session)
   ircd_strncpy(rec.bsr_origin, session->hs_origin, NICKLEN + 1);
   rec.bsr_hold_override = session->hs_hold_override;
   rec.bsr_created = (int64_t)session->hs_created;
-  rec.bsr_disconnect_time = (int64_t)session->hs_disconnect_time;
+  rec.bsr_disconnect_time = stamp;
   rec.bsr_last_active = (int64_t)session->hs_last_active;
   /* Persist the user's idle time (last PRIVMSG).  Prefer the live client's
    * value; fall back to the session-level copy for HOLDING ghosts. */
@@ -4618,7 +4932,7 @@ static int bounce_db_put(struct BouncerSession *session)
     db_writebatch_destroy(wb);
     return -1;
   }
-  rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  rc = db_writebatch_commit(wb, durable);
   db_writebatch_destroy(wb);
   if (rc != DB_OK) {
     log_write(LS_SYSTEM, L_ERROR, 0, "bouncer_persist: commit failed: %s",
@@ -4672,37 +4986,106 @@ static int bounce_db_del(const char *sessid)
   return 0;
 }
 
-/** Persist all local bouncer sessions to MDBX before shutdown.
- * ACTIVE sessions are snapshotted (channels from live client) first.
+/** Delete every record still carrying the restart marker: at a clean
+ * shutdown, after every session we hold was written, such a record names
+ * a session this server no longer holds. */
+static int bounce_db_sweep_markers(struct db_env *env, struct db_cf *cf)
+{
+  struct db_iter *it = db_iter_open(env, cf, /*snap=*/NULL);
+  struct db_writebatch *wb = db_writebatch_new(env);
+  int rc, swept = 0;
+
+  if (it && wb) {
+    for (rc = db_iter_seek_first(it);
+         rc == DB_OK && db_iter_valid(it);
+         rc = db_iter_next(it)) {
+      size_t klen, vlen;
+      const void *kbuf = db_iter_key(it, &klen);
+      const void *vbuf = db_iter_value(it, &vlen);
+      struct BounceSessionRecord rec;
+      uint32_t version;
+
+      if (bounce_record_decode(vbuf, vlen, &rec, &version) == BOUNCE_REC_CURRENT
+          && bounce_record_marked(&rec)
+          && db_writebatch_del(wb, cf, kbuf, klen) == DB_OK)
+        swept++;
+    }
+  }
+  if (it)
+    db_iter_close(it);
+  if (wb) {
+    if (swept)
+      (void)db_writebatch_commit(wb, /*sync_durably=*/0);
+    db_writebatch_destroy(wb);
+  }
+  return swept;
+}
+
+/** Persist the local bouncer sessions to MDBX before shutdown, by the
+ * crash rule (bounce_record_shutdown_stamp(); user decision 2026-11-06):
+ * what a disconnect would hold here -- hold on, the primary ours, no
+ * device of the session on another server -- is written held from now,
+ * a session held here for its full hold keeps its time, and the record of
+ * anything else is deleted: it ends cleanly (a hold-off session; one
+ * with a device on another server, which that server's split promote
+ * carries; a brief hold; another server's hold; a device of ours whose
+ * primary is elsewhere).  A live primary's channels are snapshotted
+ * first.  Then no restart marker is left on disk.
  * Called from server_die()/server_restart() before flush_connections().
  */
 void bounce_db_shutdown(void)
 {
   int i;
   struct BouncerSession *s;
-  int count = 0;
+  int count = 0, ended = 0, swept;
+  struct db_env *env;
+  struct db_cf *cf;
 
   if (!feature_bool(FEAT_BOUNCER_PERSIST) || !metadata_lmdb_is_available())
+    return;
+  env = metadata_get_env();
+  cf = metadata_get_bouncer_cf();
+  if (!env || !cf)
     return;
 
   for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++) {
     for (s = tokenHash[i]; s; s = s->hs_tnext) {
+      struct bounce_stamp_facts f;
+      struct Client *p = s->hs_client;
+      int64_t stamp;
+
       /* Per redesign C.2: shutdown-persist sessions we hold locally. */
       if (!session_has_local_holder(s))
         continue;
 
-      /* Snapshot ACTIVE sessions — they have a live client with channels */
-      if (s->hs_state == BOUNCE_ACTIVE && s->hs_client) {
-        bounce_snapshot_channels(s, s->hs_client);
-        s->hs_disconnect_time = CurrentTime;
+      if (s->hs_state == BOUNCE_ACTIVE && p && MyUser(p)
+          && !IsBouncerHold(p) && !IsBouncerAlias(p))
+        bounce_snapshot_channels(s, p);
+      bounce_stamp_facts_of(s, &f);
+      stamp = bounce_record_shutdown_stamp(&f, (int64_t)s->hs_disconnect_time,
+                                           (int64_t)CurrentTime);
+      if (stamp == 0) {
+        bounce_db_del(s->hs_sessid);
+        ended++;
+      } else {
+        bounce_db_write(s, stamp, 0);
+        count++;
       }
-
-      bounce_db_put(s);
-      count++;
     }
   }
 
-  log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: shutdown — persisted %d sessions", count);
+  /* Only a start whose own first pass rewrote the last run's markers:
+   * otherwise a marker left on disk may be that run's, which a start that
+   * could not rewrite it must leave for the next. */
+  swept = bounce_markers_rewritten ? bounce_db_sweep_markers(env, cf) : 0;
+
+  /* No crash loop to break at the next start, and the heartbeat says
+   * when this server went. */
+  bounce_boot_clean_exit();
+
+  log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: shutdown — persisted %d "
+            "sessions; %d not kept (a disconnect would not hold them here); "
+            "%d stale restart markers removed", count, ended, swept);
 }
 
 /* ---------------------------------------------------------------- */
@@ -4784,6 +5167,10 @@ static void bounce_count_converted(struct Client *c,
              "local_announced_clients", c, site);
   count_move(&UserStats.announced_clients, &UserStats.announced_clients_max,
              d.announced, "announced_clients", c, site);
+  if (d.local_aliases < 0)        /* no maximum kept for this one */
+    count_dec(&UserStats.local_aliases, "local_aliases", c, site);
+  else if (d.local_aliases > 0)
+    ++UserStats.local_aliases;
   /* Its server's count: given up on the server it had, taken on the one it
    * has (the same server unless it moved). */
   if (was->server_clients && was_server && was_server != &me
@@ -4809,7 +5196,8 @@ static void bounce_apply_oper_grant(struct Client *cptr,
  * by bounce_handle_bs's case 'O' to apply (or clear) a session's
  * oper grant on every locally-attached member when the change
  * arrives over BS O from another server. */
-static void bounce_apply_remote_oper_grant(struct BouncerSession *sess,
+static void bounce_apply_remote_oper_grant(struct Client *cptr,
+                                            struct BouncerSession *sess,
                                             const char *opername,
                                             time_t granted_at);
 
@@ -4939,6 +5327,486 @@ static void bounce_restore_channels(struct Client *ghost,
   }
 }
 
+/* ---------------------------------------------------------------- */
+/* Restart bookkeeping outside the bouncer column family              */
+/* ---------------------------------------------------------------- */
+
+/* Two keys in the metadata env's default column family (an old binary's
+ * restore iterates only the bouncer CF and would read anything else there
+ * as a bad record): the heartbeat, when this server was last known alive
+ * -- a session live at an unclean exit is held from it, so its hold runs
+ * from the crash and a long outage expires it -- and the boot record of
+ * the last start that restored sessions from the restart marker, which
+ * the crash-loop breaker reads (bounce_restore_breaker()).
+ *
+ * Every start with the store open rewrites the restart markers on disk
+ * first, whatever BOUNCER_ENABLE and BOUNCER_PERSIST say
+ * (bounce_boot_steps()), and only then keeps the heartbeat (while
+ * persistence is on): every marker on disk was written by the run whose
+ * heartbeat is on disk, and the records a start that does not restore
+ * leaves keep their real age.  The boot record is kept only by a start
+ * that restored something from the marker. */
+
+/** Seconds between heartbeats: a crash is read as the last one, so a
+ * session live at it is held up to this much early. */
+#define BOUNCE_ALIVE_TICK 30
+
+static struct db_env *bounce_meta_env;
+static struct db_cf *bounce_meta_cf_handle;
+static struct Timer bounce_alive_timer;
+static struct Timer bounce_settle_timer;
+static int bounce_boot_restored;    /* this start ran the restore */
+static int bounce_boot_settled;     /* ... and outlived its crash window
+                                     * (or listed nothing to break) */
+static time_t bounce_boot_start;
+
+/** The metadata env's default column family, or NULL. */
+static struct db_cf *bounce_meta_cf(void)
+{
+  struct db_env *env = metadata_get_env();
+
+  if (!env)
+    return NULL;
+  if (env != bounce_meta_env) {
+    bounce_meta_env = env;
+    bounce_meta_cf_handle = NULL;
+    if (db_cf_open(env, "default", NULL, &bounce_meta_cf_handle) != DB_OK)
+      bounce_meta_cf_handle = NULL;
+  }
+  return bounce_meta_cf_handle;
+}
+
+/** Put (@a val non-NULL) or delete @a key in the default CF, in @a wb when
+ * given, else in a batch of its own committed now (fsync with
+ * @a durable).  @return 0, or -1 on a storage error. */
+static int bounce_meta_write(struct db_writebatch *wb, const char *key,
+                             const void *val, size_t len, int durable)
+{
+  struct db_env *env = metadata_get_env();
+  struct db_cf *mcf = bounce_meta_cf();
+  struct db_writebatch *own = NULL;
+  int rc;
+
+  if (!env || !mcf)
+    return -1;
+  if (!wb) {
+    wb = own = db_writebatch_new(env);
+    if (!wb)
+      return -1;
+  }
+  rc = val ? db_writebatch_put(wb, mcf, key, strlen(key), val, len)
+           : db_writebatch_del(wb, mcf, key, strlen(key));
+  if (own) {
+    if (rc == DB_OK)
+      rc = db_writebatch_commit(own, durable);
+    db_writebatch_destroy(own);
+  }
+  if (rc != DB_OK && rc != DB_NOTFOUND) {
+    log_write(LS_SYSTEM, L_ERROR, 0, "bouncer_persist: %s %s failed: %s",
+              val ? "put" : "del", key, db_strerror(rc));
+    return -1;
+  }
+  return 0;
+}
+
+/** The previous run's last heartbeat, or 0 when none is known.
+ * @param[out] writer The BOUNCER_DB_VERSION of the build that wrote it
+ *                    (0 with no heartbeat). */
+static int64_t bounce_alive_read(uint32_t *writer)
+{
+  struct db_env *env = metadata_get_env();
+  struct db_cf *mcf = bounce_meta_cf();
+  struct db_val v = { NULL, 0 };
+  int64_t t = 0;
+  uint32_t w = 0;
+
+  *writer = 0;
+  if (!env || !mcf
+      || db_get(env, mcf, BOUNCE_ALIVE_KEY, sizeof(BOUNCE_ALIVE_KEY) - 1,
+                NULL, &v) != DB_OK)
+    return 0;
+  if (bounce_alive_rec_decode(v.base, v.len, &t, &w) != 0 || t < 0)
+    t = 0;
+  db_val_free(&v);
+  if (t > 0)
+    *writer = w;
+  return t;
+}
+
+/** Write the heartbeat: now. */
+static void bounce_alive_write(void)
+{
+  unsigned char buf[BOUNCE_ALIVE_REC_SIZE];
+
+  if (!bounce_markers_rewritten || !feature_bool(FEAT_BOUNCER_PERSIST)
+      || !metadata_lmdb_is_available())
+    return;
+  bounce_alive_rec_encode(buf, (int64_t)CurrentTime);
+  (void)bounce_meta_write(NULL, BOUNCE_ALIVE_KEY, buf, sizeof(buf), 0);
+}
+
+static void bounce_alive_cb(struct Event *ev)
+{
+  if (ev_type(ev) == ET_DESTROY)
+    return;
+  bounce_alive_write();
+}
+
+/** This start outlived its crash window: what it restored is no longer
+ * one the breaker skips at the next start. */
+static void bounce_boot_settle(void)
+{
+  unsigned char buf[64];
+
+  if (!bounce_boot_restored || bounce_boot_settled
+      || !feature_bool(FEAT_BOUNCER_PERSIST) || !metadata_lmdb_is_available())
+    return;
+  bounce_boot_rec_put_header(buf, BOUNCE_BOOT_SETTLED,
+                             (int64_t)bounce_boot_start, 0);
+  if (bounce_meta_write(NULL, BOUNCE_BOOT_KEY, buf, bounce_boot_rec_size(0), 0) == 0) {
+    bounce_boot_settled = 1;
+    bounce_alive_write();
+    log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: this start outlived its "
+              "crash window (BOUNCER_RESTORE_CRASH_WINDOW): an unclean exit "
+              "from now on restores what it restored");
+  }
+}
+
+static void bounce_settle_cb(struct Event *ev)
+{
+  if (ev_type(ev) == ET_DESTROY)
+    return;
+  bounce_boot_settle();
+}
+
+/** Arm the settle mark at this start plus the crash window (now, when
+ * that has passed or the window is 0). */
+static void bounce_settle_arm(void)
+{
+  int window = feature_int(FEAT_BOUNCER_RESTORE_CRASH_WINDOW);
+  time_t due;
+
+  if (!bounce_boot_restored || bounce_boot_settled)
+    return;
+  if (window <= 0 || CurrentTime >= bounce_boot_start + window) {
+    if (t_active(&bounce_settle_timer))
+      timer_del(&bounce_settle_timer);
+    bounce_boot_settle();
+    return;
+  }
+  due = bounce_boot_start + window - CurrentTime;
+  if (t_active(&bounce_settle_timer))
+    timer_chg(&bounce_settle_timer, TT_RELATIVE, due);
+  else
+    timer_add(timer_init(&bounce_settle_timer), bounce_settle_cb, NULL,
+              TT_RELATIVE, due);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_restore_crash_window_changed(void)
+{
+  bounce_settle_arm();
+}
+
+/** After the first pass: the heartbeat starts (it writes while persistence
+ * is on), and a start that listed sessions arms its settle mark. */
+static void bounce_boot_timers_start(void)
+{
+  if (!bounce_markers_rewritten)
+    return;
+  bounce_alive_write();
+  if (!t_active(&bounce_alive_timer))
+    timer_add(timer_init(&bounce_alive_timer), bounce_alive_cb, NULL,
+              TT_PERIODIC, BOUNCE_ALIVE_TICK);
+  bounce_settle_arm();
+}
+
+/** A clean shutdown: no crash loop to break (the boot record goes), and
+ * the heartbeat says when this server went. */
+static void bounce_boot_clean_exit(void)
+{
+  if (bounce_boot_restored)
+    (void)bounce_meta_write(NULL, BOUNCE_BOOT_KEY, NULL, 0, 0);
+  bounce_alive_write();
+}
+
+/* What the restore's first pass decided for each session id. */
+#define RM_RESTORE 1   /* restored by this start */
+#define RM_CRASH   2   /* live at an unclean exit (the restart marker) */
+#define RM_SKIP    4   /* the breaker: the last start restored it from the
+                        * marker and died */
+#define RM_LISTED  8   /* on this start's boot record (bounce_boot_lists()) */
+
+struct restore_mark {
+  char id[BOUNCER_SESSID_LEN];
+  unsigned char flags;
+};
+
+struct restore_marks {
+  struct restore_mark *v;
+  size_t n, cap;
+};
+
+static int restore_mark_cmp(const void *a, const void *b)
+{
+  return strcmp(((const struct restore_mark *)a)->id,
+                ((const struct restore_mark *)b)->id);
+}
+
+static void restore_marks_add(struct restore_marks *m, const char *id,
+                              unsigned char flags)
+{
+  if (m->n == m->cap) {
+    m->cap = m->cap ? m->cap * 2 : 64;
+    m->v = (struct restore_mark *)MyRealloc(m->v, m->cap * sizeof(*m->v));
+  }
+  ircd_strncpy(m->v[m->n].id, id, sizeof(m->v[m->n].id));
+  m->v[m->n].flags = flags;
+  m->n++;
+}
+
+/** Sort @a m for restore_marks_find(). */
+static void restore_marks_sort(struct restore_marks *m)
+{
+  if (m->n > 1)
+    qsort(m->v, m->n, sizeof(*m->v), restore_mark_cmp);
+}
+
+static struct restore_mark *restore_marks_find(struct restore_marks *m,
+                                               const char *id)
+{
+  struct restore_mark key;
+
+  if (!m->n)
+    return NULL;
+  ircd_strncpy(key.id, id, sizeof(key.id));
+  return (struct restore_mark *)bsearch(&key, m->v, m->n, sizeof(*m->v),
+                                        restore_mark_cmp);
+}
+
+static void restore_marks_free(struct restore_marks *m)
+{
+  MyFree(m->v);
+  m->v = NULL;
+  m->n = m->cap = 0;
+}
+
+/** The first pass, before anything else, run by every start with the
+ * store open (bounce_boot_steps()), the bouncer and persistence on or not.
+ *  - Every restart marker on disk -- the last run's: its heartbeat is the
+ *    one on disk -- is rewritten with its real time (held from the
+ *    crash), or its record deleted when the outage outlived its hold.  A
+ *    crash while the ghosts are built, or any later unclean exit, then
+ *    does not restart its hold, and a start that does not restore leaves
+ *    the records with their real age.
+ * With @a plan (a start that restores):
+ *  - The crash-loop breaker: when the last start that restored sessions
+ *    from the marker ended uncleanly inside its crash window, the sessions
+ *    its boot record names are not restored again, and their records go
+ *    (logged at L_CRIT).  A session held before that crash restores as it
+ *    always did.
+ *  - This start's boot record, RUNNING, names every session it restores
+ *    because it was live at the crash (bounce_boot_lists()); with none,
+ *    the key is deleted: nothing to break (review m1).
+ * Without it the breaker still decides on a RUNNING boot record, and
+ * the record is consumed (bounce_boot_next()): its stand-in is never
+ * read against a later run's heartbeat.  Everything is written in one
+ * batch, durably; the decisions are left in @a plan (sorted).
+ * @return Records the breaker dropped. */
+static int bounce_restore_prepare(struct db_env *env, struct db_cf *cf,
+                                  const struct bounce_restore_clock *clock,
+                                  struct restore_marks *plan)
+{
+  struct db_cf *mcf = bounce_meta_cf();
+  struct db_val boot = { NULL, 0 };
+  enum bounce_boot_state prev = BOUNCE_BOOT_NONE;
+  int64_t prev_start = 0;
+  uint32_t prev_n = 0, i, nlisted = 0;
+  struct restore_marks skip = { NULL, 0, 0 };
+  struct db_writebatch *wb;
+  struct db_iter *it;
+  int window = feature_int(FEAT_BOUNCER_RESTORE_CRASH_WINDOW);
+  int breaker = 0, rc, skipped = 0, rewritten = 0, outlived = 0;
+
+  if (mcf
+      && db_get(env, mcf, BOUNCE_BOOT_KEY, sizeof(BOUNCE_BOOT_KEY) - 1,
+                NULL, &boot) == DB_OK
+      && bounce_boot_rec_decode(boot.base, boot.len, &prev, &prev_start,
+                                &prev_n) != 0) {
+    log_write(LS_SYSTEM, L_WARNING, 0, "bouncer_persist: the boot record "
+              "(%zu bytes) is not one this build reads: no crash-loop check "
+              "this start", boot.len);
+    prev = BOUNCE_BOOT_NONE;
+    prev_n = 0;
+  }
+  breaker = bounce_restore_breaker(prev, prev_n, prev_start,
+                                   clock->last_alive, window);
+  if (breaker) {
+    log_write(LS_SYSTEM, L_CRIT, 0, "bouncer_persist: the last start (at %Tu, "
+              "last alive %Tu) ended uncleanly within its crash window "
+              "(BOUNCER_RESTORE_CRASH_WINDOW %d s): a crash loop is possible, "
+              "so the %u sessions it restored because they were live at the "
+              "crash are not restored now",
+              (time_t)prev_start, (time_t)clock->last_alive, window, prev_n);
+    for (i = 0; i < prev_n; i++)
+      restore_marks_add(&skip, bounce_boot_rec_id(boot.base, i), RM_SKIP);
+    restore_marks_sort(&skip);
+  }
+
+  wb = db_writebatch_new(env);
+  it = db_iter_open(env, cf, /*snap=*/NULL);
+  if (!wb || !it) {
+    if (it)
+      db_iter_close(it);
+    if (wb)
+      db_writebatch_destroy(wb);
+    restore_marks_free(&skip);
+    db_val_free(&boot);
+    return 0;
+  }
+  for (rc = db_iter_seek_first(it);
+       rc == DB_OK && db_iter_valid(it);
+       rc = db_iter_next(it)) {
+    size_t klen, vlen;
+    const void *kbuf = db_iter_key(it, &klen);
+    const void *vbuf = db_iter_value(it, &vlen);
+    struct BounceSessionRecord rec;
+    enum BounceRecordStatus st;
+    enum BounceRestoreVerdict v;
+    char id[BOUNCER_SESSID_LEN];
+    unsigned char flags;
+    uint32_t version;
+    int64_t since;
+
+    st = bounce_record_decode(vbuf, vlen, &rec, &version);
+    /* A newer build's record is kept for a roll-forward, unless that
+     * build's last start restored it and died within its crash window:
+     * it is skipped as that build would skip it.  Its key is its id. */
+    if (st == BOUNCE_REC_NEWER && breaker && klen < sizeof(id)) {
+      memcpy(id, kbuf, klen);
+      id[klen] = '\0';
+      if (restore_marks_find(&skip, id)) {
+        log_write(LS_SYSTEM, L_CRIT, 0, "bouncer_persist: deleting session "
+                  "%s (a v%u record, of a newer build): the last start "
+                  "restored it, live at the crash, and died within its "
+                  "crash window", id, version);
+        db_writebatch_del(wb, cf, kbuf, klen);
+        skipped++;
+      }
+      continue;
+    }
+    /* v7 records get their id at the second pass; bad ones are not
+     * restored (the eviction pass deletes them). */
+    if (st != BOUNCE_REC_CURRENT && st != BOUNCE_REC_MIGRATED)
+      continue;
+    ircd_strncpy(id, rec.bsr_sessid, sizeof(id));
+    if (breaker && restore_marks_find(&skip, id)) {
+      log_write(LS_SYSTEM, L_CRIT, 0, "bouncer_persist: not restoring session "
+                "%s (%s, %s): the last start restored it, live at the crash, "
+                "and died within its crash window", id, rec.bsr_account,
+                rec.bsr_nick);
+      db_writebatch_del(wb, cf, kbuf, klen);
+      if (plan)
+        restore_marks_add(plan, id, RM_SKIP);
+      skipped++;
+      continue;
+    }
+    v = bounce_record_restore(&rec, version, clock, &since);
+    if (v == BOUNCE_RESTORE_EXPIRED) {
+      /* A marker whose outage outlived its hold goes now: rewritten as a
+       * real time, a later restore would hold it again until its hold
+       * timer. */
+      if (bounce_record_marked(&rec)) {
+        if (clock->last_alive > 0 && clock->last_alive_writer != version)
+          log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: session %s (%s) "
+                    "was live at an unclean exit of a v%u build, and the "
+                    "heartbeat since is another build's (v%u): the outage "
+                    "is unknown, not restored", id, rec.bsr_account,
+                    version, clock->last_alive_writer);
+        else
+          log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: session %s (%s) was "
+                    "live at an unclean exit (last alive %Tu), and the outage "
+                    "outlived its hold: not restored", id, rec.bsr_account,
+                    (time_t)clock->last_alive);
+        if (db_writebatch_del(wb, cf, kbuf, klen) == DB_OK)
+          outlived++;
+      }
+      continue;
+    }
+    flags = RM_RESTORE;
+    if (v == BOUNCE_RESTORE_HELD_AT_CRASH) {
+      /* Its real time, before any ghost is built. */
+      rec.bsr_disconnect_time = since;
+      if (st == BOUNCE_REC_CURRENT
+          && db_writebatch_put(wb, cf, kbuf, klen, &rec, sizeof(rec)) == DB_OK)
+        rewritten++;
+      flags |= RM_CRASH;
+    }
+    if (!plan)
+      continue;
+    if (bounce_boot_lists(v)) {
+      flags |= RM_LISTED;
+      nlisted++;
+    }
+    restore_marks_add(plan, id, flags);
+  }
+  db_iter_close(it);
+
+  /* This start's boot record: RUNNING, the sessions it restores because
+   * they were live at the crash; none, no record.  A start that does not
+   * restore consumes a RUNNING one (bounce_boot_next()). */
+  if (mcf) {
+    enum bounce_boot_next next = bounce_boot_next(plan != NULL, prev, nlisted);
+
+    if (next == BOUNCE_BOOT_WRITE) {
+      size_t blen = bounce_boot_rec_size(nlisted);
+      unsigned char *bbuf = (unsigned char *)MyMalloc(blen);
+      uint32_t k = 0;
+      size_t j;
+
+      bounce_boot_rec_put_header(bbuf, BOUNCE_BOOT_RUNNING, clock->now, nlisted);
+      for (j = 0; j < plan->n; j++)
+        if (plan->v[j].flags & RM_LISTED)
+          bounce_boot_rec_put_id(bbuf, k++, plan->v[j].id);
+      (void)bounce_meta_write(wb, BOUNCE_BOOT_KEY, bbuf, blen, 0);
+      MyFree(bbuf);
+    } else if (next == BOUNCE_BOOT_DELETE)
+      (void)bounce_meta_write(wb, BOUNCE_BOOT_KEY, NULL, 0, 0);
+  }
+  rc = db_writebatch_commit(wb, /*sync_durably=*/1);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_ERROR, 0, "bouncer_persist: the first pass did not "
+              "commit (%s): %d records live at an unclean exit keep the "
+              "marker until written again, and this start keeps no heartbeat",
+              db_strerror(rc), rewritten);
+  else if (rewritten || outlived)
+    log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: %d sessions live at an "
+              "unclean exit held from the crash, %d past their hold removed "
+              "(last alive %Tu)%s", rewritten, outlived,
+              (time_t)clock->last_alive, plan ? "" : "; not restored this start");
+
+  /* The heartbeat is this run's once every marker of the last run is gone
+   * (bounce_alive_write()). */
+  bounce_markers_rewritten = (rc == DB_OK);
+  if (!mcf)
+    log_write(LS_SYSTEM, L_WARNING, 0, "bouncer_persist: the metadata store's "
+              "default column family did not open: no heartbeat (a session "
+              "live at an unclean exit is held from the restart) and no "
+              "crash-loop check");
+  if (plan) {
+    /* With no default CF there is no boot record to keep. */
+    bounce_boot_restored = mcf ? 1 : 0;
+    /* Nothing listed: nothing to settle. */
+    bounce_boot_settled = (nlisted == 0);
+    bounce_boot_start = (time_t)clock->now;
+    restore_marks_sort(plan);
+  }
+  restore_marks_free(&skip);
+  db_val_free(&boot);
+  return skipped;
+}
+
 /** Restore bouncer sessions from MDBX after restart.
  * Creates ghost clients, joins them to channels, registers sessions
  * in hash tables. Runs before listeners open, so no collision possible.
@@ -4955,15 +5823,30 @@ int bounce_db_restore(void)
   int migrated_v7 = 0;
   int migrated = 0;   /* v8..v11 records read through a frozen layout */
   int rejected = 0;   /* wrong size for their version, or unknown version */
-  time_t max_hold;
+  int newer = 0;      /* written by a newer build: kept, not restored */
+  uint32_t newer_version = 0;   /* the newest of them */
+  int restarted = 0;  /* live when an unclean exit took this server down */
+  int skipped = 0;    /* the crash-loop breaker's */
+  unsigned int steps;
+  struct bounce_restore_clock clock;
+  struct restore_marks plan = { NULL, 0, 0 };
 
-  if (!feature_bool(FEAT_BOUNCER_PERSIST) || !metadata_lmdb_is_available())
+  if (!metadata_lmdb_is_available())
     return 0;
 
   env = metadata_get_env();
   cf  = metadata_get_bouncer_cf();
   if (!env || !cf)
-    return -1;
+    return feature_bool(FEAT_BOUNCER_PERSIST) ? -1 : 0;
+
+  steps = bounce_boot_steps(1, feature_bool(FEAT_BOUNCER_PERSIST),
+                            bounce_enabled());
+
+  memset(&clock, 0, sizeof(clock));
+  clock.now = (int64_t)CurrentTime;
+  clock.max_hold = feature_int(FEAT_BOUNCER_MAX_HOLD);
+  clock.last_alive = bounce_alive_read(&clock.last_alive_writer);
+  clock.hold = bounce_hold_rule_now();
 
   /* Don't restore persisted sessions when the bouncer feature is globally
    * disabled.  Restoring would create ghost clients with no enabled
@@ -4971,14 +5854,23 @@ int bounce_db_restore(void)
    * collide with peer N introductions on the same account, and require
    * /bouncer reset (or a full session destroy) to clean up.  The records
    * stay on disk; if the feature is re-enabled later, restore picks them
-   * up at next boot. */
-  if (!bounce_enabled()) {
+   * up at next boot -- with their real age: the restart markers are
+   * rewritten anyway, and this start keeps the heartbeat (review I-A). */
+  if (!(steps & BOUNCE_BOOT_STEP_RESTORE)) {
+    (void)bounce_restore_prepare(env, cf, &clock, NULL);
     log_write(LS_SYSTEM, L_INFO, 0,
-              "bouncer_persist: skipping restore — FEAT_BOUNCER_ENABLE is off");
+              "bouncer_persist: skipping restore — %s is off (restart markers "
+              "rewritten with their real time)",
+              !feature_bool(FEAT_BOUNCER_PERSIST) ? "BOUNCER_PERSIST"
+                                                  : "FEAT_BOUNCER_ENABLE");
+    bounce_boot_timers_start();
     return 0;
   }
 
-  max_hold = feature_int(FEAT_BOUNCER_MAX_HOLD);
+  /* The first pass: the restart markers rewritten with their real time,
+   * the crash-loop breaker, this start's boot record -- all before any
+   * ghost is built. */
+  skipped = bounce_restore_prepare(env, cf, &clock, &plan);
 
   /* Iterate through all persisted records */
   it = db_iter_open(env, cf, /*snap=*/NULL);
@@ -4986,6 +5878,8 @@ int bounce_db_restore(void)
     log_write(LS_SYSTEM, L_ERROR, 0,
               "bouncer_persist: db_iter_open failed: %s",
               db_env_last_error(env) ? db_env_last_error(env) : "unknown");
+    restore_marks_free(&plan);
+    bounce_boot_timers_start();   /* the first pass wrote a boot record */
     return -1;
   }
 
@@ -4999,11 +5893,14 @@ int bounce_db_restore(void)
     struct BouncerSession *session;
     struct Client *ghost;
     struct AccountSessions *as;
-    time_t elapsed;
+    struct restore_mark *mark;
+    enum BounceRestoreVerdict verdict;
+    enum BounceRecordStatus status;
+    int64_t held_since;
     time_t remaining;
     uint32_t version;
 
-    switch (bounce_record_decode(vbuf, vlen, &rec_buf, &version)) {
+    switch ((status = bounce_record_decode(vbuf, vlen, &rec_buf, &version))) {
     case BOUNCE_REC_CURRENT:
       break;
     case BOUNCE_REC_MIGRATED:
@@ -5038,13 +5935,42 @@ int bounce_db_restore(void)
                 "bouncer_persist: skipping record of %zu bytes with "
                 "unknown version %u", vlen, version);
       continue;
+    case BOUNCE_REC_NEWER:
+      /* A newer build wrote it (this one was rolled back, or the store
+       * moved): not restored, and left on disk for a roll-forward. */
+      if (!newer_version || version > newer_version)
+        newer_version = version;
+      newer++;
+      continue;
     }
     rec = &rec_buf;
 
-    /* Check expiry */
-    elapsed = CurrentTime - (time_t)rec->bsr_disconnect_time;
-    if (elapsed > max_hold) {
+    /* What the first pass decided: the breaker's skip, or a session live
+     * at an unclean exit (its record now carries its real time). */
+    mark = (status == BOUNCE_REC_MIGRATED_V7) ? NULL
+           : restore_marks_find(&plan, rec->bsr_sessid);
+    if (mark && (mark->flags & RM_SKIP))
+      continue;
+
+    /* Check expiry (the eviction pass below reads the same rule): a live
+     * session's record is expired unless it carries the restart marker,
+     * which brings it back held from the crash (bounce_record_stamp(),
+     * bounce_record_restore()). */
+    verdict = bounce_record_restore(rec, version, &clock, &held_since);
+    if (verdict == BOUNCE_RESTORE_EXPIRED) {
       expired++;
+      continue;
+    }
+
+    /* While this build kept a newer build's records unread, their users
+     * reconnected, often under the same nick, and a roll-forward reads
+     * both sessions.  Not built: two clients under one nick.  The first
+     * record read holds the nick; the other stays on disk until its hold
+     * ends. */
+    if (FindClient(rec->bsr_nick)) {
+      log_write(LS_SYSTEM, L_WARNING, 0, "bouncer_persist: not restoring "
+                "session %s (%s): its nick %s is already held",
+                rec->bsr_sessid, rec->bsr_account, rec->bsr_nick);
       continue;
     }
 
@@ -5095,10 +6021,23 @@ int bounce_db_restore(void)
     session->hs_ghost_numeric[sizeof(session->hs_ghost_numeric) - 1] = '\0';  /* redundant: strlcpy already terminates */
     session->hs_effective_away = 0;
     session->hs_effective_away_msg[0] = '\0';
+    session->hs_effective_away_ms = 0;
     session->hs_created = (time_t)rec->bsr_created;
     session->hs_last_active = (time_t)rec->bsr_last_active;
     session->hs_last_msg_time = (time_t)rec->bsr_last_msg_time;
-    session->hs_disconnect_time = (time_t)rec->bsr_disconnect_time;
+    session->hs_disconnect_time = (time_t)held_since;
+    /* Live when this server went down: held from the crash.  The first
+     * pass wrote its record with that real time before any ghost was
+     * built; written again at the end of the restore (should that pass
+     * not have committed), so another unclean exit does not restart its
+     * hold. */
+    if (verdict == BOUNCE_RESTORE_HELD_AT_CRASH
+        || (mark && (mark->flags & RM_CRASH))) {
+      ircd_strncpy(session->hs_hold_reason, "Server restarted",
+                   sizeof(session->hs_hold_reason));
+      session->hs_dirty = 1;
+      restarted++;
+    }
     /* Restore ghost's idle time so auto-replay works after restart */
     if (ghost && cli_user(ghost) && session->hs_last_msg_time > 0)
       cli_user(ghost)->last = session->hs_last_msg_time;
@@ -5140,14 +6079,24 @@ int bounce_db_restore(void)
     memcpy(session->hs_history, rec->bsr_history,
            session->hs_histcount * sizeof(struct BounceConnHistory));
 
-    /* Copy channel snapshot for consistency */
+    /* Copy channel snapshot for consistency: whole, since a held
+     * session's record is written back from it (the end of this restore,
+     * the dirty timer, a roster change) -- the join time and msgid too. */
     session->hs_chancount = rec->bsr_chancount;
+    if (session->hs_chancount > BOUNCER_MAX_CHANNELS)
+      session->hs_chancount = BOUNCER_MAX_CHANNELS;
     {
       int i;
-      for (i = 0; i < rec->bsr_chancount && i < BOUNCER_MAX_CHANNELS; i++) {
+      for (i = 0; i < session->hs_chancount; i++) {
         ircd_strncpy(session->hs_channels[i].name,
-                     rec->bsr_channels[i].name, CHANNELLEN);
+                     rec->bsr_channels[i].name,
+                     sizeof(session->hs_channels[i].name));
         session->hs_channels[i].modes = rec->bsr_channels[i].modes;
+        session->hs_channels[i].join_tv_sec = rec->bsr_channels[i].join_tv_sec;
+        session->hs_channels[i].join_tv_usec = rec->bsr_channels[i].join_tv_usec;
+        memcpy(session->hs_channels[i].join_msgid,
+               rec->bsr_channels[i].join_msgid,
+               sizeof(session->hs_channels[i].join_msgid));
       }
     }
 
@@ -5202,8 +6151,11 @@ int bounce_db_restore(void)
     remaining = bounce_hold_remaining(session);
 
     restored++;
-    log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: restored session %s (%s) ghost=%s remaining=%Tu",
-              session->hs_sessid, session->hs_account, cli_name(ghost), remaining);
+    log_write(LS_SYSTEM, L_INFO, 0, "bouncer_persist: restored session %s (%s) ghost=%s remaining=%Tu%s",
+              session->hs_sessid, session->hs_account, cli_name(ghost), remaining,
+              (verdict == BOUNCE_RESTORE_HELD_AT_CRASH
+               || (mark && (mark->flags & RM_CRASH)))
+                ? " (live at an unclean exit: held from the crash)" : "");
   }
 
   db_iter_close(it);
@@ -5215,10 +6167,14 @@ int bounce_db_restore(void)
    * successfully migrated — the next bounce_db_put for the session
    * (e.g., on next persist sweep) overwrites them with the v8 form
    * keyed by the new UUID sessid; the old v7 key remains until cleaned
-   * up explicitly.  Below loop also evicts those stale v7 keys. */
-  if (expired > 0 || migrated_v7 > 0) {
+   * up explicitly.  Below loop also evicts those stale v7 keys, and the
+   * records the restore loop rejected (unknown version, wrong size, a
+   * version past BOUNCER_DB_NEWER_SPAN): without this pass they would
+   * stay, logged at every start. */
+  if (expired > 0 || migrated_v7 > 0 || rejected > 0) {
     struct db_iter *eit = db_iter_open(env, cf, /*snap=*/NULL);
     struct db_writebatch *ewb = db_writebatch_new(env);
+    int evicted = 0;
     if (eit && ewb) {
       int erc;
       for (erc = db_iter_seek_first(eit);
@@ -5231,6 +6187,9 @@ int bounce_db_restore(void)
         int should_delete = 0;
         if (vlen < sizeof(uint32_t)) {
           should_delete = 1;
+        } else if (bounce_record_from_newer_build(vbuf, vlen)) {
+          /* A newer build's record: kept for a roll-forward. */
+          should_delete = 0;
         } else {
           memcpy(&version, vbuf, sizeof(version));
           if (version == 7 && vlen == sizeof(struct BounceSessionRecord_v7)) {
@@ -5240,20 +6199,26 @@ int bounce_db_restore(void)
              * keeping. */
             (void)v7;
             should_delete = 1;
-          } else if (version == BOUNCER_DB_VERSION
-                     && vlen == sizeof(struct BounceSessionRecord)) {
-            const struct BounceSessionRecord *r = vbuf;
-            if (CurrentTime - (time_t)r->bsr_disconnect_time > max_hold)
-              should_delete = 1;
           } else {
-            /* Unknown version or wrong size — evict.  v8..v11 records
-             * also land here; they were migrated and are re-put below.
-             * The restore loop logged each one it skipped. */
-            should_delete = 1;
+            struct BounceSessionRecord erec;
+            uint32_t ever;
+            enum BounceRecordStatus est;
+            /* The restore's own rule, on an aligned copy, for every
+             * version it reads: a migrated record restored here is re-put
+             * below under the same key, and one the restore loop left
+             * out because its nick was held stays until its hold ends.
+             * Unknown versions and wrong sizes go; the restore loop
+             * counted each one. */
+            est = bounce_record_decode(vbuf, vlen, &erec, &ever);
+            if ((est != BOUNCE_REC_CURRENT && est != BOUNCE_REC_MIGRATED)
+                || bounce_record_restore(&erec, ever, &clock, NULL)
+                   == BOUNCE_RESTORE_EXPIRED)
+              should_delete = 1;
           }
         }
-        if (should_delete)
-          db_writebatch_del(ewb, cf, kbuf, klen);
+        if (should_delete
+            && db_writebatch_del(ewb, cf, kbuf, klen) == DB_OK)
+          evicted++;
       }
       db_iter_close(eit);
       db_writebatch_commit(ewb, /*sync_durably=*/0);
@@ -5262,8 +6227,9 @@ int bounce_db_restore(void)
     }
     if (ewb) db_writebatch_destroy(ewb);
     log_write(LS_SYSTEM, L_INFO, 0,
-              "bouncer_persist: cleaned up %d expired + %d migrated-v7 records",
-              expired, migrated_v7);
+              "bouncer_persist: cleaned up %d records (this start found %d "
+              "expired, %d migrated from v7, %d unreadable)",
+              evicted, expired, migrated_v7, rejected);
   }
 
   /* If we migrated any records, persist them in the current form now (v7
@@ -5271,23 +6237,44 @@ int bounce_db_restore(void)
    * Otherwise the migrated state is in-memory only: a held session is
    * never marked dirty, and the eviction pass above deletes every record
    * that is not the current version whenever anything expired -- one
-   * more restart before a revive would then lose the session. */
-  if (migrated_v7 > 0 || migrated > 0) {
+   * more restart before a revive would then lose the session.  A
+   * session the restart marker brought back (marked dirty above) is
+   * written now too, as the held session it is, with its real time. */
+  if (migrated_v7 > 0 || migrated > 0 || restarted > 0) {
     struct AccountSessions *as_iter;
     struct BouncerSession *s;
     unsigned int b;
+    int all = (migrated_v7 > 0 || migrated > 0);
     for (b = 0; b < BOUNCE_ACCOUNT_HASHSIZE; b++) {
       for (as_iter = accountHash[b]; as_iter; as_iter = as_iter->as_hnext) {
-        for (s = as_iter->as_sessions; s; s = s->hs_anext)
-          (void)bounce_db_put(s);
+        for (s = as_iter->as_sessions; s; s = s->hs_anext) {
+          if (!all && !s->hs_dirty)
+            continue;
+          if (bounce_db_put(s) == 0)
+            s->hs_dirty = 0;
+          else if (s->hs_dirty)
+            bounce_session_mark_dirty(s);  /* the dirty timer retries */
+        }
       }
     }
   }
 
   log_write(LS_SYSTEM, L_INFO, 0,
             "bouncer_persist: restored %d sessions (%d migrated from v7, "
-            "%d from v8-v11, %d unreadable)", restored, migrated_v7, migrated,
-            rejected);
+            "%d from v8-v11, %d unreadable, %d from a newer build kept, "
+            "%d live at an unclean exit, %d dropped by the crash-loop "
+            "breaker)",
+            restored, migrated_v7, migrated, rejected, newer, restarted,
+            skipped);
+  /* One line for them, not one per record at every start. */
+  if (newer > 0)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "bouncer_persist: %d session records of a newer build (up to "
+              "v%u; this build reads up to v%d) are not restored and stay on "
+              "disk for that build", newer, newer_version, BOUNCER_DB_VERSION);
+  restore_marks_free(&plan);
+  /* The heartbeat and this start's settle mark (the breaker). */
+  bounce_boot_timers_start();
   return restored;
 }
 
@@ -5424,10 +6411,13 @@ static void bounce_send_primary_bsa(struct BouncerSession *s, struct Client *lin
 {
   struct Client *p = s->hs_client;
 
-  if (p && MyConnect(p) && IsUser(p) && !IsBouncerAlias(p) && !IsBouncerHold(p))
+  if (p && MyConnect(p) && IsUser(p) && !IsBouncerAlias(p) && !IsBouncerHold(p)) {
     sendcmdto_one(&me, CMD_BOUNCER_SESSION, link, "A %s %s %s %lu 0",
                   s->hs_account, s->hs_sessid, cli_yxx(p),
                   (unsigned long)s->hs_last_active);
+    /* Its own away state, as every BS A of a primary of ours. */
+    own_away_send(p, link);
+  }
 }
 
 /** Announce the live aliases of session @a s on the link @a link: a BX C
@@ -5535,18 +6525,16 @@ static void bounce_announce_aliases_to(struct BouncerSession *s,
       ircd_snprintf(0, hex, sizeof(hex), "%x",
                     s->hs_aliases[a].ba_caps);
       sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link,
-                    "U %s caps=%s",
+                    "U %s :caps=%s",
                     s->hs_aliases[a].ba_numeric, hex);
     }
-    /* And its own away state (AWAY * in particular), which the
-     * peer's attention rule must not read off the mirror. */
+    /* And its own away state and text, which the server of the primary
+     * aggregates the session from and the peer's attention rule reads
+     * (W3 Task 16); never the session's state, which a present sibling
+     * hides. */
     if (0 == strcmp(s->hs_aliases[a].ba_server, cli_yxx(&me))
-        && MyConnect(alias) && cli_connect(alias)
-        && con_pre_away(cli_connect(alias)) != 0)
-      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link,
-                    "U %s aw=%d",
-                    s->hs_aliases[a].ba_numeric,
-                    con_pre_away(cli_connect(alias)));
+        && MyConnect(alias))
+      own_away_send(alias, link);
 
     /* Per redesign C.3 + B.1 + B.6: emit BS A per alias to carry
      * per-alias last_active + caps so the receiver can populate
@@ -5587,12 +6575,12 @@ static void bounce_announce_session_to(struct BouncerSession *s,
    * as is for older peers); it rides on BX U like la= and aw=. */
   if (s->hs_client && cli_user(s->hs_client) && cli_user(s->hs_client)->server)
   {
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s cc=%u",
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :cc=%u",
                   cli_yxx(cli_user(s->hs_client)->server),
                   cli_yxx(s->hs_client), s->hs_connect_count);
     /* BS C does not update a replica that already exists: ta= does,
      * by the larger figure. */
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s ta=%Tu",
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :ta=%Tu",
                   cli_yxx(cli_user(s->hs_client)->server),
                   cli_yxx(s->hs_client), s->hs_total_active);
   }
@@ -5642,13 +6630,18 @@ static void bounce_announce_session_to(struct BouncerSession *s,
                   s->hs_account, s->hs_sessid,
                   cli_yxx(s->hs_client),
                   (unsigned long)s->hs_last_active);
+  /* Our primary's own away state and text (W3 Task 16): the peer keeps
+   * it for webpush, and decides from it should the session's primary
+   * come to be one of its own while ours stays a member. */
+  if (s->hs_client && MyConnect(s->hs_client))
+    own_away_send(s->hs_client, link);
 
   /* The Keycloak user the session belongs to (a new peer's attach
    * gate and merges read it).  After BS A: the receiver files it under
    * the session whose primary BS A just resolved. */
   if (account_id_valid(s->hs_kc_id) && s->hs_client
       && cli_user(s->hs_client) && cli_user(s->hs_client)->server)
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s kcid=%s",
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :kcid=%s",
                   cli_yxx(cli_user(s->hs_client)->server),
                   cli_yxx(s->hs_client), s->hs_kc_id);
 
@@ -5731,6 +6724,14 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
                           extra ? extra : "",
                           (unsigned long)la, caps);
     bounce_emit_session_kc_id(session);
+    /* The primary's own away state and text (W3 Task 16), after the BS A
+     * that names it: a state set before the session existed was never
+     * reported (bounce_note_away_state() skips an account with no
+     * session), and the other servers keep it for webpush and for the
+     * day the session's primary is one of theirs while ours stays. */
+    if (extra && session->hs_client && MyConnect(session->hs_client)
+        && 0 == strcmp(cli_yxx(session->hs_client), extra))
+      own_away_send(session->hs_client, NULL);
     break;
   }
 
@@ -5829,12 +6830,18 @@ static int bounce_held_copy_yields(struct BouncerSession *s,
             "live primary %s%s%s (%s)", s->hs_sessid, s->hs_account,
             cli_name(sptr), cli_name(peer), ghost ? "; ghost " : "",
             ghost ? cli_name(ghost) : "", site);
+  /* The peer's primary is the session's face here now, a face our legacy
+   * links know by its own N (our ghost leaves them by Q): it keeps its own
+   * away, as they show it, and the record follows it (fix round 2, A-1).
+   * The holder's restatement at its away barrier's PONG reconciles. */
+  face_keeps_shown_away(s, peer, peer);
   if (t_active(&s->hs_hold_timer))
     timer_del(&s->hs_hold_timer);
   s->hs_state = BOUNCE_ACTIVE;
   s->hs_disconnect_time = 0;
   s->hs_last_active = CurrentTime;
   s->hs_restore_pending = 0;
+  bounce_hold_reason_done(s, 0);
   ircd_strncpy(s->hs_origin, cli_yxx(cli_user(peer)->server),
                sizeof(s->hs_origin));
   ircd_strncpy(s->hs_ghost_numeric, cli_yxx(peer),
@@ -6203,7 +7210,7 @@ static void bounce_end_here(struct BouncerSession *s, struct Client *caller,
    * KILL-class end of the session does not exit it. */
   if (how == BOUNCE_MEMBER_END_RESET && cptr && cptr != primary
       && MyConnect(cptr) && IsBouncerAlias(cptr) && session_roster_has(s, cptr))
-    bounce_alias_untrack(cptr);
+    session_roster_leave(s, cptr);
 
   /* Every device of ours that follows the primary, filed on the roster or
    * not: a device has no nick of its own and cannot carry on outside a
@@ -6225,10 +7232,9 @@ static void bounce_end_here(struct BouncerSession *s, struct Client *caller,
       /* The connection being handled is never exited under its own
        * command: with no primary, the orphan sweep ends it once the
        * command is done (unless the command exits it first). */
-      bounce_alias_untrack(a);
-      cli_user(a)->alias_primary = NULL;
+      session_roster_leave(s, a);
+      alias_set_primary(a, NULL);   /* arms the sweep */
       bounce_give_own_sessid(a, ended);
-      orphan_arm();
       continue;
     }
     log_write(LS_USER, L_INFO, 0, "Bouncer: %s's session %s ends here (%s); "
@@ -6781,6 +7787,7 @@ int bounce_handle_bs(struct Client *cptr, struct Client *sptr,
     session->hs_hold_override = -1;
     session->hs_effective_away = 0;
     session->hs_effective_away_msg[0] = '\0';
+    session->hs_effective_away_ms = 0;
     session->hs_created = created;
     session->hs_last_active = created;
     session->hs_attach_count = attach_count;
@@ -6949,6 +7956,11 @@ bsc_forward:
       if (bsa == BOUNCE_BSA_INSTALL
           && !bounce_hs_client_assign_checked(session, primary, "BS A"))
         bsa = BOUNCE_BSA_IGNORE;
+      /* A face the network knows by its own N (an attach's, a held copy's
+       * yield): it keeps its own away, and the record follows it (fix
+       * round 2, A-3). */
+      if (bsa == BOUNCE_BSA_INSTALL)
+        face_keeps_shown_away(session, primary, primary);
       if (bsa != BOUNCE_BSA_IGNORE)
         ircd_strncpy(session->hs_ghost_numeric, parv[4],
                      sizeof(session->hs_ghost_numeric));
@@ -7418,12 +8430,11 @@ bsc_forward:
       break;  /* malformed */
     }
 
-    session = bounce_find_by_token_sessid(account, sessid);
-    if (session)
-      bounce_apply_remote_oper_grant(session, opername, granted_at);
-
-    /* Forward to other peers (this server bounces it onward like the
-     * other BS subcommands). */
+    /* Forward to other peers first (this server bounces it onward like
+     * the other BS subcommands): a clear may de-oper our own user below
+     * and announce that -o, and a peer that saw the -o while its record
+     * still held the name would clear, write and announce a clear of its
+     * own. */
     if (opername && *opername)
       sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
                             cptr,
@@ -7434,6 +8445,10 @@ bsc_forward:
                             cptr,
                             "O %s %s",
                             account, sessid);
+
+    session = bounce_find_by_token_sessid(account, sessid);
+    if (session)
+      bounce_apply_remote_oper_grant(cptr, session, opername, granted_at);
     break;
   }
 
@@ -7552,6 +8567,11 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
   if (session->hs_alias_count <= 0)
     return -1;
 
+  /* A merge decision pending on a link goes first, with the membership
+   * before this promote (fix round 5): the promote itself recomputes
+   * nothing. */
+  away_merge_promote(session);
+
   /* A1: Save old primary reference before any changes.
    * May be NULL in SQUIT path (nulled by bounce_prepare_squit_promotions). */
   old_primary = session->hs_client;
@@ -7651,7 +8671,7 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
       if (!IsSSL(alias) && !IsChannelService(alias))
         ++chptr->nonsslusers;
       if (IsAccount(alias))
-        ++chptr->authusers;
+        channel_authusers_add(chptr, 1);   /* re-decides the window (R43) */
     }
   }
 
@@ -7669,7 +8689,7 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * BX C nowhere (it is that server's user now, in its count). */
     bounce_count_converted(alias, &was, cli_user(alias)->server, "promote");
   }
-  cli_user(alias)->alias_primary = NULL;
+  alias_set_primary(alias, NULL);   /* a primary now */
 
   /* Preserve cli_lastnick across the promote.  Earlier this site reset
    * cli_lastnick to CurrentTime under the rationale "ensures promoted
@@ -7732,6 +8752,9 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * it (bounce_bse_action()). */
     handoff_set(session, MyConnect(alias) ? NULL : winner_numeric);
     session->hs_client = alias;
+    /* The promoted face shows what the session's face showed: no line, no
+     * aggregation (no recompute at a promote, user 2026-11-07). */
+    face_keeps_shown_away(session, old_primary, alias);
     session->hs_state = BOUNCE_ACTIVE;
     session->hs_last_active = CurrentTime;
     session->hs_disconnect_time = 0;
@@ -7747,14 +8770,20 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * a ghost on restart, causing a nick collision on link. */
     if (we_were_holding_primary && !session_has_local_holder(session))
       bounce_db_del(session->hs_sessid);
-    /* If the session has an oper grant and the new primary isn't yet
-     * opered (e.g. alias predated the grant, or grant survived a
-     * primary-disconnect-and-cleanup gap), re-grant from the local
-     * O:line matching hs_oper_name.  No-op when the alias is already
-     * opered (Step 1's sync helper kept it in lockstep) or when the
-     * new primary is remote (the remote server runs its own grant
-     * recovery against its own O:line config). */
-    bounce_apply_oper_grant(alias, session);
+    /* Our device is the primary now (every promote with a local winner,
+     * the crossed one at BX X included): the record is ours to write --
+     * with no hold behind it there may be none -- and the next persist
+     * tick writes it, stamped for an unclean exit (bounce_record_stamp()).
+     * After hs_state (#1). */
+    if (MyConnect(alias))
+      bounce_session_mark_dirty(session);
+    /* Live again under the device: the last hold is over. */
+    bounce_hold_reason_done(session, 0);
+    /* The promoted device already holds the session's oper state, on
+     * every server (bounce_copy_privs()).  It is not opered here from
+     * this server's Operator block of the grant's name: that block need
+     * not be the one the user authenticated to, and a local grant (+O)
+     * made on another server would reach this one by it. */
   }
 
   /* A2: Update remaining aliases' alias_primary to point to new primary.
@@ -7762,8 +8791,9 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
    * bounce_sync_alias_part() finds no aliases pointing to old_primary. */
   for (j = 0; j < session->hs_alias_count; j++) {
     struct Client *sibling = findNUser(session->hs_aliases[j].ba_numeric);
-    if (sibling && IsBouncerAlias(sibling))
-      cli_user(sibling)->alias_primary = alias;
+    if (sibling && IsBouncerAlias(sibling)) {
+      alias_set_primary(sibling, alias);
+    }
   }
 
   /* A0b/A3: Broadcast BX P + BS T to all servers.
@@ -8042,6 +9072,31 @@ void bounce_execute_squit_promotions(struct Client *server)
 /* Hold mode                                                         */
 /* ---------------------------------------------------------------- */
 
+/** @a s's hold preference for its primary @a cptr, a local logged-in
+ * client: the session's override, else +b, else the account's stored
+ * preference, else the class's (a bouncer class holds) or the network
+ * default.  The one reading the disconnect and the record's stamp share. */
+static int session_hold_wanted(struct BouncerSession *s, struct Client *cptr)
+{
+  struct ConnectionClass *cls;
+  char hold_val[64];
+
+  /* Check hold preference: session override > user mode/metadata > default */
+  if (s->hs_hold_override >= 0)
+    return s->hs_hold_override;
+  /* User has +b mode set (synced with $draft/persistence/hold metadata) */
+  if (IsBncHoldPref(cptr))
+    return 1;
+  /* Check persistent metadata — cli_metadata may not be populated
+   * after a restart; metadata_account_get reads from mdbx. */
+  if (metadata_account_get(cli_account(cptr), "draft/persistence/hold", hold_val) == 0)
+    return hold_val[0] != '0';
+  /* Bouncer class defaults to hold; normal class follows feature flag */
+  cls = get_client_class_conf(cptr);
+  return (cls && FlagHas(&cls->restrictflags, CRFLAG_BOUNCER))
+         || feature_bool(FEAT_BOUNCER_DEFAULT_HOLD);
+}
+
 /** The ACTIVE session whose primary is @a cptr, a logged-in client, with
  * its hold preference in *wants_hold; NULL when there is none. */
 static struct BouncerSession *active_session_of_primary(struct Client *cptr,
@@ -8049,15 +9104,8 @@ static struct BouncerSession *active_session_of_primary(struct Client *cptr,
 {
   struct AccountSessions *as;
   struct BouncerSession *s;
-  int class_bouncer = 0;
-  struct ConnectionClass *cls;
 
   *wants_hold = 0;
-
-  /* Check if client's connection class forces bouncer behavior */
-  cls = get_client_class_conf(cptr);
-  if (cls && FlagHas(&cls->restrictflags, CRFLAG_BOUNCER))
-    class_bouncer = 1;
 
   /* Find an ACTIVE session attached to this client */
   as = bounce_find_by_account(cli_account(cptr));
@@ -8066,23 +9114,7 @@ static struct BouncerSession *active_session_of_primary(struct Client *cptr,
 
   for (s = as->as_sessions; s; s = s->hs_anext) {
     if (s->hs_client == cptr && s->hs_state == BOUNCE_ACTIVE) {
-      /* Check hold preference: session override > user mode/metadata > default */
-      if (s->hs_hold_override >= 0) {
-        *wants_hold = s->hs_hold_override;
-      } else if (IsBncHoldPref(cptr)) {
-        /* User has +b mode set (synced with $draft/persistence/hold metadata) */
-        *wants_hold = 1;
-      } else {
-        /* Check persistent metadata — cli_metadata may not be populated
-         * after a restart; metadata_account_get reads from mdbx. */
-        char hold_val[64];
-        if (metadata_account_get(cli_account(cptr), "draft/persistence/hold", hold_val) == 0) {
-          *wants_hold = (hold_val[0] != '0');
-        } else {
-          /* Bouncer class defaults to hold; normal class follows feature flag */
-          *wants_hold = class_bouncer || feature_bool(FEAT_BOUNCER_DEFAULT_HOLD);
-        }
-      }
+      *wants_hold = session_hold_wanted(s, cptr);
       return s;
     }
   }
@@ -8144,7 +9176,7 @@ static void bounce_emit_total_active(struct BouncerSession *session)
   ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s ta=%Tu", full_numeric, session->hs_total_active);
+                        "U %s :ta=%Tu", full_numeric, session->hs_total_active);
 }
 
 /** Tell the BX-aware peers a session's connection count (BX U cc=), so a
@@ -8159,7 +9191,7 @@ static void bounce_emit_connect_count(struct BouncerSession *session)
   ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s cc=%u", full_numeric, session->hs_connect_count);
+                        "U %s :cc=%u", full_numeric, session->hs_connect_count);
 }
 
 /** Transition a client to bouncer HOLDING state (ghost mode).
@@ -8169,9 +9201,9 @@ static void bounce_emit_connect_count(struct BouncerSession *session)
 const char *bounce_last_hold_reason(struct Client *cptr)
 {
   struct BouncerSession *session = bounce_get_session(cptr);
-  if (!session || !session->hs_hold_reason[0])
+  if (!session || !session->hs_resume_reason[0])
     return NULL;
-  return session->hs_hold_reason;
+  return session->hs_resume_reason;
 }
 
 /** Hold @a cptr, the primary of @a session, as its ghost.  @a brief: the
@@ -8246,6 +9278,30 @@ static int bounce_hold_session(struct Client *cptr,
    * grant restores after a restart. */
   session->hs_snomask = HasFlag(cptr, FLAG_SERVNOTICE) ? cli_snomask(cptr) : 0;
   session->hs_snomask_known = 1;
+
+  /* A SASL exchange in flight (a re-authentication) ends with the socket,
+   * as exit_client() ends it -- the hold does not go through there: the
+   * local exchange's session goes and abort_sasl() drops the cookie (a
+   * late Keycloak answer, keyed by descriptor and cookie, then reaches
+   * nobody, even on a revived connection that got the same descriptor),
+   * deletes the exchange's timer and tells services.  Left in flight, the
+   * revived connection's first AUTHENTICATE was taken as the dead
+   * exchange's data, and its timeout answered the new device. */
+  sasl_session_free(cptr);
+  abort_sasl(cptr, 0);
+
+  /* An asynchronous OPER check in flight ends with the socket too: its
+   * answer was that socket's.  Its completion (m_oper.c,
+   * oper_password_verified()) finds no client pending with its cookie and
+   * drops the result -- on a revived connection given the same descriptor
+   * as well -- and the ghost is not left "already in progress".  So does
+   * an asynchronous SETHOST check (m_sethost.c): its completion finds no
+   * client with its cookie, and the revived session's SETHOST is not
+   * ignored as "already pending" for the rest of its life. */
+  ClearOperPending(cptr);
+  cli_opercookie(cptr) = 0;
+  ClearSetHostPending(cptr);
+  cli_checkcookie(cptr) = 0;
 
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.
@@ -8407,10 +9463,10 @@ int bounce_forced_exit(struct Client *cptr, struct Client *victim,
      * neither (the latter, left with no primary, goes by the orphan
      * sweep). */
     if (is_alias)
-      bounce_alias_untrack(victim);
+      session_roster_leave(s, victim);
     if (cptr && cptr != victim && MyConnect(cptr) && IsBouncerAlias(cptr)
         && session_roster_has(s, cptr))
-      bounce_alias_untrack(cptr);
+      session_roster_leave(s, cptr);
     bounce_kill_session(s, comment);
     if (primary_ours) {
       if (primary != cptr) {
@@ -8517,6 +9573,39 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
 
   if (!ghost_con || !temp_con)
     return -1;
+
+  /* What the ghost's Connection still holds of its OLD socket's protocol
+   * state -- the hold closed the socket (close_connection()) but none of
+   * this: an asynchronous LIST, a replay in progress, forwarded labels,
+   * an open client multiline batch, open batches, a label -- would go on
+   * on the reviving socket (the next ET_WRITE resumes LIST and replay
+   * into it).  It goes with the old socket: dropped now, while the ghost
+   * has no socket, nothing on the wire. */
+  if (cli_listing(ghost)) {
+    MyFree(cli_listing(ghost));
+    cli_listing(ghost) = NULL;
+  }
+  replay_forget(ghost);
+  /* Federated history requests the old socket left in flight, found by
+   * the numeric the ghost keeps: the queries and the old catch-up's legs
+   * dropped, a REDACT's label dropped (it still applies).  The revive's
+   * own catch-up starts after this block. */
+  chathistory_forget_client(ghost);
+  fwd_label_cleanup(ghost);
+  multiline_discard_batch(ghost);
+  batch_end_all(ghost, 0);
+  cli_label(ghost)[0] = '\0';
+  cli_label_responded(ghost) = 0;
+  /* An asynchronous OPER check of the old socket (the hold ends it too:
+   * this covers a ghost that skipped it, the relay-only case): its
+   * completion must not oper the new connection nor answer it under the
+   * old line's label, and the ghost must not stay "already in progress".
+   * The same for an asynchronous SETHOST check: its result was for the
+   * old socket. */
+  ClearOperPending(ghost);
+  cli_opercookie(ghost) = 0;
+  ClearSetHostPending(ghost);
+  cli_checkcookie(ghost) = 0;
 
 #ifdef USE_SSL
   /* Gate: Refuse revival if ghost is in +Z channels and temp is plaintext.
@@ -8639,6 +9728,13 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
 
   /* Step 4: Update LocalClientArray */
   LocalClientArray[fd] = ghost;
+
+  /* A REGISTER still in flight on the socket (draft/account-registration)
+   * finds its client again by fd and this cookie (reg_ctx_client(),
+   * m_register.c): the answer goes to the connection that asked, now the
+   * ghost, and the one-in-flight guard moves with it. */
+  cli_regcookie(ghost) = cli_regcookie(temp);
+  cli_regcookie(temp) = 0;
 
 #ifdef USE_SSL
   /* Free ghost's old SSL object (should be NULL from close_connection) */
@@ -8777,13 +9873,22 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   bounce_accumulate_and_reset_primary(session, ghost);
   cli_firsttime(ghost) = cli_firsttime(temp);
 
-  /* The new socket's pre-registration AWAY (draft/pre-away).  Only when
-   * it declared one: a socket that said nothing leaves the ghost's own
-   * state as it was (an AWAY set before the hold survives the revive). */
-  if (con_pre_away(temp_con)) {
+  /* The new socket's pre-registration AWAY (draft/pre-away), present
+   * included.  Only when it declared one: a socket that said nothing
+   * leaves the ghost's own state as it was (an AWAY set before the hold
+   * survives the revive). */
+  if (con_pre_away(temp_con) || con_pre_away_ms(temp_con)) {
+    /* A socket that said AWAY with no text before registration declared
+     * itself present (stamped by mu_away): an explicit action, shown too
+     * (fix round 3, item 4); one that said nothing leaves the ghost's. */
     con_pre_away(ghost_con) = con_pre_away(temp_con);
     ircd_strncpy(con_pre_away_msg(ghost_con), con_pre_away_msg(temp_con),
                  AWAYLEN + 1);
+    /* ... with its event's time and msgid, which the session's decision
+     * orders and shows it by (#4: the revive's fast path). */
+    con_pre_away_ms(ghost_con) = con_pre_away_ms(temp_con);
+    ircd_strncpy(con_pre_away_msgid(ghost_con), con_pre_away_msgid(temp_con),
+                 sizeof(con_pre_away_msgid(ghost_con)));
   }
   /* Record connect event in connection history */
   bounce_history_connect(session, con_sock_ip(ghost_con),
@@ -8807,6 +9912,13 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   DBufClear(&con_recvQ(ghost_con));
   con_recvQ(ghost_con) = con_recvQ(temp_con);
   memset(&con_recvQ(temp_con), 0, sizeof(con_recvQ(temp_con)));
+  /* The recv classifier's line state counts the recvQ's bytes: it moves
+   * with them, or a line split over the transplant would be cut against
+   * the dead socket's count (recv_clip()). */
+  con_recv_state(ghost_con) = con_recv_state(temp_con);
+  con_recv_tag_bytes(ghost_con) = con_recv_tag_bytes(temp_con);
+  con_recv_msg_bytes(ghost_con) = con_recv_msg_bytes(temp_con);
+  recv_classify_reset(temp_con);
 
   /* WebSocket frame/fragment reassembly state rides with the recvQ:
    * a frame split across the transplant would otherwise be dropped
@@ -9014,9 +10126,13 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * freshly-minted id yet, so no purge. */
   client_set_session_id(ghost, session->hs_sessid);
 
-  /* Session is live again — remove persisted state (only HOLDING sessions persist) */
-  if (was_holding)
-    bounce_db_del(session->hs_sessid);
+  /* Session is live again: its record is re-written at the next persist
+   * tick, stamped for an unclean exit (bounce_record_stamp()).  Until
+   * then it is the hold's, which a restart restores held, as before (or
+   * already the live one, when the id adopt above wrote it). */
+  bounce_session_mark_dirty(session);
+  /* The hold is over: its reason goes to the resume summary, not /CHECK. */
+  bounce_hold_reason_done(session, 1);
 
   /* Recompute session union caps */
   bounce_recompute_session_caps(ghost);
@@ -9251,13 +10367,18 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
                  sizeof(session->hs_ghost_numeric));
   }
 
+  /* The rebound client is the same face, showing the away it showed; the
+   * record's state follows it. */
+  face_keeps_shown_away(session, ghost, ghost);
+
   /* Update local aliases' alias_primary pointer (struct address didn't
    * change, but be defensive — the session might have been restored
    * with stale state). */
   for (i = 0; i < session->hs_alias_count; i++) {
     struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
-    if (alias && IsBouncerAlias(alias))
-      cli_user(alias)->alias_primary = ghost;
+    if (alias && IsBouncerAlias(alias)) {
+      alias_set_primary(alias, ghost);
+    }
   }
 
   /* Persisted record represented a HOLDING ghost held here; it is
@@ -9486,6 +10607,12 @@ static void bounce_announce_alias(struct BouncerSession *session,
                            session->hs_account, session->hs_sessid,
                            *alias_modes ? "+" : "+", alias_modes,
                            chanlist_buf);
+  /* Right behind it, its own away state with its event (W3 Task 16): a
+   * receiver that refused this client's N at a merge (a D.2 keep) learns
+   * the client only from this BX C, and the server of the primary decides
+   * the session from the report -- a demoted face's own away included
+   * (fix round 3). */
+  own_away_send(alias, NULL);
 }
 
 /** Is the survivor of a swap plaintext for m_join's +Z rule, as this
@@ -9518,7 +10645,10 @@ static int swap_session_plaintext(struct BouncerSession *s, struct Client *face,
  *   server a netjoin's KICK comes from -- toward every link but the
  *   survivor's (its server never held it there), so a receiver removes
  *   the member at once instead of keeping a zombie for an acknowledgement
- *   no server would send, and logs no HACK. */
+ *   no server would send, and logs no HACK.
+ * - Our history gets the KICK of the face, under its one msgid and time
+ *   (no other server stores it: the survivor's never held the face there,
+ *   and a legacy server stores nothing). */
 static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
                              struct Client *survivor)
 {
@@ -9545,9 +10675,21 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
   log_write(LS_USER, L_INFO, 0, "Bouncer swap: %s may not be in %s (its "
             "admission modes): %s leaves it (Net Rider)", cli_name(survivor),
             chptr->chname, cli_name(face));
+#ifdef USE_ROCKSDB
+  /* Our members saw the face kicked: the row, under the KICK's msgid and
+   * time.  Before the removal: it can destroy chptr, and the row takes the
+   * live incarnation.  With msgids off there is no row (m_kick would mint
+   * one; recorded, W5 Task 3). */
+  if (msgid[0])
+    channel_store_kick(&his, chptr, cli_name(face), "Net Rider", msgid, ms,
+                       channel_store_wanted(chptr, 1));   /* ours (W5 Task 13) */
+#endif
   /* The face, still the primary here, and with it its alias members
-   * (bounce_sync_alias_part); counts move as for any part. */
+   * (bounce_sync_alias_part); counts move as for any part.  The account's
+   * presence closes (the face's own close) at the KICK's time. */
+  presence_set_event_time(msgid[0] ? presence_event_time(msgid, ms) : 0);
   remove_user_from_channel(face, chptr);
+  presence_set_event_time(0);
   sendcmdto_set_inbound_link(inbound);
 }
 
@@ -9922,8 +11064,8 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
         if (chptr->nonsslusers > 0)
           --chptr->nonsslusers;
       }
-      if (IsAccount(acptr) && chptr->authusers > 0)
-        --chptr->authusers;
+      if (IsAccount(acptr))
+        channel_authusers_add(chptr, -1);   /* re-decides the window (R43) */
     }
   }
 
@@ -9941,7 +11083,9 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
      * alias, releases the rest. */
     bounce_count_converted(acptr, &was, &me, "demote");
   }
-  cli_user(acptr)->alias_primary = NULL;
+  /* Arms the orphan sweep: should the finish refuse (its eligibility bar,
+   * the checked install), the sweep re-points or ends this device. */
+  alias_set_primary(acptr, NULL);
   hRemClient(acptr);
 
   /* Session moves to peer's authority.  hs_origin → introducing
@@ -9967,8 +11111,6 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
     ircd_strncpy(ba->ba_server, cli_yxx(&me), sizeof(ba->ba_server));
     ba->ba_caps = 0;
     ba->ba_caps_known = 0;
-    ba->ba_away = 0;
-    ba->ba_away_known = 0;
   }
 
   bounce_db_del(session->hs_sessid);
@@ -10007,6 +11149,12 @@ int bounce_finish_live_primary_demote(struct Client *demoted_alias,
               cli_name(demoted_alias));
     return -1;
   }
+  /* The new primary is the session's face here now.  A swap renumbered our
+   * legacy links' face in place (legacy_done), which keeps its away: so
+   * does ours.  Otherwise they had the demoted face's QUIT and know the
+   * new primary by its own N: it keeps its own away (fix round 2, A-1). */
+  face_keeps_shown_away(session, legacy_done ? demoted_alias : new_primary,
+                        new_primary);
   /* The record now mirrors the new primary's server (the demote set the
    * origin): the numeric it knows the primary by, and that server's copy,
    * which is live, stay in step with it -- a member's end resolves the
@@ -10257,6 +11405,10 @@ int bounce_yield_held_ghost(struct BouncerSession *session, struct Client *ghost
    * another account already, so it does not refuse): the session is live
    * again, held by its server; no hold timer runs here. */
   installed = bounce_hs_client_assign_checked(target, new_primary, "yield");
+  /* The legacy links renumbered the ghost's face to it, and keep the away
+   * it showed: so does our new face. */
+  if (installed)
+    face_keeps_shown_away(target, ghost, new_primary);
   if (!installed)
     log_write(LS_USER, L_WARNING, 0, "Bouncer yield: session %s of %s "
               "refused %s as its primary after the same-nick verdict; the "
@@ -10337,8 +11489,9 @@ static int bounce_links_mid_burst(void)
 
 /** A session the record holds @a c in by itself -- its primary slot, or
  * its alias roster -- whatever the account it is listed under; NULL when
- * none.  By the client, not by its account: an OAUTHBEARER re-auth changes
- * a member's account and leaves it where it is (fix round 2, N4).  A
+ * none.  By the client, not by its account: a services rename (AC M)
+ * changes a member's account and leaves it where it is (fix round 2, N4;
+ * a SASL re-authentication no longer can, #223).  A
  * roster entry counts only for an alias: a stale entry whose numeric a
  * plain user now carries (the numeric reused) is not that user's session
  * (fix round 3, I-5), nor is an entry of an alias that follows another
@@ -10517,8 +11670,12 @@ static void bounce_live_join(struct BouncerSession *s, struct Client *j,
 
   /* 5. Its socket. */
   bounce_send_channel_state(j);
-  sendrawto_one(j, ":%s NOTE BOUNCER ALIAS_ATTACHED :Attached to session %s "
-                "as alias on %s", cli_name(&me), s->hs_sessid, cli_name(&me));
+  /* Part of the answer to the line that joined it (BOUNCER SET HOLD on,
+   * PERSISTENCE SET ON: j is the asker, its answer deferred), so in that
+   * answer's batch or under its label; bare for a j that is not answering
+   * a line (an oper's MODE +b on another user). */
+  sendrawto_one_answer(j, ":%s NOTE BOUNCER ALIAS_ATTACHED :Attached to session %s "
+                       "as alias on %s", cli_name(&me), s->hs_sessid, cli_name(&me));
   if (tell_status && CapActive(j, CAP_DRAFT_PERSISTENCE) && IsAccount(j))
     persistence_send_status(j);
 
@@ -10600,6 +11757,9 @@ enum bounce_hold_on_done bounce_hold_on(struct Client *cptr, int tell_status,
   default:
     break;
   }
+  /* A member already: its session's hold preference may have just turned
+   * on, which its record's stamp reads (bounce_record_stamp()). */
+  bounce_session_mark_dirty(bounce_get_session(cptr));
   return BOUNCE_HOLD_ON_NOTHING;
 }
 
@@ -10659,6 +11819,22 @@ void bounce_hold_on_fail(struct Client *to, const char *command,
 /* ---------------------------------------------------------------- */
 /* Alias channel auto-sync                                           */
 /* ---------------------------------------------------------------- */
+
+/** Set by joinbuf_join() around its add_user_to_channel(): the JOIN it
+ * is handling goes to the channel's local members -- a newly filed local
+ * device included -- through the joinbuf's own fan-out, and the TOPIC/
+ * NAMES replies through bounce_send_alias_join_replies(), so
+ * bounce_sync_alias_join() files the devices and sends them nothing of
+ * its own.  Its own echo gave a device that JOIN and NAMES twice, the
+ * first without the JOIN's msgid (and, for the device whose JOIN it was,
+ * outside its labeled batch). */
+static int alias_join_echo_quiet;
+
+/** See include/bouncer_session.h. */
+void bounce_alias_join_echo_quiet(int quiet)
+{
+  alias_join_echo_quiet = quiet;
+}
 
 /** Sync alias join: when primary joins a channel, add local aliases.
  * Called from add_user_to_channel() for non-alias members.
@@ -10785,8 +11961,9 @@ void bounce_sync_alias_join(struct Channel *chptr, struct Client *who)
        *
        * Send the JOIN echo with the primary's join_msgid + timestamp
        * (set above) so clients that key off JOIN msgid for chathistory
-       * see a stable identity. */
-      if (MyConnect(alias)) {
+       * see a stable identity.  Not when joinbuf_join() is the caller:
+       * its fan-out and replies tell the device (alias_join_echo_quiet). */
+      if (MyConnect(alias) && !alias_join_echo_quiet) {
         const char *join_msgid = (pmem && pmem->join_msgid[0])
                                  ? pmem->join_msgid : NULL;
         if (pmem && pmem->join_tv.tv_sec) {
@@ -11015,8 +12192,17 @@ void bounce_forward_pm_to_aliases(struct Client *from, struct Client *target,
        * cannot stamp a later send. */
       if (msgid)
         sendcmdto_set_client_event(msgid, event_ms);
-      sendcmdto_one_tags_with_client(primary, cmd, tok, alias, msgid,
-                                     client_tags, "%C :%s", alias, text);
+      /* The device that sent a message to its own nick, without
+       * echo-message: this copy is the delivered message, not the answer
+       * to its command -- no label, and ACK answers (labeled-response;
+       * see relay_private_message). */
+      if (alias == from && !(feature_bool(FEAT_CAP_echo_message)
+                             && CapOwnHas(alias, CAP_ECHOMSG)))
+        sendcmdto_one_delivery(primary, cmd, tok, alias, client_tags,
+                               "%C :%s", alias, text);
+      else
+        sendcmdto_one_tags_with_client(primary, cmd, tok, alias, msgid,
+                                       client_tags, "%C :%s", alias, text);
       sendcmdto_set_client_msgid(NULL);
       continue;
     }
@@ -11056,11 +12242,25 @@ void bounce_forward_pm_to_aliases(struct Client *from, struct Client *target,
  * @param[in] cmd     Long command name (e.g. "PRIVMSG").
  * @param[in] tok     Short command token (e.g. "P").
  * @param[in] text    Message text.
- * @param[in] msgid   Message ID for tags (may be NULL or empty).
+ * @param[in] msgid   Message ID for the BX E copies (may be NULL or empty).
+ *                    Local members are tagged from the client event the
+ *                    caller armed (sendcmdto_set_client_event), as a
+ *                    delivered message is (sendcmdto_one_delivery): its
+ *                    msgid and time, never a label or a batch they have open.
+ * @param[in] event_ms The message's time (epoch ms), the one its msgid
+ *                     was minted with; rides the BX E tag region.
+ * @param[in] client_tags Sender's client-only tags (+reply, an edit tag), or
+ *                        NULL. Local members get them; so do members on
+ *                        other servers, in the BX E line's compact tag
+ *                        region toward a link that takes S2S tags (#229):
+ *                        @A<event_ms><msgid>,C<client_tags>, whole, outside
+ *                        the 510-byte body.  A receiver that does not read
+ *                        it delivers the copy as before.
  */
 void bounce_echo_pm_to_session(struct Client *sender, struct Client *target,
                                const char *cmd, const char *tok,
-                               const char *text, const char *msgid)
+                               const char *text, const char *msgid,
+                               uint64_t event_ms, const char *client_tags)
 {
   struct Client *primary;
   struct BouncerSession *sess;
@@ -11105,12 +12305,13 @@ void bounce_echo_pm_to_session(struct Client *sender, struct Client *target,
   if (sender != primary) {
     if (MyConnect(primary)) {
       if (CapActive(primary, CAP_ECHOMSG))
-        sendcmdto_one_tags_ext(primary, cmd, tok, primary, msgid,
+        sendcmdto_one_delivery(primary, cmd, tok, primary, client_tags,
                                "%s :%s", cli_name(target), text);
     } else {
       char nn[6];
       ircd_snprintf(0, nn, sizeof(nn), "%s%s", NumNick(primary));
-      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, primary,
+      sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, primary,
+          event_ms, msgid, client_tags,
           "E %s %s%s %s %s %s :%s",
           nn, NumNick(primary), tok, cli_name(target),
           msgid ? msgid : "*", text);
@@ -11125,13 +12326,14 @@ void bounce_echo_pm_to_session(struct Client *sender, struct Client *target,
 
     if (MyConnect(alias)) {
       if (CapActive(alias, CAP_ECHOMSG))
-        sendcmdto_one_tags_ext(primary, cmd, tok, alias, msgid,
+        sendcmdto_one_delivery(primary, cmd, tok, alias, client_tags,
                                "%s :%s", cli_name(target), text);
     } else {
       if (sess->hs_aliases[i].ba_caps_known
           && !(sess->hs_aliases[i].ba_caps & BX_CAP_ECHO_MESSAGE))
         continue;
-      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, alias,
+      sendcmdto_one_region(&me, CMD_BOUNCER_TRANSFER, alias,
+          event_ms, msgid, client_tags,
           "E %s %s%s %s %s %s :%s",
           sess->hs_aliases[i].ba_numeric,
           NumNick(primary), tok, cli_name(target),
@@ -11297,6 +12499,16 @@ void bounce_apply_alias_field(struct Client *alias, enum BounceAliasField id,
       ClearAccount(alias);
       cli_user(alias)->acc_create = 0;
       cli_user(alias)->kc_id[0] = '\0';
+      /* The device held the account's metadata (every client of an
+       * account does, private keys included) and the account is gone:
+       * drop this copy's list, here and on every server this runs on.
+       * The deauth clears the primary's list and the stored rows
+       * (metadata_clear_client); without this the device kept them,
+       * shown on its own LIST and, the public ones, to a channel joiner
+       * under the primary's nick (owner, 2026-11-25).  Memory only:
+       * a store row is the account's, and its subscriptions are the
+       * connection's. */
+      metadata_clear_client_memory(alias);
     }
     break;
   }
@@ -11354,25 +12566,31 @@ void bounce_emit_alias_update(struct Client *primary, const char *field,
 
   for (i = 0; i < sess->hs_alias_count; i++) {
     struct Client *alias = findNUser(sess->hs_aliases[i].ba_numeric);
-
-    /* Local aliases on this (primary's) server: apply the field update
-     * directly. The S2S broadcast below skips us for loop-prevention,
-     * so without this pass our own local aliases stay stale. */
-    if (alias && IsBouncerAlias(alias) && MyConnect(alias))
-      bounce_apply_alias_field(alias, bounce_alias_field_id(field), value);
-
     /* The account field rides AC U's coherence rules: if the network
      * cannot be told the account was cleared (legacy accounts have no
      * AC unregister form), do not tell the aliases either -- a
      * half-applied clear leaves one session's connections disagreeing
      * about their own account. */
-    if (bounce_alias_field_id(field) == BX_ALIAS_FIELD_ACCOUNT
-        && value[0] == '\0'
-        && !feature_bool(FEAT_EXTENDED_ACCOUNTS))
+    int unsent = (bounce_alias_field_id(field) == BX_ALIAS_FIELD_ACCOUNT
+                  && value[0] == '\0'
+                  && !feature_bool(FEAT_EXTENDED_ACCOUNTS));
+
+    /* This server's copy of every alias -- its own connections and its
+     * replicas of other servers' -- takes the update directly.  The S2S
+     * broadcast below skips us for loop-prevention, so without this pass
+     * our own aliases stay stale, and a replica would learn the value
+     * only from its home server's echo.  A field the wire is not told
+     * stays off the replicas too: their home servers keep the old value. */
+    if (alias && IsBouncerAlias(alias) && (MyConnect(alias) || !unsent))
+      bounce_apply_alias_field(alias, bounce_alias_field_id(field), value);
+
+    if (unsent)
       continue;
 
+    /* The value is the trailing parameter: a realname has spaces, and a
+     * receiver reads parv[3] whole (1.8). */
     sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                          "U %s %s=%s",
+                          "U %s :%s=%s",
                           sess->hs_aliases[i].ba_numeric, field, value);
   }
 }
@@ -11482,7 +12700,7 @@ void bounce_emit_alias_caps(struct Client *cptr)
   }
 
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s caps=%s", full_numeric, hex);
+                        "U %s :caps=%s", full_numeric, hex);
 }
 
 /** User mode flags that should be synchronized between primary and aliases.
@@ -11537,6 +12755,7 @@ int bounce_umode_flag_synced(int flag)
 static void bounce_copy_umodes(struct Client *from, struct Client *to)
 {
   int i;
+  int was_deaf = IsDeaf(to) ? 1 : 0;
 
   for (i = 0; umode_sync_flags[i] >= 0; i++) {
     /* +s is known only where the connection is: P10 never carries it,
@@ -11557,6 +12776,11 @@ static void bounce_copy_umodes(struct Client *from, struct Client *to)
    * convert-in-place case (an already-counted client converted to a remote alias
    * becomes ineligible and releases its prior count). */
   userstats_count_sync(to);
+
+  /* +d copied onto (or off) a local connection: channel messages skip a
+   * deaf member, so its channels' receive windows may change (W5 Task 9). */
+  if (MyConnect(to) && was_deaf != (IsDeaf(to) ? 1 : 0))
+    channel_recv_member_changed(to);
 }
 
 /** The server notice mask of session member @a cptr as this server knows
@@ -11625,9 +12849,17 @@ static void bounce_send_member_snomask(struct Client *target,
   peer = cli_from(target);
   if (!peer || !IsServer(peer) || !IsIRCv3Aware(peer))
     return;
-  sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, target, "K %s%s %u %Tu",
+  /* ... and the server that made the change (us, or the one we took it
+   * from): the stamp orders two changes by (stamp, origin), and a line that only
+   * repeats a stored change (the BX C answer) is ours on the wire.  Judged
+   * by our numeric, the server that made the change dropped its own mask
+   * coming back for a new device whenever its numeric was the lower one.
+   * An older receiver ignores the extra parameter. */
+  sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, target, "K %s%s %u %Tu %s",
                 cli_yxx(cli_user(target)->server), cli_yxx(target),
-                sess->hs_snomask, sess->hs_snomask_ts);
+                sess->hs_snomask, sess->hs_snomask_ts,
+                sess->hs_snomask_origin[0] ? sess->hs_snomask_origin
+                                           : cli_yxx(&me));
 }
 
 /** Give live local session member @a cptr the session's mask @a mask:
@@ -11698,6 +12930,44 @@ static void bounce_strip_oper_privs(struct Client *cptr)
   }
 }
 
+/** Give @a to, a member of a session, the oper privileges of @a from, the
+ * member this server's sync treats as the session's state (its copy of the
+ * primary, or the member that just opered).
+ *
+ * The privilege list is kept on EVERY copy of every member, another
+ * server's device included, never only on our own sockets: a device that
+ * becomes its session's primary (bounce_promote_alias(), BX P) is then
+ * already holding the list on every server, and a device that attaches
+ * there afterwards copies it.  Kept on local connections only, a promoted
+ * device's copy elsewhere had +o and no privileges, nobody sent PRIVS for
+ * its numeric (X3 opers only a user it sees as no oper), and every device
+ * attaching on that server was an oper that could do nothing (production,
+ * 2026-11-23: "517 CHECK :Command disabled", no operator line in WHOIS).
+ *
+ * The list is a Client field; the oper handler is the Connection's, so it
+ * is set only where the socket is (#13).  A member that is no oper holds
+ * no privileges (#14).  One that is an oper while @a from is not (a BX C
+ * whose modes are ahead of the primary's own mode line) keeps what it has
+ * until the sync that follows that line.  The mode flags and the counters
+ * are the caller's (bounce_copy_umodes()). */
+static void bounce_copy_privs(struct Client *from, struct Client *to)
+{
+  if (!from || !to || from == to)
+    return;
+  if (IsAnOper(from) && IsAnOper(to)) {
+    memcpy(&cli_privs(to), &cli_privs(from), sizeof(cli_privs(to)));
+    if (MyConnect(to))
+      cli_handler(to) = OPER_HANDLER;
+    return;
+  }
+  if (IsAnOper(to))
+    return;
+  if (MyConnect(to))
+    bounce_strip_oper_privs(to);
+  else
+    memset(&cli_privs(to), 0, sizeof(cli_privs(to)));
+}
+
 /** Give revived @a ghost its real realname back, spread as SETNAME is
  * (m_setname.c): the BX-aware servers by SETNAME, the legacy ones by SI
  * (stock ms_svsinfo takes it from any server), this server's aliases, and
@@ -11708,6 +12978,7 @@ static void bounce_repair_realname(struct Client *ghost, const char *realname)
             "exit reason; repaired to \"%s\" from the reviving connection",
             cli_name(ghost), cli_info(ghost), realname);
   ircd_strncpy(cli_info(ghost), realname, REALLEN + 1);
+  member_ban_cache_clear(ghost);        /* ~r bans match it afresh */
   sendcmdto_serv_butone_v3(ghost, CMD_SETNAME, NULL, ":%s", cli_info(ghost));
   sendcmdto_legacy_serv_butone(&me, CMD_SVSINFO, NULL, "%C :%s", ghost,
                                cli_info(ghost));
@@ -11826,80 +13097,130 @@ static void bounce_apply_oper_grant(struct Client *cptr,
   }
 }
 
-/** Inverse of bounce_apply_oper_grant — clear oper state on a local
- * Client.  Mirrors set_user_mode's -o bookkeeping (s_user.c:2417+) so
- * UserStats.opers tracks across cross-server grant clears.  No-op for
- * remote Clients (the P10 MODE -o path handles those) and for
- * Clients that aren't currently opered. */
-static void bounce_clear_oper_locally(struct Client *cptr)
-{
-  if (!cptr || !MyConnect(cptr) || !IsUser(cptr))
-    return;
-  if (!IsOper(cptr) && !IsLocOp(cptr))
-    return;
-  ClearOper(cptr);
-  ClearLocOp(cptr);
-  ClearAdmin(cptr);
-  /* Reconcile the counter now that +o is cleared (flag-keyed: decrements iff
-   * this client was actually counted). */
-  userstats_count_sync(cptr);
-  bounce_strip_oper_privs(cptr);
-  /* The oper-only notice bits go with +o (set_user_mode's -o strips them
-   * the same way). */
-  bounce_reclamp_snomask(cptr);
-}
-
-/** Apply or clear a session's oper grant on every locally-attached
- * member (primary if local, plus all local aliases).  Called from the
- * BS O receive path; @a opername NULL or empty clears the grant. */
-static void bounce_apply_remote_oper_grant(struct BouncerSession *sess,
+/** Record on @a sess the oper grant another server announced (BS O):
+ * @a opername NULL or empty clears it.
+ *
+ * A grant is the record only: it opers nobody.  A clear also de-opers our
+ * own user if it is still an oper (below).  The record is what a restart
+ * of the session's holder reads
+ * (bounce_db_restore(): the grant comes back where this server's config
+ * has the block, user 2026-11-23), and what CHECK shows.  The LIVE state
+ * of the session's connections -- +o, the privilege list, the oper
+ * handler -- travels by the mode line and the PRIVS lines, on every
+ * server and for both ways to become an oper (/OPER and X3):
+ * bounce_copy_privs(), bounce_member_privs_changed(), m_mode.c.
+ *
+ * This used to oper every local member from THIS server's Operator block
+ * of the same name, and to clear them at a clear:
+ *  - the block here need not be the block the user authenticated to on
+ *    its own server (most opers have an O:line on one server), and a
+ *    local grant (+O), which no mode line carries, reached this server's
+ *    connections by it;
+ *  - a clear stripped our own primary before the device's -o arrived, so
+ *    that line changed nothing here and the network was never told. */
+static void bounce_apply_remote_oper_grant(struct Client *cptr,
+                                            struct BouncerSession *sess,
                                             const char *opername,
                                             time_t granted_at)
 {
-  struct Client *primary;
-  int i;
+  int changed;
 
   if (!sess)
     return;
 
-  /* Update the session record itself so /CHECK and a future server
-   * restart see the right state. */
   if (opername && *opername) {
+    changed = 0 != strcmp(sess->hs_oper_name, opername);
     ircd_strncpy(sess->hs_oper_name, opername, sizeof(sess->hs_oper_name));
     sess->hs_oper_granted_at = granted_at ? granted_at : CurrentTime;
   } else {
+    changed = sess->hs_oper_name[0] != '\0';
     sess->hs_oper_name[0] = '\0';
     sess->hs_oper_granted_at = 0;
   }
-  /* Mark dirty AND arm the persist timer.  Without arming, an
-   * abrupt termination between this BS O receive and the next
-   * dirty event (channel JOIN/PART/etc.) would lose the cross-
-   * server grant propagation here.  bounce_mark_dirty gates on
-   * BOUNCE_ACTIVE; this code path can run for HOLDING sessions
-   * too (peer broadcasts an oper grant while our local primary is
-   * in hold), so call the timer-arm directly. */
-  sess->hs_dirty = 1;
-  bounce_start_dirty_persist_timer();
-
-  /* Apply to local primary, if any.  Remote primaries are handled by
-   * the P10 MODE +o / -o that arrives in the same TCP stream from the
-   * originating server. */
-  primary = sess->hs_client;
-  if (primary && MyConnect(primary)) {
+  /* Keyed on the session itself (bounce_mark_dirty gates on
+   * BOUNCE_ACTIVE, and this path runs for HOLDING sessions too).  A
+   * clear is written at once, durably: a record still carrying a revoked
+   * grant would give it back at a restart (bounce_record_stamp()).  A
+   * grant waits for the next persist tick -- lost at an unclean exit
+   * before it, it fails closed.  Only a change is written: the echo of
+   * our own BS O (and a repeat) would otherwise fsync again for nothing
+   * (review m3). */
+  if (changed) {
     if (sess->hs_oper_name[0])
-      bounce_apply_oper_grant(primary, sess);
+      bounce_session_mark_dirty(sess);
     else
-      bounce_clear_oper_locally(primary);
+      bounce_session_persist_now(sess, 1);
   }
-  /* Plus every local alias. */
+
+  /* A clear is the session's user giving oper up, on a device of another
+   * server.  Its mode line (-o, under the device's numeric) follows, from
+   * a server that sends one; a server on an older build sends that line
+   * under the primary's numeric, which we drop as coming the wrong way --
+   * the clear is then all we are told.  So our own user is de-opered here
+   * and now, as by a server's -o: the socket and our devices are told,
+   * and the network is.  (It used to be stripped in silence: the mode
+   * line that followed changed nothing, and nobody else learned.)  The
+   * record is already clear, so the -o does not announce a clear again. */
+  if (!sess->hs_oper_name[0] && cptr && IsServer(cptr)) {
+    struct Client *primary = sess->hs_client;
+
+    if (primary && MyUser(primary) && IsAnOper(primary)) {
+      char numeric[8];
+      char modes[] = "-oO";
+      char *parv[4];
+
+      ircd_snprintf(0, numeric, sizeof(numeric), "%s%s", NumNick(primary));
+      parv[0] = cli_name(cptr);
+      parv[1] = numeric;
+      parv[2] = modes;
+      parv[3] = NULL;
+      set_user_mode(cptr, cptr, 3, parv,
+                    ALLOWMODES_ANY | ALLOWMODES_ALIAS_SYNC);
+    }
+  }
+}
+
+/** The oper privileges of session member @a member changed on this server
+ * without a mode change: a PRIVS line named it (m_privs.c).  Give every
+ * device of its session the primary's list.
+ *
+ * The mode mirror copies the list at each mode change of the primary, and
+ * a PRIVS line used to change only the client it named.  A burst sends a
+ * user's N, with its +o, and its PRIVS line after it; two halves of a
+ * session that become one inside that N (the swap, a held ghost's yield)
+ * mirror the surviving primary onto the losing side's connections before
+ * the list has arrived -- they were left +o with no privileges until the
+ * primary's next mode change (bed, 2026-11-23: a hub primary and a leaf
+ * device, opered, the leaf split and relinked; the hub connection's CHECK
+ * was answered 517).
+ *
+ * A PRIVS line that names a device of an oper session has already been
+ * copied onto its primary by the caller (only while both are opers).
+ *
+ * Only a copy, never a clear, and only between two opers: an /OPER on a
+ * device sends the device's list in several PRIVS lines BEFORE its mode
+ * line, each given to the device's copy and then to the primary.  Cleared
+ * here between two lines -- neither is an oper yet -- the device's copy
+ * lost the earlier lines and the primary ended with the last one only
+ * (review, 2026-11-23).  Whoever stops being an oper is cleared by the
+ * mode line's own sync (bounce_copy_privs()). */
+void bounce_member_privs_changed(struct Client *member)
+{
+  struct BouncerSession *sess;
+  struct Client *primary;
+  int i;
+
+  if (!member || !IsUser(member))
+    return;
+  sess = bounce_get_session(member);
+  if (!sess || !(primary = sess->hs_client) || !IsUser(primary)
+      || !IsAnOper(primary))
+    return;
   for (i = 0; i < sess->hs_alias_count; i++) {
     struct Client *alias = findNUser(sess->hs_aliases[i].ba_numeric);
-    if (!alias || !IsBouncerAlias(alias) || !MyConnect(alias))
-      continue;
-    if (sess->hs_oper_name[0])
-      bounce_apply_oper_grant(alias, sess);
-    else
-      bounce_clear_oper_locally(alias);
+
+    if (alias && IsBouncerAlias(alias) && IsAnOper(alias))
+      bounce_copy_privs(primary, alias);
   }
 }
 
@@ -11923,6 +13244,14 @@ static void bounce_apply_remote_oper_grant(struct BouncerSession *sess,
 void bounce_sync_session_umodes(struct Client *source,
                                 const struct Flags *source_before,
                                 struct Client *told)
+{
+  bounce_sync_session_umodes_butone(source, source_before, told, NULL);
+}
+
+void bounce_sync_session_umodes_butone(struct Client *source,
+                                       const struct Flags *source_before,
+                                       struct Client *told,
+                                       struct Client *untold)
 {
   struct BouncerSession *sess;
   struct Client *primary;
@@ -11962,13 +13291,7 @@ void bounce_sync_session_umodes(struct Client *source,
   struct Client *_t = (target);                                            \
   if (_t && _t != source && IsUser(_t)) {                                  \
     bounce_copy_umodes(source, _t);                                        \
-    if (MyConnect(_t)) {                                                   \
-      if (IsAnOper(source)) {                                              \
-        memcpy(&cli_privs(_t), &cli_privs(source), sizeof(cli_privs(_t))); \
-        cli_handler(_t) = OPER_HANDLER;                                    \
-      } else                                                               \
-        bounce_strip_oper_privs(_t);                                       \
-    }                                                                      \
+    bounce_copy_privs(source, _t);                                         \
   }                                                                        \
 } while (0)
 
@@ -11993,13 +13316,13 @@ void bounce_sync_session_umodes(struct Client *source,
    * Here, not between a send_umode() and a read of its umodeBuf. */
   for (i = 0; i < nbefore; i++) {
     struct Client *m = before[i].c;
-    if (m == told || !MyConnect(m) || IsDead(m))
+    if (m == told || m == untold || !MyConnect(m) || IsDead(m))
       continue;
     send_umode(m, m, &before[i].flags, ALL_UMODES);
     if (cli_snomask(m) && cli_snomask(m) != before[i].mask)
       send_reply(m, RPL_SNOMASK, cli_snomask(m), cli_snomask(m));
   }
-  if (source_before && source != told && MyConnect(source)
+  if (source_before && source != told && source != untold && MyConnect(source)
       && !IsBouncerHold(source) && !IsDead(source))
     send_umode(source, source, (struct Flags *)source_before, ALL_UMODES);
 }
@@ -12062,6 +13385,45 @@ void bounce_sync_session_snomask(struct Client *source)
   }
 }
 
+/** Send the session's server notice mask to its members on other servers
+ * AGAIN, under a newer stamp: @a member's /OPER has just been announced.
+ *
+ * A server gives a member the mask it is sent only as far as that member
+ * may hold it then: a non-oper gets none of the oper bits (none at all
+ * under HIS_SNOTICES_OPER_ONLY), and that cut-down value is what the
+ * server keeps as the session's.  The session sync sends the mask (BX K)
+ * as part of the /OPER, and an /OPER on a device is announced to the
+ * network only after the sync, under the primary's numeric: a member on
+ * another server was sent the mask while it was still no oper there, and
+ * nothing sent it again.  It ended an oper without the oper notices.
+ *
+ * The receiver takes the later stamp and, where its member is an oper by
+ * now, gives it the mask and tells it (+s, 008).  Where it is not (a local
+ * grant; a server that only passes the device's line on and has not heard
+ * the primary's server yet) the result is the first line's again. */
+void bounce_session_snomask_again(struct Client *member)
+{
+  struct BouncerSession *sess;
+  struct Client *m;
+  int i;
+
+  if (!member || !IsUser(member))
+    return;
+  sess = bounce_get_session(member);
+  if (!sess || !sess->hs_snomask_known)
+    return;
+  bounce_stamp_snomask(sess);
+  bounce_mark_dirty(member);
+  for (i = -1; i < sess->hs_alias_count; i++) {
+    m = (i < 0) ? sess->hs_client : findNUser(sess->hs_aliases[i].ba_numeric);
+    if (!m || !IsUser(m) || MyConnect(m))
+      continue;
+    if (i >= 0 && !IsBouncerAlias(m))
+      continue;
+    bounce_send_member_snomask(m, sess);
+  }
+}
+
 /* ---------------------------------------------------------------- */
 /* Cross-server transfer (BT token)                                  */
 /* ---------------------------------------------------------------- */
@@ -12077,6 +13439,7 @@ void bounce_sync_session_snomask(struct Client *source)
  *   BX P <old> <new> <sessid> <nick>                       -- Promote/transfer
  *   BX N <primary> <new_nick> <ts>                         -- Nick sync
  *   BX U <alias> <field>=<value>                           -- Identity update
+ *   BX W <device> <nick> <ts>                              -- Nick request
  */
 
 /* Forward declarations for BX subcommand handlers */
@@ -12089,6 +13452,7 @@ static int bounce_alias_echo(struct Client *cptr, struct Client *sptr, int parc,
 static int bounce_alias_multiline_echo(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 static int bounce_alias_visibility(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
+static int bounce_nick_request(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 /* BX R / BX F / BX J retired in Phase 5 (cluster-B coordination protocol
  * removed per redesign D.3 — deterministic convergence supersedes it).
  * Receivers drop silently; we no longer emit them. */
@@ -12111,6 +13475,39 @@ static void s2s_bxm_cleanup_alias(struct Client *alias);
  * because BX K / BX U handlers — which appear earlier in the file
  * than the pending-BX implementation block — read it. */
 static int bx_drain_in_progress = 0;
+
+/* The tag region a deferred BX line kept from its own arrival (#229),
+ * armed by drain_pending_bx_for_alias() for that line's replay only: a
+ * replay runs while another line (the BX C) is being handled, so the
+ * link's stash is that line's.  Read through bx_line_event(). */
+static struct {
+  int armed;                         /**< the deferred line had a region */
+  char msgid[S2S_MSGID_BUFSIZE];     /**< its msgid */
+  uint64_t time_ms;                  /**< its time */
+  const char *client_tags;           /**< its ,C tags, or NULL */
+} bx_replay_region;
+
+/** The event (time, client-only tags) a session echo line delivers:
+ * the line's own tag region when it is this line's -- the link's stash
+ * while this line is handled, or the copy a deferred line kept for its
+ * replay -- and names the line's msgid parameter; otherwise the time the
+ * msgid carries and no tags (bounce_bx_event_pick(), #229). */
+static void bx_line_event(struct Client *cptr, const char *line_msgid,
+                          struct bounce_bx_event *ev)
+{
+  uint64_t decoded = 0;
+
+  if (line_msgid && strcmp(line_msgid, "*") != 0)
+    decoded = msgid_decode_time_ms(line_msgid);
+  if (bx_drain_in_progress)
+    bounce_bx_event_pick(bx_replay_region.armed, bx_replay_region.msgid,
+                         bx_replay_region.time_ms, bx_replay_region.client_tags,
+                         line_msgid, decoded, ev);
+  else
+    bounce_bx_event_pick(sendcmdto_stash_is_current(cptr),
+                         cli_s2s_msgid(cptr), cli_s2s_time_ms(cptr),
+                         cli_s2s_client_tags(cptr), line_msgid, decoded, ev);
+}
 
 int bounce_handle_bt(struct Client *cptr, struct Client *sptr,
                      int parc, char *parv[])
@@ -12146,6 +13543,8 @@ int bounce_handle_bt(struct Client *cptr, struct Client *sptr,
     return bounce_alias_snomask(cptr, sptr, parc, parv);
   case 'V':
     return bounce_alias_visibility(cptr, sptr, parc, parv);
+  case 'W':
+    return bounce_nick_request(cptr, sptr, parc, parv);
   case 'R': /* retired Phase 5 — silent drop */
   case 'J': /* retired Phase 5 — silent drop */
   case 'F': /* retired Phase 5 — silent drop */
@@ -12160,13 +13559,15 @@ int bounce_handle_bt(struct Client *cptr, struct Client *sptr,
 }
 
 /** Resolve a wire numeric to a user ONLY if it is a syntactically
- * valid 5-char P10 user numeric.  findNUser()'s non-5-char else-branch
- * mis-resolves short/malformed numerics to an arbitrary client_list
- * slot, so every BX handler that mutates/converts/exits the resolved
- * Client must gate on exact length first (F-BW2). */
+ * valid 5-char P10 user numeric (bounce_bx_numeric_ok()).  findNUser()
+ * resolves a 3-character numeric as a one-character server and a
+ * two-character client, and reads a character outside the numnick
+ * alphabet as 'A' ("AB_AA" is ABAAA), so every BX handler that
+ * mutates/converts/exits the resolved Client must gate on the whole
+ * numeric first (F-BW2). */
 static struct Client *bx_find_user_strict(const char *numeric)
 {
-  if (!numeric || strlen(numeric) != 5)
+  if (!bounce_bx_numeric_ok(numeric))
     return NULL;
   return findNUser(numeric);
 }
@@ -12190,6 +13591,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
 {
   struct Client *old_client;
   struct Client *new_client;
+  int face_ours = 0;   /* the line names our record's own primary as new */
   const char *old_numeric;
   const char *new_numeric;
   const char *sessid;
@@ -12232,7 +13634,8 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
     /* The device's server's side of a promote that crossed its device's
      * exit (user, 2026-10-27: clean up and accept the loss). */
     switch (bounce_bxp_unknown_action(old_client != NULL, new_client != NULL,
-                                      os != NULL, strlen(new_numeric) == 5,
+                                      os != NULL,
+                                      bounce_bx_numeric_ok(new_numeric),
                                       cs != NULL)) {
     case BOUNCE_BXP_HOLD_OLD:
       /* The new face already left here: its own exit (BX X) crossed this
@@ -12289,15 +13692,16 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       break;
     case BOUNCE_BXP_FORWARD:
       /* Never passed on with a numeric that is not a full YYXXX: a stock
-       * server reads a shorter one as a server and a client and may
-       * renumber an unrelated user (an older fork peer's oper RESUME sent
+       * server reads a shorter one as a server and a client, and a
+       * character outside the numnick alphabet as 'A', and may renumber
+       * an unrelated user (an older fork peer's oper RESUME sent
        * three-character ones).  Dropped here (W3 final fix wave, lens-1
        * M2; receiver-only). */
       if (!bounce_bxp_forwardable(old_numeric, new_numeric)) {
         log_write(LS_USER, L_INFO, 0, "BX P: %s names %s as the new face of "
-                  "%s (%s, session %s): not five-character numerics; dropped, "
-                  "not forwarded", cli_name(sptr), new_numeric, old_numeric,
-                  nick, sessid);
+                  "%s (%s, session %s): not well-formed five-character "
+                  "numerics; dropped, not forwarded", cli_name(sptr),
+                  new_numeric, old_numeric, nick, sessid);
         return 0;
       }
       if (!new_client)
@@ -12349,7 +13753,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
         if (!IsSSL(new_client) && !IsChannelService(new_client))
           member->channel->nonsslusers++;
         if (IsAccount(new_client))
-          member->channel->authusers++;
+          channel_authusers_add(member->channel, 1);   /* window: R43 */
         ++(cli_user(new_client))->joined;
       }
     }
@@ -12365,7 +13769,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       bounce_count_converted(new_client, &was, cli_user(new_client)->server,
                              "BX P");
     }
-    cli_user(new_client)->alias_primary = NULL;
+    alias_set_primary(new_client, NULL);   /* a primary now */
     /* C1: Add promoted alias to nick hash (aliases aren't in nick hash) */
     hAddClient(new_client);
     /* Reconcile opers/inv counting: ClearBouncerAlias made new_client an eligible
@@ -12436,6 +13840,9 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
      * (a session ending exits each roster entry it finds, and would exit a
      * primary twice).  Before the record is decided: a yield below exits a
      * client, and nothing after it reads the roster for this one. */
+    /* A merge decision pending on a link goes first, with the membership
+     * before this promote (fix round 5): the install recomputes nothing. */
+    away_merge_promote(bsess);
     session_roster_drop_account(new_client, bsess);
     /* A record whose primary slot holds our own client is ours to decide,
      * as at BS A and BS D (bounce_bxp_session_action): a BX P naming that
@@ -12458,6 +13865,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       case BOUNCE_BXP_APPLY:
         break;
       case BOUNCE_BXP_KEEP:
+        face_ours = slot == new_client;
         if (slot == new_client)
           log_write(LS_USER, L_INFO, 0,
                     "BX P: %s names our %s %s as the new face of %s's session "
@@ -12514,12 +13922,23 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
        * primary and is left alone).  Our view only: every server applies
        * this BX P itself. */
       bounce_repoint_aliases(NULL, new_client, bsess, BOUNCE_REPOINT_ONLY);
+      /* The new primary is ours: the record is ours to write, stamped for
+       * an unclean exit at the next persist tick (bounce_record_stamp()). */
+      if (MyConnect(new_client))
+        bounce_session_mark_dirty(bsess);
     } else if (bsess) {
       /* Refused: the promoted client left the record's roster above and
        * is no member of it. */
       bounce_recompute_session_away(bsess);
     }
   }
+
+  /* The new face shows what the old one showed (I-1): every server that
+   * runs this line renumbers the face in place, as a legacy link does, and
+   * keeps its away -- no line, no aggregation.  Not over our own primary,
+   * whose away is ours to decide. */
+  if (!face_ours)
+    face_keeps_shown_away(NULL, old_client, new_client);
 
   /* C3: Remove old_client from channels silently, then exit with
    * FLAG_BOUNCER_INTERNAL_DESTROY to suppress S2S QUIT propagation —
@@ -12628,6 +14047,15 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
      * flags, and no count decrements have run yet. */
     return -1;
   }
+
+  /* labeled-response: a labeled registration line is answered as on the
+   * fresh path (register_user()): one labeled batch over everything sent
+   * from here -- the IPcheck notice, the +Z notices, the welcome burst --
+   * ended before the catch-up replay (Step 10).  Opened here, after the
+   * one step that can fail: a failure return sends nothing, and
+   * register_user() exits the client with no batch open.  A failure
+   * return added below must end it (batch_end_line()) before returning. */
+  labeled_batch_start(sptr);
 
   /* --- Step 0: Complete IPcheck connect ---
    * The alias keeps its own real socket IP (not overwritten from primary),
@@ -12819,10 +14247,17 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
                              alias_profile,
                              chanlist_buf);
     }
+    /* Right behind the BX C: the device's own away state (a
+     * pre-registration AWAY, draft/pre-away) with its event's msgid and
+     * time, which registration's pre-away block never reports for this
+     * path (W3 Task 16, defect (b); #4).  The server of the primary
+     * decides the session from it. */
+    own_away_send(sptr, NULL);
   } /* end YYXXX numeric scope */
 
   /* --- Step 9: Send welcome sequence to the alias client ---
-   * The client expects 001-005 + MOTD on connect. */
+   * The client expects 001-005 + MOTD on connect (inside the
+   * registration line's labeled batch, opened before Step 0). */
   send_reply(sptr, RPL_WELCOME,
              feature_str(FEAT_NETWORK),
              feature_str(FEAT_PROVIDER) ? " via " : "",
@@ -12854,42 +14289,42 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   if (CapActive(sptr, CAP_DRAFT_PERSISTENCE) && IsAccount(sptr))
     persistence_send_status(sptr);
 
+  /* IRCv3 draft/metadata-2: mirror of the normal path's self-metadata
+   * batch, before the MOTD end.  Aliases inherit the primary's
+   * account-scoped metadata at attach time, so the new local socket
+   * learns its keys without an explicit METADATA SUB round-trip.  The
+   * device is known to the network (BX C above): what it wrote before
+   * registration is merged into the account as the device's SET. */
+  metadata_burst_self_to_client(sptr, MD_REG_ATTACH);
+
   motd_signon(sptr);
 
-  /* Post-registration fakelag credit: modern clients burst init
-   * commands (MONITOR, METADATA SUB, WHO, MODE...) right after 001;
-   * the default ~10s cli_since headroom covers only ~5 of them.
-   * A credit the first charges absorb (fakelag_charge()) -- every
-   * command is still CHARGED (credit, not exemption), the one-shot
-   * grace just raises the initial burst budget; recvq byte caps still
-   * bound the wire.  Not a clock set below now: read_packet() floors
-   * the clock to the last read time and would erase that.
-   * Authenticated clients only: an anonymous connection (the
-   * drive-by/WS-flood surface) keeps the classic ~5-command burst. */
-  {
-    int grace = feature_int(FEAT_POSTREG_GRACE);
-    if (grace > 0 && IsAccount(sptr))
-      cli_lagcredit(sptr) = grace;
-  }
-
-  /* IRCv3 draft/metadata-2: mirror normal-path self-burst.  Aliases
-   * inherit the primary's account-scoped metadata at attach time, so
-   * the new local socket should learn its keys without an explicit
-   * METADATA SUB round-trip. */
-  metadata_burst_self_to_client(sptr);
+  /* Post-registration fake-lag credit, and the shared-pool allowance:
+   * see fakelag_grant(). */
+  fakelag_grant(sptr);
 
   /* Step 3 copied the primary's user modes, privileges and snomask onto
    * the alias; tell its client what it is attached as, the way
    * register_user() does for a fresh connection. */
   send_umode_signon(sptr);
 
-  /* Informational NOTE */
-  sendrawto_one(sptr,
-    ":%s NOTE BOUNCER ALIAS_ATTACHED :Attached to session %s as alias on %s",
-    cli_name(&me), session->hs_sessid, cli_name(&me));
+  /* Informational NOTE (inside the registration line's labeled batch,
+   * when one is open) */
+  if (cli_batch_id(sptr)[0])
+    sendrawto_one(sptr,
+      "@batch=%s :%s NOTE BOUNCER ALIAS_ATTACHED :Attached to session %s as alias on %s",
+      cli_batch_id(sptr), cli_name(&me), session->hs_sessid, cli_name(&me));
+  else
+    sendrawto_one(sptr,
+      ":%s NOTE BOUNCER ALIAS_ATTACHED :Attached to session %s as alias on %s",
+      cli_name(&me), session->hs_sessid, cli_name(&me));
 
   /* --- Step 10: Send channel state (JOINs, TOPICs, NAMES) --- */
   bounce_send_channel_state(sptr);
+
+  /* The registration line's answer ends here (the replay is not part of
+   * it, and a page that pauses would outlive the batch). */
+  labeled_batch_end(sptr);
 
   /* Auto-replay missed messages for legacy clients.
    * Clients with draft/chathistory do their own replay via CHATHISTORY command.
@@ -12933,10 +14368,12 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
             cli_name(sptr), user->username, user->realhost,
             session->hs_sessid, cli_name(&me), cli_sock_ip(sptr));
 
-  /* New session connection — re-aggregate effective away. A present
-   * alias attaching to an away primary should flip the session to
-   * present (and broadcast away-notify) even though no /away was typed. */
-  bounce_recompute_session_away(session);
+  /* New session connection -- re-aggregate the session's away where we
+   * hold its primary (a device of another server's primary was reported
+   * above, and that server decides).  A present device attaching to an
+   * away session makes it present though no /away was typed; its own
+   * pre-registration text shows if it is the newest event. */
+  session_away_decide(session, NULL);
 
   /* Publish initial cap state to the network so other servers can
    * decide BX M vs BX E for this alias without waiting for a
@@ -13075,8 +14512,6 @@ static void session_roster_add(struct BouncerSession *session,
     ba->ba_last_active = CurrentTime;
     ba->ba_caps = 0;
     ba->ba_caps_known = 0;
-    ba->ba_away = 0;
-    ba->ba_away_known = 0;
     /* M4b: record the alias's active draft/persistence profile,
      * received as the positional field after modes.  Old peers
      * don't send this; default to empty (= "default" at the
@@ -13155,8 +14590,8 @@ static void bxc_apply_channel_list(struct Client *alias, struct Client *primary,
           if (chptr->nonsslusers > 0)
             --chptr->nonsslusers;
         }
-        if (IsAccount(alias) && chptr->authusers > 0)
-          --chptr->authusers;
+        if (IsAccount(alias))
+          channel_authusers_add(chptr, -1);   /* re-decides the window (R43) */
       }
       continue;
     }
@@ -13392,7 +14827,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
                 cli_alias_primary(alias) ? cli_name(cli_alias_primary(alias)) : "none",
                 primary_numeric, cli_name(primary),
                 target ? target->hs_sessid : "no record of ours");
-      cli_user(alias)->alias_primary = primary;
+      cli_user(alias)->alias_primary = primary;   /* alias-primary-write: allowed (BX C, another server's alias) */
       /* Not ours (it is behind the line's link): no socket to tell of the
        * nick, and an alias is in no nick hash. */
       if (0 != ircd_strcmp(cli_name(alias), cli_name(primary)))
@@ -13531,7 +14966,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
       ircd_strncpy(user->account, account, ACCOUNTLEN + 1);
       user->acc_create = cli_user(primary)->acc_create;
       ircd_strncpy(user->kc_id, cli_user(primary)->kc_id, sizeof(user->kc_id));
-      user->alias_primary = primary;
+      user->alias_primary = primary;   /* alias-primary-write: allowed (BX C, another server's alias) */
       memcpy(&cli_ip(alias), &cli_ip(primary), sizeof(cli_ip(alias)));
       ircd_strncpy(user->cloakip, cli_user(primary)->cloakip, HOSTLEN + 1);
       ircd_strncpy(user->cloakhost, cli_user(primary)->cloakhost, HOSTLEN + 1);
@@ -13575,7 +15010,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   user->acc_create = cli_user(primary)->acc_create;
   ircd_strncpy(user->kc_id, cli_user(primary)->kc_id, sizeof(user->kc_id));
   user->server = alias_server;
-  user->alias_primary = primary;
+  user->alias_primary = primary;   /* alias-primary-write: allowed (BX C, another server's alias) */
 
   /* Copy IP and cloaked/fake host from primary */
   memcpy(&cli_ip(alias), &cli_ip(primary), sizeof(cli_ip(alias)));
@@ -13620,6 +15055,10 @@ track_alias:
    * primary on this server hasn't received the mode change yet. */
   if (alias_modes && *alias_modes)
     user_apply_umode_str(alias, alias_modes);
+
+  /* ... and the primary's privileges, on this copy too: the device may be
+   * the session's primary one day (bounce_copy_privs()). */
+  bounce_copy_privs(primary, alias);
 
   /* Track the alias in its session's record (a re-filed alias has its
    * record chosen above), once. */
@@ -13739,6 +15178,19 @@ track_alias:
     if (known && mask)
       bounce_send_member_snomask(alias, session);
   }
+
+  /* The primary is ours: we decide the session's away with the device in
+   * it (W3 Task 16, (c)) -- when we know the device's own state: a device
+   * re-filed or a face converted in place, whose server reported it
+   * before.  A new device's own state comes right behind its BX C (BX U
+   * aw=), and that line decides: deciding now, on a device we know
+   * nothing of, would count it as looking and show an away user present
+   * for one line when it attached away or with AWAY *.  Its event keeps
+   * the time it had, so after a relink the text shown changes only for a
+   * newer event (fix round 2). */
+  if (session && MyConnect(primary) && cli_user(alias)
+      && cli_user(alias)->own_away_known)
+    session_away_decide(session, NULL);
 
   Debug((DEBUG_INFO, "BX C: created alias %s for primary %s (%s)",
          alias_numeric, primary_numeric, cli_name(primary)));
@@ -14110,6 +15562,206 @@ forward:
 }
 
 /* ---------------------------------------------------------------- */
+/* BX W: a device's nick request, to the one writer                  */
+/* ---------------------------------------------------------------- */
+
+/** How long a returned request (BX W ... R) may take to come back to the
+ * device that made it and still be applied. */
+#define NICK_ASK_RETURN_WINDOW 60
+
+/** Seconds between two reports of BX W violations from one link. */
+#define NICK_REQUEST_ALARM_GAP 60
+
+/** Whether a BX W line is well formed: a five-character device numeric,
+ * a nick that is a valid nick here as it stands (no space, not cut), a TS
+ * of digits only, and nothing after it but an optional "R".  Checked
+ * before the line is judged or forwarded, so a line that would split
+ * differently at the next hop never travels. */
+static int nick_request_well_formed(int parc, char *parv[])
+{
+  char nick[NICKLEN + 2];
+  const char *p;
+
+  if (parc > 6 || (parc == 6 && strcmp(parv[5], "R")))
+    return 0;
+  if (strlen(parv[2]) != 5 || strchr(parv[2], ' '))
+    return 0;
+  if (!*parv[3] || strlen(parv[3]) > NICKLEN || strchr(parv[3], ' '))
+    return 0;
+  ircd_strncpy(nick, parv[3], sizeof(nick));
+  if (!do_nick_name(nick) || strcmp(nick, parv[3]))
+    return 0;
+  if (!*parv[4])
+    return 0;
+  for (p = parv[4]; *p; p++)
+    if (!IsDigit(*p))
+      return 0;
+  return 1;
+}
+
+/** Report a BX W violation by the server behind @a link: always to the
+ * log, to opers (DESYNCH) at most once a minute per link, with the count
+ * of those left unreported since. */
+static void nick_request_violation(struct Client *link, const char *what)
+{
+  struct Server *sv = cli_serv(link);
+
+  log_write(LS_USER, L_WARNING, 0, "Bouncer: %s (via %s)", what,
+            cli_name(link));
+  if (!sv)
+    return;
+  if (sv->nickreq_alarm && CurrentTime - sv->nickreq_alarm < NICK_REQUEST_ALARM_GAP) {
+    sv->nickreq_quiet++;
+    return;
+  }
+  if (sv->nickreq_quiet)
+    protocol_violation(link, "%s (and %u more BX W violation%s from this "
+                       "link since the last report)", what, sv->nickreq_quiet,
+                       sv->nickreq_quiet == 1 ? "" : "s");
+  else
+    protocol_violation(link, "%s", what);
+  sv->nickreq_alarm = CurrentTime;
+  sv->nickreq_quiet = 0;
+}
+
+/** Handle BX W (a bouncer device's nick request).
+ *
+ * Wire format: <device's server> BX W <device YYXXX> <nick> <ts>
+ *              <returning server> BX W <device YYXXX> <nick> <ts> R
+ *
+ * The primary's server is the one writer of its session user's nick.  A
+ * device's server sends the request toward the primary only when every
+ * server on the way announced SERVER flag N (nick_writer_route()), and
+ * renames nothing itself.  What a linked server can cause with it: a
+ * rename of a session primary of ours, asked for by one of that
+ * session's own devices on the sending server (its own numeric, behind
+ * the link the line came over), judged by every rule a NICK of that
+ * primary meets here (bans, its NICKDELAY, a nick held, juped or invalid
+ * here: refused, never a KILL); or, marked R, the return of a request one
+ * of OUR devices made itself (its nick and TS, kept on its own
+ * Connection, recent) after that device was promoted -- applied as its
+ * own NICK.  It cannot rename any other client: a request naming a client
+ * of ours, a device of another server or one behind another link, or a
+ * return we never asked for, is a protocol violation, dropped and
+ * reported to opers (nick_request_action()).
+ */
+static int bounce_nick_request(struct Client *cptr, struct Client *sptr,
+                               int parc, char *parv[])
+{
+  struct nick_request_facts f;
+  struct Client *dev, *primary = NULL;
+  struct BouncerSession *s;
+
+  /* Cut short: an older fork server forwards an unknown BX subcommand
+   * as its letter alone.  Nothing to judge, nothing to alarm. */
+  if (parc < 5) {
+    log_write(LS_USER, L_INFO, 0, "Bouncer: BX W with %d parameter(s) from "
+              "%s dropped", parc - 2, cli_name(sptr));
+    return 0;
+  }
+  if (!nick_request_well_formed(parc, parv)) {
+    char what[BUFSIZE];
+    ircd_snprintf(0, what, sizeof(what), "malformed BX W from %s (%s %s %s%s%s)",
+                  cli_name(sptr), parv[2], parv[3], parv[4],
+                  parc > 5 ? " " : "", parc > 5 ? parv[5] : "");
+    nick_request_violation(cptr, what);
+    return 0;
+  }
+
+  memset(&f, 0, sizeof(f));
+  dev = bx_find_user_strict(parv[2]);
+  if (dev && (!IsUser(dev) || !cli_user(dev)))
+    dev = NULL;
+  f.found = (dev != NULL);
+  f.is_return = (parc > 5 && 0 == strcmp(parv[5], "R"));
+  if (dev) {
+    f.device_ours = MyUser(dev);
+    f.is_alias = IsBouncerAlias(dev) && cli_alias_primary(dev);
+    if (f.is_alias) {
+      primary = cli_alias_primary(dev);
+      f.primary_ours = MyUser(primary);
+      f.primary_dir_is_link = (cli_from(primary) == cptr);
+    }
+    f.device_dir_is_link = (cli_from(dev) == cptr);
+    f.source_is_device_server = IsServer(sptr) && cli_user(dev)->server == sptr;
+    if (f.device_ours) {
+      s = bounce_get_session(dev);
+      f.session_primary_ours = (s && s->hs_client == dev);
+      f.return_link_ok = (0 == strcmp(cli_nickask_link(dev), cli_yxx(cptr)));
+      f.asked_here = cli_nickask_ts(dev)
+                     && cli_nickask_ts(dev) == (time_t)strtoul(parv[4], NULL, 10)
+                     && 0 == strcmp(cli_nickask(dev), parv[3])
+                     && TStime() - cli_nickask_ts(dev) <= NICK_ASK_RETURN_WINDOW;
+    }
+  }
+
+  switch (nick_request_action(&f)) {
+  case NICK_REQUEST_WRITE_DEVICE:
+    return nick_device_request(cptr, primary, dev, parv[3], parv[4], 1);
+  case NICK_REQUEST_WRITE_OWN: {
+    /* Our own device's request, back after it was promoted here: its own
+     * NICK, with every check a local NICK gets. */
+    char *own[3];
+    char asked[NICKLEN + 1];
+    /* The nick this device asked for, as it asked: never the returning
+     * peer's text (exact match above; a peer cannot change the case). */
+    ircd_strncpy(asked, cli_nickask(dev), sizeof(asked));
+    time_t next;
+    int rc;
+    cli_nickask_ts(dev) = 0;
+    own[0] = cli_name(dev);
+    own[1] = asked;
+    own[2] = NULL;
+    /* NICKDELAY was charged on this device's own Connection when it asked
+     * (nick_device_ask()); applying the request does not charge it again.
+     * Its budget comes out exactly as the asking left it: no rename is
+     * ever free, none is paid twice. */
+    next = cli_nextnick(dev);
+    cli_nextnick(dev) = 0;
+    rc = m_nick(dev, dev, 2, own);
+    cli_nextnick(dev) = next;
+    return rc;
+  }
+  case NICK_REQUEST_FORWARD:
+    if (f.is_return)
+      sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, cli_from(dev), "W %s %s %s R",
+                    parv[2], parv[3], parv[4]);
+    else
+      sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, cli_from(primary), "W %s %s %s",
+                    parv[2], parv[3], parv[4]);
+    return 0;
+  case NICK_REQUEST_RETURN:
+    log_write(LS_USER, L_INFO, 0, "Bouncer: BX W for %s (%s) from %s "
+              "returned: the device was promoted on that side", parv[2],
+              parv[3], cli_name(sptr));
+    /* Sourced from us: the sender is on that side, so its own prefix
+     * coming back to it would be a fake direction. */
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, cptr, "W %s %s %s R",
+                  parv[2], parv[3], parv[4]);
+    return 0;
+  case NICK_REQUEST_REJECT: {
+    char what[BUFSIZE];
+    ircd_snprintf(0, what, sizeof(what), "BX W%s from %s for %s (%s) to %s "
+                  "rejected: not a device of the sender's, or not ours to "
+                  "apply", f.is_return ? " R" : "", cli_name(sptr), parv[2],
+                  dev ? cli_name(dev) : "?", parv[3]);
+    nick_request_violation(cptr, what);
+    return 0;
+  }
+  case NICK_REQUEST_DROP:
+  default:
+    log_write(LS_USER, L_INFO, 0, "Bouncer: BX W%s for %s (%s) from %s "
+              "dropped: %s", f.is_return ? " R" : "", parv[2], parv[3],
+              cli_name(sptr),
+              !dev ? "no such device here"
+              : (f.is_return && f.device_ours && !f.is_alias)
+                ? "not its last request, or too late (superseded or delayed)"
+              : "its primary is back the way it came (crossed promote)");
+    return 0;
+  }
+}
+
+/* ---------------------------------------------------------------- */
 /* BX N: Nick sync                                                   */
 /* ---------------------------------------------------------------- */
 
@@ -14154,8 +15806,12 @@ static int bounce_alias_nicksync(struct Client *cptr, struct Client *sptr,
          * overwrite cli_name — same lockstep echo as the local-rename
          * pass in set_nick_name (s_user.c).  Without this, an alias
          * whose remote primary rules over the rename sees no signal of
-         * its own nick change and the client UI drifts. */
-        if (MyConnect(alias))
+         * its own nick change and the client UI drifts.  Only when it is
+         * not already so named: the primary's N comes first on the same
+         * link, and set_nick_name()'s device pass has renamed and told it
+         * then -- a second NICK here was a duplicate (from the new nick
+         * to itself). */
+        if (MyConnect(alias) && strcmp(cli_name(alias), new_nick) != 0)
           sendcmdto_one(alias, CMD_NICK, alias, ":%s", new_nick);
         ircd_strncpy(cli_name(alias), new_nick, NICKLEN + 1);
       }
@@ -14174,9 +15830,12 @@ forward:
 
 /** Handle BX U (Identity Update).
  *
- * Wire format: <server> BX U <alias_numeric> <field>=<value>
+ * Wire format: <server> BX U <alias_numeric> :<field>=<value>
  *
- * Updates an alias's identity fields (host, realname, etc.)
+ * Updates an alias's identity fields (host, realname, etc.)  The value is
+ * the trailing parameter, so parv[3] is all of it (a realname has spaces);
+ * a sender before 1.8 put it in the middle, and only its first word
+ * arrived.  Every relay keeps it trailing.
  */
 static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
                                int parc, char *parv[])
@@ -14199,33 +15858,48 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
    * on its own server).  Applies to aliases AND primaries -- the numeric
    * may name a primary, which the alias guard below would otherwise
    * defer forever waiting for a BX C that never comes. */
-  /* aw=<0|1|2>: a connection's OWN away state (0 present, 1 away,
-   * 2 AWAY *), replicated so the attention rule and the away aggregation
-   * on other servers see the connection, not the session's mirror.
-   * Applies to aliases AND primaries, like la=. */
+  /* aw=<0|1|2>[ <text>]: a connection's OWN away state (0 present,
+   * 1 away, 2 AWAY *) and, for 1, its own text (W3 Task 16; a sender
+   * before it gave the state alone, and an older receiver atoi()s the
+   * state and ignores the rest).  Kept on the connection's own User for
+   * any user numeric -- it follows the client through a promote, a BX P,
+   * a yield or a swap, and arrives in any order with BS A -- so the
+   * server holding its session's primary aggregates the session from it,
+   * and webpush judges attention by it.  The report carries the event it
+   * stands for (its msgid and time; fix round 2), kept with the state, and
+   * that server decides again now: the newest event's text shows, and its
+   * line reuses the event only on its first showing. */
   if (0 == strncmp(field_value, "aw=", 3)) {
     struct Client *who = bx_find_user_strict(alias_numeric);
-    int aw = atoi(field_value + 3);
-    if (who && IsUser(who) && IsAccount(who) && aw >= 0 && aw <= 2) {
-      struct AccountSessions *as = bounce_find_by_account(cli_user(who)->account);
-      struct BouncerSession *sess;
-      int i;
-      for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext) {
-        if (!IsBouncerAlias(who)) {
-          if (sess->hs_client == who) {
-            sess->hs_primary_away = aw;
-            sess->hs_primary_away_known = 1;
-          }
-          continue;
-        }
-        for (i = 0; i < sess->hs_alias_count; i++)
-          if (0 == strcmp(sess->hs_aliases[i].ba_numeric, alias_numeric)) {
-            sess->hs_aliases[i].ba_away = aw;
-            sess->hs_aliases[i].ba_away_known = 1;
-          }
+    struct bounce_away_report r;
+    char ev_msgid[64] = "";
+    uint64_t ev_time = cli_s2s_time_ms(cptr);
+
+    ircd_strncpy(ev_msgid, cli_s2s_msgid(cptr), sizeof(ev_msgid));
+    /* Onward first, with the report's own msgid and time. */
+    if (!is_replay) {
+      if (ev_msgid[0]) {
+        sendcmdto_set_s2s_tags(ev_time, ev_msgid);
+        sendcmdto_want_s2s_tags(1);
       }
+      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
+                               "U %s :%s", parv[2], parv[3]);
     }
-    goto forward;
+    if (who && IsUser(who) && !MyConnect(who)
+        && bounce_away_parse(field_value + 3, BOUNCE_AWAY_FORM_REPORT, AWAYLEN,
+                             &r) != BOUNCE_AWAY_UNKNOWN) {
+      /* With the event it stands for (fix round 2: the newest explicit
+       * event wins): the report's time tag -- a re-report (a burst, a
+       * re-point, a BS A) carries its stored event's -- else now while its
+       * server is live, else none (0) while it bursts. */
+      uint64_t ms = bounce_away_report_ms(ev_time,
+                                          IsServer(sptr) && IsBurstOrBurstAck(sptr),
+                                          history_event_time_ms(NULL));
+
+      member_own_away_set(who, &r, ms, ev_time ? ev_msgid : "");
+      member_away_changed(who);
+    }
+    return 0;
   }
   if (0 == strncmp(field_value, "la=", 3)) {
     struct Client *who = bx_find_user_strict(alias_numeric);
@@ -14315,7 +15989,7 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
       defer_bx_for_alias(alias_numeric, cptr, sptr, parc, parv);
     if (!is_replay)
       sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
-                            "U %s %s", parv[2], parv[3]);
+                            "U %s :%s", parv[2], parv[3]);
     return 0;
   }
 
@@ -14348,7 +16022,7 @@ forward:
    * arrival already broadcast — re-running here would duplicate. */
   if (!is_replay)
     sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
-                          "U %s %s", parv[2], parv[3]);
+                          "U %s :%s", parv[2], parv[3]);
   return 0;
 }
 
@@ -14369,6 +16043,7 @@ static int bounce_alias_echo(struct Client *cptr, struct Client *sptr,
   struct Client *target, *from;
   const char *tok_char, *target_nick, *msgid, *text;
   const char *msg_cmd, *msg_tok;
+  struct bounce_bx_event ev;
 
   if (parc < 8)
     return protocol_violation(sptr, "BX E requires 7 parameters");
@@ -14383,9 +16058,15 @@ static int bounce_alias_echo(struct Client *cptr, struct Client *sptr,
     return 0;
   }
 
-  /* Forward if target is not on this server */
+  /* The message's time and the sender's client-only tags (#229): the
+   * line's own tag region, else the time its msgid carries. */
+  bx_line_event(cptr, parv[6], &ev);
+
+  /* Forward if target is not on this server, keeping the region (a
+   * link that takes S2S tags gets it; any other the bare line). */
   if (!MyConnect(target)) {
-    sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, target,
+    sendcmdto_one_region(sptr, CMD_BOUNCER_TRANSFER, target,
+        ev.time_ms, parv[6], ev.client_tags,
         "E %s %s %s %s %s :%s",
         parv[2], parv[3], parv[4], parv[5], parv[6], parv[7]);
     return 0;
@@ -14416,9 +16097,17 @@ static int bounce_alias_echo(struct Client *cptr, struct Client *sptr,
     msg_tok = TOK_NOTICE;
   }
 
-  /* Deliver the echo to the local client */
-  sendcmdto_one_tags_ext(from, msg_cmd, msg_tok, target, msgid,
+  /* Deliver the echo to the local client as the delivered message, as
+   * the local session echo is (bounce_echo_pm_to_session): the message's
+   * msgid and its one time (the region's, else the msgid's; the clock
+   * only for a line with neither), the sender's client-only tags under
+   * message-tags (decided here, on the device's own server), and never
+   * the device's label or a batch it has open. */
+  if (msgid)
+    sendcmdto_set_client_event(msgid, ev.time_ms);
+  sendcmdto_one_delivery(from, msg_cmd, msg_tok, target, ev.client_tags,
                          "%s :%s", target_nick, text);
+  sendcmdto_set_client_msgid(NULL);
   return 0;
 }
 
@@ -14451,6 +16140,11 @@ struct PendingBxEntry {
   char *parv[MAXPARA + 1];      /**< deep-copied; NULL-terminated */
   time_t buffered_at;
   char subcmd_char;             /**< 'E'/'M'/'K'/'U' for diagnostics */
+  /* The line's own compact tag region, kept for its replay (#229): the
+   * link's stash is another line's by then.  kept_msgid empty = none. */
+  char kept_msgid[S2S_MSGID_BUFSIZE];
+  uint64_t kept_time_ms;
+  char *kept_ctags;             /**< heap copy of ,C, or NULL */
 };
 
 static struct PendingBxEntry *pending_bx[MAXCONNECTIONS];
@@ -14471,6 +16165,8 @@ free_pending_bx_entry(struct PendingBxEntry *entry)
     if (entry->parv[i])
       MyFree(entry->parv[i]);
   }
+  if (entry->kept_ctags)
+    MyFree(entry->kept_ctags);
   MyFree(entry);
 }
 
@@ -14553,6 +16249,15 @@ defer_bx_for_alias(const char *alias_numeric,
   entry->parv[entry->parc] = NULL;
   entry->buffered_at = CurrentTime;
   entry->subcmd_char = (parv[1] && parv[1][0]) ? parv[1][0] : '?';
+  /* Keep the line's own tag region: its replay runs during another
+   * line, whose tags the link's stash then holds (#229). */
+  if (cptr && sendcmdto_stash_is_current(cptr) && cli_s2s_msgid(cptr)[0]) {
+    ircd_strncpy(entry->kept_msgid, cli_s2s_msgid(cptr),
+                 sizeof(entry->kept_msgid));
+    entry->kept_time_ms = cli_s2s_time_ms(cptr);
+    if (cli_s2s_client_tags(cptr)[0])
+      DupString(entry->kept_ctags, cli_s2s_client_tags(cptr));
+  }
 
   pending_bx[oldest_i] = entry;
   Debug((DEBUG_INFO,
@@ -14616,7 +16321,13 @@ drain_pending_bx_for_alias(const char *alias_numeric)
              "BX: replaying deferred subcmd %c for alias %s (buffered_at %lu)",
              entry->subcmd_char, alias_numeric,
              (unsigned long)entry->buffered_at));
+      bx_replay_region.armed = (entry->kept_msgid[0] != '\0');
+      ircd_strncpy(bx_replay_region.msgid, entry->kept_msgid,
+                   sizeof(bx_replay_region.msgid));
+      bx_replay_region.time_ms = entry->kept_time_ms;
+      bx_replay_region.client_tags = entry->kept_ctags;
       bounce_handle_bt(cptr, sptr, entry->parc, entry->parv);
+      memset(&bx_replay_region, 0, sizeof(bx_replay_region));
     } else {
       Debug((DEBUG_INFO,
              "BX: dropping deferred subcmd %c for alias %s "
@@ -14677,7 +16388,12 @@ struct S2SBxmBatch {
   char from_numeric[6];         /**< sender_primary, source for wire :from */
   char target_nick[NICKLEN + 1];/**< original PM target — wire %C */
   char msgid[64];               /**< base msgid, "" if absent */
-  char client_tags[512];        /**< @-prefixed ctags from start opener */
+  char *client_tags;            /**< the sender's client-only tags (heap,
+                                 *   whole: the region's ,C up to 4094
+                                 *   bytes, else the start line's body
+                                 *   parameter), or NULL */
+  uint64_t time_ms;             /**< the batch's time (the region's, else
+                                 *   the msgid's); 0 = unknown */
   int  is_notice;               /**< 1 if NOTICE batch, 0 if PRIVMSG */
   char paste_url[256];          /**< from -end token */
   struct SLink *messages;       /**< SLink<concat-flag-byte + text> */
@@ -14714,7 +16430,8 @@ static struct S2SBxmBatch *
 create_s2s_bxm_batch(struct Client *link, const char *batch_id,
                      const char *alias_num, const char *from_num,
                      const char *target_nick, const char *msgid,
-                     const char *client_tags, int is_notice)
+                     const char *client_tags, uint64_t time_ms,
+                     int is_notice)
 {
   int i;
   struct S2SBxmBatch *b;
@@ -14747,7 +16464,8 @@ create_s2s_bxm_batch(struct Client *link, const char *batch_id,
   if (msgid && strcmp(msgid, "*") != 0)
     ircd_strncpy(b->msgid, msgid, sizeof(b->msgid));
   if (client_tags && *client_tags)
-    ircd_strncpy(b->client_tags, client_tags, sizeof(b->client_tags));
+    DupString(b->client_tags, client_tags);   /* whole, never cut mid-tag */
+  b->time_ms = time_ms;
   b->is_notice = is_notice;
   b->start_time = CurrentTime;
   s2s_bxm_batches[i] = b;
@@ -14804,6 +16522,8 @@ free_s2s_bxm_batch(struct S2SBxmBatch *b)
       MyFree(lp->value.cp);
     free_link(lp);
   }
+  if (b->client_tags)
+    MyFree(b->client_tags);
 
   for (i = 0; i < MAXCONNECTIONS; i++)
     if (s2s_bxm_batches[i] == b) {
@@ -14927,10 +16647,10 @@ deliver_s2s_bxm_batch(struct S2SBxmBatch *b)
    * must NOT run when the sender vanished (from == &me, cli_user NULL).  Gate on
    * IsUser(from); a vanished sender falls through to send_multiline_fallback,
    * which is server-source-safe (renders &me as the source, no cli_user deref). */
-  if (IsUser(from) && CapActive(alias, CAP_DRAFT_MULTILINE) && CapActive(alias, CAP_BATCH)) {
-    char alias_batchid[16];
-    ircd_snprintf(0, alias_batchid, sizeof(alias_batchid), "%s%u",
-                  NumNick(from), con_batch_seq(cli_connect(alias))++);
+  if (IsUser(from) && MultilineInUse(alias)) {
+    char alias_batchid[BATCH_REF_SIZE];
+    batch_ref_make(alias_batchid, sizeof(alias_batchid), cli_yxx(cli_user(from)->server),
+                  cli_yxx(from), con_batch_seq(cli_connect(alias))++);
 
     /* BATCH +id draft/multiline <target_nick> opener.  Per IRCv3
      * multiline spec, the opener uses the user as source so the
@@ -14943,10 +16663,18 @@ deliver_s2s_bxm_batch(struct S2SBxmBatch *b)
     {
       const char *from_host = IsHiddenHost(from) ? cli_user(from)->host
                                                   : cli_user(from)->realhost;
-      if (b->client_tags[0]) {
+      /* The opener carries what the local echo's does (#229): the
+       * batch's one time and msgid, the account and the sender's
+       * client-only tags, each on the device's own caps; not nested in
+       * a batch it has open. */
+      char tagbuf[4608];
+      int taglen = format_batch_open_tags_delivered(tagbuf, sizeof(tagbuf),
+                       alias, from, b->time_ms,
+                       b->msgid[0] ? b->msgid : NULL, b->client_tags);
+      if (taglen) {
         sendrawto_one(alias,
-                      "@%s :%s!%s@%s BATCH +%s draft/multiline %s",
-                      b->client_tags,
+                      "%s:%s!%s@%s BATCH +%s draft/multiline %s",
+                      tagbuf,
                       cli_name(from), cli_user(from)->username, from_host,
                       alias_batchid, b->target_nick);
       } else {
@@ -14980,14 +16708,16 @@ deliver_s2s_bxm_batch(struct S2SBxmBatch *b)
   } else {
     /* Bounded fallback: preview + truncation NOTICE.  route_to=alias,
      * wire_target=resolved target_nick so the truncated lines land in
-     * the alias's correct query window. */
+     * the alias's correct query window.  The lines carry the batch's
+     * time (#229), as the origin's fallback does; the clock only when
+     * the batch has none. */
     send_multiline_fallback(from, alias, wire_target,
                             b->msgid[0] ? b->msgid : NULL,
                             b->messages, b->msg_count,
                             0 /* not channel */, NULL /* chptr */,
                             b->paste_url[0] ? b->paste_url : NULL,
-                            b->client_tags[0] ? b->client_tags : NULL,
-                            b->is_notice);
+                            b->client_tags,
+                            b->is_notice, b->time_ms);
   }
 }
 
@@ -14996,7 +16726,7 @@ deliver_s2s_bxm_batch(struct S2SBxmBatch *b)
  * BX E forward at bounce_alias_echo above. */
 static void
 forward_bxm_line(struct Client *sptr, struct Client *next_hop,
-                 int parc, char *parv[])
+                 const struct bounce_bx_event *ev, int parc, char *parv[])
 {
   /* parv[0] is sender prefix, parv[1] is "M".  Re-emit parv[2..] as
    * the BX M payload.  Length-bounded paste-url end can have an empty
@@ -15014,10 +16744,25 @@ forward_bxm_line(struct Client *sptr, struct Client *next_hop,
                   parv[2], parv[3], parv[4], parv[5], parv[6], parv[7]);
     break;
   case 9:
-    sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, next_hop,
-                  "M %s %s %s %s %s %s :%s",
-                  parv[2], parv[3], parv[4], parv[5], parv[6], parv[7],
-                  parv[8]);
+    /* The start line (+<bid> ... <msgid> :<line>): it keeps its tag
+     * region toward a link that takes one (#229). */
+    sendcmdto_one_region(sptr, CMD_BOUNCER_TRANSFER, next_hop,
+                        ev ? ev->time_ms : 0, parv[7],
+                        ev ? ev->client_tags : NULL,
+                        "M %s %s %s %s %s %s :%s",
+                        parv[2], parv[3], parv[4], parv[5], parv[6], parv[7],
+                        parv[8]);
+    break;
+  case 10:
+    /* The start line with its body "@<ctags>" parameter.  It used to be
+     * dropped here, and with it the whole batch for the device behind
+     * us (its continuation and end lines found no batch). */
+    sendcmdto_one_region(sptr, CMD_BOUNCER_TRANSFER, next_hop,
+                        ev ? ev->time_ms : 0, parv[7],
+                        ev ? ev->client_tags : NULL,
+                        "M %s %s %s %s %s %s %s :%s",
+                        parv[2], parv[3], parv[4], parv[5], parv[6], parv[7],
+                        parv[8], parv[9]);
     break;
   default:
     /* Unexpected param count — drop silently rather than emit a
@@ -15056,6 +16801,7 @@ bounce_alias_multiline_echo(struct Client *cptr, struct Client *sptr,
   char prefix;
   struct Client *alias;
   struct S2SBxmBatch *batch;
+  struct bounce_bx_event ev = { 0, NULL };
 
   if (parc < 5)
     return protocol_violation(sptr, "BX M requires at least 4 parameters");
@@ -15079,9 +16825,14 @@ bounce_alias_multiline_echo(struct Client *cptr, struct Client *sptr,
     return 0;
   }
 
+  /* A start line's event: its own tag region, else its msgid's time
+   * (#229). */
+  if (prefix == '+' && parc >= 9)
+    bx_line_event(cptr, parv[7], &ev);
+
   /* Forward through if alias is on another server. */
   if (!MyConnect(alias)) {
-    forward_bxm_line(sptr, alias, parc, parv);
+    forward_bxm_line(sptr, alias, prefix == '+' ? &ev : NULL, parc, parv);
     return 0;
   }
 
@@ -15116,9 +16867,13 @@ bounce_alias_multiline_echo(struct Client *cptr, struct Client *sptr,
     if ((batch = find_s2s_bxm_batch(cptr, bid)))
       free_s2s_bxm_batch(batch);
 
+    /* The region's client tags (whole) ahead of the body parameter,
+     * which an older sender sends and a newer one sends for older
+     * receivers only (bounce_bxm_start_ctags, #229). */
     batch = create_s2s_bxm_batch(cptr, bid, parv[3], from_num,
-                                 target_nick, msgid_str, client_tags,
-                                 is_notice);
+                                 target_nick, msgid_str,
+                                 bounce_bxm_start_ctags(&ev, client_tags),
+                                 ev.time_ms, is_notice);
     if (!batch)
       return 0;  /* no slot available */
 
@@ -15640,12 +17395,20 @@ void bounce_drain_pending_registrations(void)
  * connected -- to each other member's server, routed toward the member,
  * so every server delivers its own server notices to its own members.
  *
- * Format: BX K <member_numeric YYXXX> <snomask_decimal>
+ * Format: BX K <member_numeric YYXXX> <snomask_decimal> [<stamp> [<origin YY>]]
  *
  * The member may be an alias or the primary.  A live local member gets
  * the mask, +s iff it is non-zero, and is told; a local held ghost's mask
  * went with its socket, so the session keeps it for the revive.  Nothing
  * is synced onward from here: the sender addresses every member itself.
+ *
+ * Changes are ordered by (stamp, origin), the origin being the server that
+ * MADE the change: named on the line, or the line's own source from a
+ * sender on an older build.  The later one is kept.  A line under the
+ * stamp and origin already kept is that same change for another of our
+ * members -- a sender tells each member on its own line, and repeats a
+ * stored change to a newly attached device (the BX C answer) -- and is
+ * applied to it; the record is not written again.
  */
 static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
                                 int parc, char *parv[])
@@ -15654,6 +17417,7 @@ static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
   struct BouncerSession *sess;
   unsigned int snomask;
   time_t ts;
+  const char *origin;
   int is_replay = bx_drain_in_progress;
 
   if (parc < 4)
@@ -15676,8 +17440,9 @@ static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
     if (!is_replay) {
       defer_bx_for_alias(parv[2], cptr, sptr, parc, parv);
       sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
-                               "K %s %s%s%s", parv[2], parv[3],
-                               parc > 4 ? " " : "", parc > 4 ? parv[4] : "");
+                               "K %s %s%s%s%s%s", parv[2], parv[3],
+                               parc > 4 ? " " : "", parc > 4 ? parv[4] : "",
+                               parc > 5 ? " " : "", parc > 5 ? parv[5] : "");
     }
     return 0;
   }
@@ -15687,9 +17452,10 @@ static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
      * where it came from: a relay that broadcasts (an older server) would
      * otherwise bounce it between us. */
     if (!is_replay && cli_from(target) != cptr)
-      sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, target, "K %s %s%s%s",
+      sendcmdto_one(sptr, CMD_BOUNCER_TRANSFER, target, "K %s %s%s%s%s%s",
                     parv[2], parv[3],
-                    parc > 4 ? " " : "", parc > 4 ? parv[4] : "");
+                    parc > 4 ? " " : "", parc > 4 ? parv[4] : "",
+                    parc > 5 ? " " : "", parc > 5 ? parv[5] : "");
     return 0;
   }
 
@@ -15699,7 +17465,23 @@ static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
 
   snomask = (unsigned int)strtoul(parv[3], NULL, 10);
   ts = (parc > 4) ? (time_t)strtoul(parv[4], NULL, 10) : 0;
-  if (!bounce_snomask_later(sess, ts, cli_yxx(sptr))) {
+  /* The server that made the change: named on the line, or (a sender on
+   * an older build) the line's own. */
+  origin = (parc > 5 && parv[5][0] && strlen(parv[5]) <= 2) ? parv[5]
+                                                             : cli_yxx(sptr);
+  if (ts == sess->hs_snomask_ts
+      && 0 == strcmp(origin, sess->hs_snomask_origin)) {
+    /* The change we already took, addressed to another of our members: a
+     * sender tells each member of the session on its own line, all under
+     * one stamp.  Dropped as "not later", every member here but the first
+     * kept what it had -- a second connection never got the mask at all.
+     * The session's record is the first line's; this member takes the
+     * mask as that one did. */
+    if (!IsBouncerHold(target))
+      bounce_put_member_snomask(target, snomask, 1);
+    return 0;
+  }
+  if (!bounce_snomask_later(sess, ts, origin)) {
     /* An older change crossing a newer one: whoever made the newer one
      * has sent it everywhere, this one included. */
     Debug((DEBUG_INFO, "BX K: %s %u stamp %Tu from %s is older than %Tu",
@@ -15707,15 +17489,14 @@ static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr,
     return 0;
   }
   sess->hs_snomask_ts = ts;
-  ircd_strncpy(sess->hs_snomask_origin, cli_yxx(sptr),
+  ircd_strncpy(sess->hs_snomask_origin, origin,
                sizeof(sess->hs_snomask_origin));
 
   if (IsBouncerHold(target)) {
     /* Its mask went with its socket: the revive applies the session's. */
     sess->hs_snomask = snomask;
     sess->hs_snomask_known = 1;
-    sess->hs_dirty = 1;
-    bounce_start_dirty_persist_timer();
+    bounce_session_mark_dirty(sess);
   } else {
     bounce_put_member_snomask(target, snomask, 1);
     sess->hs_snomask = HasFlag(target, FLAG_SERVNOTICE) ? cli_snomask(target) : 0;
@@ -16063,29 +17844,61 @@ void ephemeral_purge_session(struct Client *cli)
   chathistory_ephemeral_purge(cli);
 }
 
-/** Record per-connection activity for bouncer-aware tiebreaking.
- *
- * Per redesign B.1: D.2's primary-identity tiebreaker operates on
- * per-connection granularity (oldest cli_firsttime → highest
- * last_active → lex on numeric).  This requires tracking last_active
- * per connection — primary's value lives on session->hs_last_active,
- * each alias's on its hs_aliases[i].ba_last_active entry.
- *
- * Called from the general idle-update chokepoints so every non-trivial
- * activity from a bouncer connection bumps the right slot.
- */
-void bounce_note_away_state(struct Client *who, int state)
+/** Report @a who's own away state, a connection of ours: `BX U <YYXXX>
+ * :aw=<0|1|2>[ <text>]` (W3 Task 16: the text of an away with one; an
+ * older receiver atoi()s the state and ignores it), to @a link, or to
+ * every IRCv3-aware link when @a link is NULL, always with the event that
+ * set it -- its msgid and time, stored on the Connection with the state
+ * (fix round 2): a re-report (the burst, a BS A, a re-point, the attach
+ * right behind BX C) carries the event it stands for, so the server
+ * deciding the session orders it by when it happened, not by when it
+ * arrived.  The server of the session's primary aggregates from it, and
+ * webpush judges attention by it. */
+static void own_away_send(struct Client *who, struct Client *link)
 {
-  char full_numeric[16];
+  struct Connection *con;
+  char full[6];
+  int state;
+
+  if (!who || !MyConnect(who) || !IsUser(who) || !cli_user(who)
+      || !cli_user(who)->server || !(con = cli_connect(who)))
+    return;
+  state = con_pre_away(con);
+  if (state > BOUNCE_AWAY_STAR)
+    return;
+  ircd_snprintf(0, full, sizeof(full), "%s%s",
+                cli_yxx(cli_user(who)->server), cli_yxx(who));
+  if (con_pre_away_msgid(con)[0] && con_pre_away_ms(con))
+    sendcmdto_set_s2s_tags(con_pre_away_ms(con), con_pre_away_msgid(con));
+  if (link) {
+    /* sendcmdto_one() takes the armed msgid and time, and clears them. */
+    if (state == BOUNCE_AWAY_AWAY && con_pre_away_msg(con)[0])
+      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s :aw=1 %s", full,
+                    con_pre_away_msg(con));
+    else
+      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s :aw=%d", full,
+                    state);
+    return;
+  }
+  if (con_pre_away_msgid(con)[0] && con_pre_away_ms(con))
+    sendcmdto_want_s2s_tags(1);
+  if (state == BOUNCE_AWAY_AWAY && con_pre_away_msg(con)[0])
+    sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL, "U %s :aw=1 %s",
+                             full, con_pre_away_msg(con));
+  else
+    sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL, "U %s :aw=%d",
+                             full, state);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_note_away_state(struct Client *who)
+{
   if (!who || !MyConnect(who) || !IsUser(who) || !IsAccount(who)
       || !cli_user(who) || !cli_user(who)->server)
     return;
   if (!bounce_has_sessions(cli_user(who)->account))
     return;
-  ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
-                cli_yxx(cli_user(who)->server), cli_yxx(who));
-  sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s aw=%d", full_numeric, state);
+  own_away_send(who, NULL);
 }
 
 int bounce_activity_quiet(const char *account)
@@ -16097,6 +17910,17 @@ int bounce_activity_quiet(const char *account)
   return quiet < 1 ? 1 : (int)quiet;
 }
 
+/** Record per-connection activity for bouncer-aware tiebreaking.
+ *
+ * Per redesign B.1: D.2's primary-identity tiebreaker operates on
+ * per-connection granularity (oldest cli_firsttime → highest
+ * last_active → lex on numeric).  This requires tracking last_active
+ * per connection — primary's value lives on session->hs_last_active,
+ * each alias's on its hs_aliases[i].ba_last_active entry.
+ *
+ * Called from the general idle-update chokepoints so every non-trivial
+ * activity from a bouncer connection bumps the right slot.
+ */
 void bounce_record_activity(struct Client *from)
 {
   struct AccountSessions *as;
@@ -16131,7 +17955,7 @@ void bounce_record_activity(struct Client *from)
                  >= bounce_activity_quiet(cli_user(from)->account)) {
             sess->hs_aliases[i].ba_last_active_emitted = CurrentTime;
             sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                                  "U %s la=%lu", full_numeric,
+                                  "U %s :la=%lu", full_numeric,
                                   (unsigned long)CurrentTime);
           }
           return;
@@ -16152,7 +17976,7 @@ void bounce_record_activity(struct Client *from)
                >= bounce_activity_quiet(cli_user(from)->account)) {
           sess->hs_last_active_emitted = CurrentTime;
           sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                                "U %s%s la=%lu",
+                                "U %s%s :la=%lu",
                                 cli_yxx(cli_user(from)->server), cli_yxx(from),
                                 (unsigned long)CurrentTime);
         }
@@ -16185,216 +18009,595 @@ time_t bounce_session_last_active(struct BouncerSession *session)
   return best;
 }
 
-/** Compute effective away state across all session connections.
- *
- * Implements the draft/pre-away aggregation rules:
- * 1. Filter out AWAY * connections (they "don't exist")
- * 2. Of remaining:
- *    - ANY present → effective state is PRESENT (no AWAY broadcast)
- *    - ALL have explicit AWAY messages → effective is AWAY (most recent msg)
- *    - NO connections remain → effective is AWAY (empty message)
- *
- * @param[in] session Bouncer session to compute for.
- * @param[out] effective_state Set to 0 (present), 1 (away), 2 (away-star-only).
- * @param[out] effective_msg Buffer for the effective away message (AWAYLEN+1).
- * @return 1 if effective state changed from previous, 0 if unchanged.
- */
-int bounce_compute_effective_away(struct BouncerSession *session,
-                                   int *effective_state,
-                                   char *effective_msg)
+/** Another server's member's last own-away event (W3 Task 16 fix round
+ * 2): the time and msgid its report carried, kept with its own state on
+ * its User -- allocated only for a client that reported one. */
+struct UserAwayEvent {
+  uint64_t ms;                       /**< the event's time (epoch ms); 0 none */
+  char msgid[S2S_MSGID_BUFSIZE];     /**< its msgid; "" none */
+};
+
+/** See include/bouncer_session.h. */
+int bounce_member_own_away(struct Client *c, const char **text, uint64_t *ms,
+                           const char **msgid)
 {
-  struct Client *primary;
-  int has_present = 0;
-  int has_away = 0;
-  const char *latest_away_msg = NULL;
+  if (text)
+    *text = NULL;
+  if (ms)
+    *ms = 0;
+  if (msgid)
+    *msgid = "";
+  if (!c || !IsUser(c) || !cli_user(c))
+    return BOUNCE_AWAY_UNKNOWN;
+  if (MyConnect(c)) {
+    /* Ours, a held ghost included: its own connection says. */
+    struct Connection *con = cli_connect(c);
+
+    if (!con || con_pre_away(con) > BOUNCE_AWAY_STAR)
+      return BOUNCE_AWAY_UNKNOWN;
+    if (con_pre_away(con) == BOUNCE_AWAY_AWAY && text
+        && con_pre_away_msg(con)[0])
+      *text = con_pre_away_msg(con);
+    if (ms)
+      *ms = con_pre_away_ms(con);
+    if (msgid)
+      *msgid = con_pre_away_msgid(con);
+    return con_pre_away(con);
+  }
+  /* Another server's: what its server replicated, never the link's
+   * Connection (#13). */
+  if (!cli_user(c)->own_away_known)
+    return BOUNCE_AWAY_UNKNOWN;
+  if (cli_user(c)->own_away == BOUNCE_AWAY_AWAY && text)
+    *text = cli_user(c)->own_away_msg;
+  if (cli_user(c)->own_away_ev) {
+    if (ms)
+      *ms = cli_user(c)->own_away_ev->ms;
+    if (msgid)
+      *msgid = cli_user(c)->own_away_ev->msgid;
+  }
+  return cli_user(c)->own_away;
+}
+
+/** Keep @a c's own away state as its server replicates it (BX U aw=, or
+ * an older server's AWAY from it, read by bounce_away_parse()), with the
+ * event it stands for (@a ms, @a msgid: fix round 2).  An untimed report
+ * of what we have already (an older server's re-report while it bursts)
+ * keeps the event we had.  Another server's client only. */
+static void member_own_away_set(struct Client *c,
+                                const struct bounce_away_report *r,
+                                uint64_t ms, const char *msgid)
+{
+  struct User *u = cli_user(c);
+  int same;
+
+  if (!u || MyConnect(c) || r->state < BOUNCE_AWAY_PRESENT
+      || r->state > BOUNCE_AWAY_STAR)
+    return;
+  same = u->own_away_known && u->own_away == r->state
+         && (r->state != BOUNCE_AWAY_AWAY
+             || (!u->own_away_msg == !r->text
+                 && (!r->text || (strlen(u->own_away_msg) == r->len
+                                  && 0 == memcmp(u->own_away_msg, r->text,
+                                                 r->len)))));
+  if (!same) {
+    u->own_away_known = 1;
+    u->own_away = (unsigned char)r->state;
+    if (u->own_away_msg) {
+      MyFree(u->own_away_msg);
+      u->own_away_msg = NULL;
+    }
+    if (r->state == BOUNCE_AWAY_AWAY && r->text) {
+      u->own_away_msg = (char *)MyMalloc(r->len + 1);
+      memcpy(u->own_away_msg, r->text, r->len);
+      u->own_away_msg[r->len] = '\0';
+    }
+  }
+  if (!ms && same)
+    return;
+  if (!u->own_away_ev) {
+    if (!ms)
+      return;
+    u->own_away_ev = (struct UserAwayEvent *)MyMalloc(sizeof(*u->own_away_ev));
+  }
+  u->own_away_ev->ms = ms;
+  ircd_strncpy(u->own_away_ev->msgid, msgid ? msgid : "",
+               sizeof(u->own_away_ev->msgid));
+}
+
+/** The away aggregation's view of session @a s: its primary first, then
+ * every live device on its roster, each with its own state and the event
+ * that set it (bounce_member_own_away()), whose msgid goes to @a msgids.
+ * @return the number of members. */
+static int session_away_members(struct BouncerSession *s,
+                                struct bounce_away_member *m,
+                                const char **msgids)
+{
+  int n = 0;
   int i;
 
-  assert(0 != session);
-  assert(0 != effective_state);
-  assert(0 != effective_msg);
-
-  primary = session->hs_client;
-  effective_msg[0] = '\0';
-
-  /* Check primary connection's per-connection away state.
-   * con_pre_away tracks the primary's own away state (0=present, 1=away, 2=away-star),
-   * independent of alias commands.  con_pre_away_msg stores the primary's per-connection
-   * away message.  cli_user(primary)->away reflects the EFFECTIVE state and is updated
-   * by the caller after this computation. */
-  if (primary && MyUser(primary)) {
-    int primary_state = con_pre_away(cli_connect(primary));
-    if (primary_state == 2) {
-      /* AWAY * — invisible to aggregation */
-    } else if (primary_state == 1) {
-      has_away = 1;
-      if (con_pre_away_msg(cli_connect(primary))[0])
-        latest_away_msg = con_pre_away_msg(cli_connect(primary));
-    } else {
-      /* Present */
-      has_present = 1;
-    }
+  if (s->hs_client) {
+    m[n].state = bounce_member_own_away(s->hs_client, &m[n].text, &m[n].ms,
+                                        &msgids[n]);
+    n++;
   }
+  for (i = 0; i < s->hs_alias_count && n < BOUNCER_MAX_ALIASES + 1; i++) {
+    struct Client *al = findNUser(s->hs_aliases[i].ba_numeric);
 
-  /* Check alias connections */
-  for (i = 0; i < session->hs_alias_count; i++) {
-    struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
-    if (!alias || !IsBouncerAlias(alias))
+    if (!al || !IsBouncerAlias(al) || al == s->hs_client)
       continue;
-    if (MyUser(alias)) {
-      int alias_state = con_pre_away(cli_connect(alias));
-      if (alias_state == 2) {
-        /* AWAY * — invisible to aggregation */
-      } else if (alias_state == 1) {
-        has_away = 1;
-        if (con_pre_away_msg(cli_connect(alias))[0])
-          latest_away_msg = con_pre_away_msg(cli_connect(alias));
-      } else {
-        has_present = 1;
-      }
-    } else if (session->hs_aliases[i].ba_away_known) {
-      /* Remote alias with its own state replicated (BX U aw=). */
-      if (session->hs_aliases[i].ba_away == 2) {
-        /* AWAY * — invisible to aggregation */
-      } else if (session->hs_aliases[i].ba_away == 1) {
-        has_away = 1;
-      } else {
-        has_present = 1;
-      }
-    } else {
-      /* Remote alias — check its user away state */
-      if (cli_user(alias) && cli_user(alias)->away)
-        has_away = 1;
-      else
-        has_present = 1;
+    m[n].state = bounce_member_own_away(al, &m[n].text, &m[n].ms, &msgids[n]);
+    n++;
+  }
+  return n;
+}
+
+/** Decide session @a s's away state (W3 Task 16; user decisions
+ * 2026-11-07: the server holding the primary decides; on any other server
+ * this does nothing -- it reported its devices, and hears the primary's
+ * AWAY).  Aggregates every member's own state (bounce_away_aggregate():
+ * the newest explicit event's text wins) and, when the session's state or
+ * its text changed: every local member's away is set to it, AWAY goes
+ * from the primary to every link (a star as the configured word to a
+ * legacy one, away_send_to_servers()) and the primary's channels here are
+ * told (away-notify).  The line carries the winning event's msgid and
+ * time the first time that event is shown (bounce_away_first_showing():
+ * newer than hs_effective_away_ms); any other decision -- a member
+ * leaving, a merge, an older event surfacing again -- mints its own.
+ *
+ * A decision due on a line from a direct link in its merge window waits
+ * for that link's barrier PONG (the record is marked pending on it), where
+ * it is decided once from the whole merged membership (fix round 5:
+ * bounce_away_merge_step()); with @a force (that PONG, a promote's flush,
+ * the link going) it decides now.  Any decision that runs clears the mark:
+ * it computed the whole current state.
+ *
+ * @param[in] s     The session.
+ * @param[in] told  A connection of ours already answered (305/306): not
+ *                  told again by away-notify; or NULL.
+ * @param[in] force Decide now even on a line from a link in its window. */
+static void session_away_decide_as(struct BouncerSession *s,
+                                   struct Client *told, int force)
+{
+  struct bounce_away_member m[BOUNCER_MAX_ALIASES + 1];
+  const char *msgids[BOUNCER_MAX_ALIASES + 1];
+  struct Client *primary;
+  const char *agg;
+  const char *fallback;
+  char eff_msg[AWAYLEN + 1];
+  char away_msgid[64] = "";
+  uint64_t time_ms;
+  int n, prev, now, winner, i;
+
+  if (!s || !s->hs_client)
+    return;
+  primary = s->hs_client;
+  /* Defensive: if exit_one_client failed to null hs_client when the
+   * primary was freed (pre-existing burst-desync can leave hs_client !=
+   * dying bcptr, so the session-owner cleanup branch skips), MyConnect /
+   * cli_user reads below would deref freed memory.  IsUser is a cheap
+   * sanity gate -- a freed Client has cli_status zeroed in the typical
+   * free path.  Not bulletproof against full UAF (reused memory could
+   * pass), but pairs with the tokenHash sweep in exit_one_client. */
+  if (!IsUser(primary) || !cli_user(primary)) {
+    s->hs_client = NULL;
+    s->hs_away_merge_link = NULL;
+    return;
+  }
+
+  /* One writer per session: the server of its primary (a held ghost
+   * included).  Any other server has reported its own devices (BX U aw=)
+   * and leaves the session to that one; the AWAY it then hears from the
+   * primary is the session's (bounce_effective_away_heard()).  A merge
+   * decision pending here is the new holder's now. */
+  if (bounce_away_role(MyConnect(primary)) != BOUNCE_AWAY_DECIDES) {
+    s->hs_away_merge_link = NULL;
+    return;
+  }
+
+  /* A line from a direct link in its merge window (a relink's merge lines
+   * arrive one at a time: deciding on each would show an away and back):
+   * wait for its barrier PONG (fix round 5).  Our own clients' actions, a
+   * timer, a link out of its window: decide now. */
+  if (!force) {
+    struct Client *in = sendcmdto_inbound_link();
+    int from_link = in && IsServer(in) && MyConnect(in) && cli_serv(in);
+
+    if (bounce_away_merge_step(
+          bounce_away_merge_decide_event(from_link,
+                                         from_link && cli_serv(in)->away_merge),
+          s->hs_away_merge_link != NULL, s->hs_away_merge_link == in)
+        == BOUNCE_AWAY_MERGE_DEFER) {
+      s->hs_away_merge_link = in;
+      return;
     }
   }
+  s->hs_away_merge_link = NULL;
 
-  /* Apply aggregation rules */
-  if (has_present) {
-    *effective_state = 0; /* PRESENT — at least one non-AWAY* connection is present */
-    effective_msg[0] = '\0';
-  } else if (has_away) {
-    *effective_state = 1; /* AWAY — all non-AWAY* connections are away */
-    if (latest_away_msg)
-      ircd_strncpy(effective_msg, latest_away_msg, AWAYLEN + 1);
-  } else {
-    *effective_state = 2; /* All connections are AWAY * — effectively hidden */
-    effective_msg[0] = '\0';
+  n = session_away_members(s, m, msgids);
+  prev = s->hs_effective_away;
+  fallback = feature_str(FEAT_AWAY_STAR_MSG);
+  now = bounce_away_aggregate(m, n,
+                              prev == BOUNCE_AWAY_AWAY ? s->hs_effective_away_msg
+                                                       : NULL,
+                              fallback, &agg, &winner);
+  ircd_strncpy(eff_msg, agg, sizeof(eff_msg));
+  if (now == prev && (now != BOUNCE_AWAY_AWAY
+                      || 0 == strcmp(eff_msg, s->hs_effective_away_msg)))
+    return;
+
+  /* Every local member shows the session's state (WHOIS, the PRIVMSG
+   * auto-reply): one user, whichever connection is asked. */
+  if (MyConnect(primary))
+    user_set_away(cli_user(primary), now ? eff_msg : NULL);
+  for (i = 0; i < s->hs_alias_count; i++) {
+    struct Client *al = findNUser(s->hs_aliases[i].ba_numeric);
+
+    if (al && IsBouncerAlias(al) && MyConnect(al))
+      user_set_away(cli_user(al), now ? eff_msg : NULL);
   }
 
-  return 1; /* Always return 1; caller tracks change detection */
+  /* The line's msgid and time: the winning event's on its first showing
+   * (one msgid per user action, on its report and on this line), else a
+   * new msgid with the HLC's time -- a later, different line under an old
+   * msgid could be dropped as a duplicate (the single-msgid rule). */
+  if (winner >= 0 && bounce_away_first_showing(m[winner].ms,
+                                               s->hs_effective_away_ms)) {
+    time_ms = m[winner].ms;
+    if (feature_bool(FEAT_MSGID) && msgids[winner] && msgids[winner][0])
+      ircd_strncpy(away_msgid, msgids[winner], sizeof(away_msgid));
+    else if (feature_bool(FEAT_MSGID))
+      generate_msgid(away_msgid, sizeof(away_msgid));
+  } else {
+    if (feature_bool(FEAT_MSGID))
+      generate_msgid(away_msgid, sizeof(away_msgid));
+    time_ms = history_event_time_ms(NULL);
+  }
+  if (away_msgid[0]) {
+    sendcmdto_set_s2s_tags(time_ms, away_msgid);
+    sendcmdto_want_s2s_tags(1);
+  }
+  away_send_to_servers(primary, NULL, now ? eff_msg : NULL);
+  if (away_msgid[0])
+    sendcmdto_set_client_event(away_msgid, time_ms);
+  /* Every channel member here, the primary's own socket too (it did not
+   * ask), but the connection that asked: it had its 305/306. */
+  if (now == BOUNCE_AWAY_PRESENT)
+    sendcmdto_common_channels_capab_butone(primary, CMD_AWAY, told,
+                                           CAP_AWAYNOTIFY, CAP_NONE, "");
+  else
+    away_notify_common(primary, told, eff_msg);
+  sendcmdto_set_client_msgid(NULL);
+
+  s->hs_effective_away = now;
+  ircd_strncpy(s->hs_effective_away_msg, now ? eff_msg : "", AWAYLEN + 1);
+  s->hs_effective_away_ms = time_ms;
+}
+
+/** Decide session @a s's away (session_away_decide_as()): deferred to the
+ * barrier PONG on a merge line from a link in its window. */
+static void session_away_decide(struct BouncerSession *s, struct Client *told)
+{
+  session_away_decide_as(s, told, 0);
+}
+
+/** A promote or install that recomputes nothing is about to change @a s's
+ * face (no recompute at a promote): a merge decision pending on a link is
+ * decided first, with the membership before the promote, so the merge's
+ * effect is not lost and nothing is recomputed because of the promote --
+ * unless the promote is itself a step of that merge (a line from the very
+ * link the record waits on), whose PONG then decides the merged whole
+ * (fix round 5, bounce_away_merge_step()). */
+static void away_merge_promote(struct BouncerSession *s)
+{
+  if (!s)
+    return;
+  if (bounce_away_merge_step(BOUNCE_AWAY_MERGE_PROMOTE,
+                             s->hs_away_merge_link != NULL,
+                             s->hs_away_merge_link != NULL
+                             && s->hs_away_merge_link == sendcmdto_inbound_link())
+      == BOUNCE_AWAY_MERGE_FLUSH_THEN_PROMOTE)
+    session_away_decide_as(s, NULL, 1);
+}
+
+/** The records whose away decision waits on @a link's merge window take
+ * their step for @a ev (its PONG, or its going): each is decided once. */
+static void away_merge_decide_pending(struct Client *link,
+                                      enum bounce_away_merge_event ev)
+{
+  struct BouncerSession *s;
+  int i;
+
+  for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
+    for (s = tokenHash[i]; s; s = s->hs_tnext) {
+      if (!s->hs_away_merge_link)
+        continue;
+      if (bounce_away_merge_step(ev, 1, s->hs_away_merge_link == link)
+          != BOUNCE_AWAY_MERGE_DECIDE_PENDING)
+        continue;
+      session_away_decide_as(s, NULL, 1);
+      s->hs_away_merge_link = NULL;
+    }
+}
+
+/** See include/bouncer_session.h. */
+void bounce_away_merge_link_up(struct Client *link)
+{
+  if (!link || !IsServer(link) || !MyConnect(link) || !cli_serv(link))
+    return;
+  cli_serv(link)->away_merge =
+    bounce_away_merge_window(BOUNCE_AWAY_MERGE_LINK_UP,
+                             cli_serv(link)->away_merge, IsIRCv3Aware(link));
+}
+
+/** See include/bouncer_session.h. */
+void bounce_away_merge_link_gone(struct Client *link)
+{
+  if (!link || !MyConnect(link))
+    return;
+  if (cli_serv(link))
+    cli_serv(link)->away_merge =
+      bounce_away_merge_window(BOUNCE_AWAY_MERGE_LINK_GONE,
+                               cli_serv(link)->away_merge, 0);
+  away_merge_decide_pending(link, BOUNCE_AWAY_MERGE_LINK_GONE);
+}
+
+
+/** A new face of a session shows what L shows of it (W3 Task 16 fix
+ * rounds 1 and 2, I-1 and A-1; user decision 3: a promote changes nothing
+ * anyone sees).  WHOIS and the PRIVMSG auto-reply read the face's own
+ * User, and a fork server must show every face as the legacy servers it
+ * feeds do:
+ *  - a face renumbered in place (a BX P: a promote, the BX P install, a
+ *    held ghost's yield, a swap's demote) keeps the old face's away, so
+ *    @a from's displayed away -- else, with no outgoing face (a SQUIT
+ *    promote), the session's state -- goes onto @a face's User;
+ *  - a face introduced by its own N (a held copy's yield, a demote with
+ *    no swap, a BS A install, an attach) keeps its own: the caller passes
+ *    @a from == @a face, which keeps what it shows (as a rebind does).
+ * No line and no aggregation; a User write only (#13).
+ *
+ * Then every record of ours whose primary @a face is takes that as its
+ * state (hs_effective_away/_msg): the baseline the next decision compares
+ * against, so a mismatch neither sends a change nobody made nor swallows
+ * a real one.
+ *
+ * @param[in] s    The session (its state stands in for a gone face), or NULL.
+ * @param[in] from The outgoing face, or NULL.
+ * @param[in] face The new face. */
+static void face_keeps_shown_away(struct BouncerSession *s, struct Client *from,
+                                  struct Client *face)
+{
+  char shown[AWAYLEN + 1];
+  struct bounce_away_report r;
+  struct AccountSessions *as;
+  struct BouncerSession *rec;
+
+  if (!face || !IsUser(face) || !cli_user(face))
+    return;
+  if (from && IsUser(from) && cli_user(from))
+    ircd_strncpy(shown, cli_user(from)->away ? cli_user(from)->away : "",
+                 sizeof(shown));
+  else if (s)
+    ircd_strncpy(shown, s->hs_effective_away != BOUNCE_AWAY_PRESENT
+                        ? s->hs_effective_away_msg : "", sizeof(shown));
+  else
+    return;
+  if (from != face)
+    user_set_away(cli_user(face), shown[0] ? shown : NULL);
+
+  bounce_away_parse(shown, BOUNCE_AWAY_FORM_LINE, AWAYLEN, &r);
+  as = IsAccount(face) ? bounce_find_by_account(cli_user(face)->account) : NULL;
+  for (rec = as ? as->as_sessions : NULL; rec; rec = rec->hs_anext) {
+    if (rec->hs_client != face)
+      continue;
+    if (rec->hs_effective_away != r.state
+        || 0 != strcmp(rec->hs_effective_away_msg, shown))
+      log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s shows \"%s\" "
+                "on its new face %s, its state said %d \"%s\": the state "
+                "follows the face", rec->hs_sessid, rec->hs_account, shown,
+                cli_name(face), rec->hs_effective_away,
+                rec->hs_effective_away_msg);
+    rec->hs_effective_away = r.state;
+    ircd_strncpy(rec->hs_effective_away_msg, shown,
+                 sizeof(rec->hs_effective_away_msg));
+  }
+}
+
+/** Is session @a s's primary ours to speak for (the holder)? */
+static int restate_primary_ours(struct BouncerSession *s)
+{
+  struct Client *p = s->hs_client;
+
+  return p && MyConnect(p) && IsUser(p) && !IsBouncerAlias(p) && cli_user(p);
+}
+
+/** Restate session @a s's decided away toward @a link: AWAY from its
+ * primary (ours) with a minted msgid and the HLC's time -- the decided
+ * state toward an IRCv3-aware link, present included; toward a legacy
+ * link only a state that is not present.  The decision the session has:
+ * nothing is decided here. */
+static void restate_one(struct BouncerSession *s, struct Client *link)
+{
+  struct Client *p = s->hs_client;
+  int aware = IsIRCv3Aware(link);
+  char msgid[64] = "";
+
+  if (!restate_primary_ours(s))
+    return;
+  if (s->hs_state != BOUNCE_ACTIVE && s->hs_state != BOUNCE_HOLDING)
+    return;
+  /* A legacy link's faces from our burst are fresh, so present: it is
+   * told only an away. */
+  if (!aware && s->hs_effective_away == BOUNCE_AWAY_PRESENT)
+    return;
+  /* A line of its own: a minted msgid and the HLC's time (never an earlier
+   * event's, which its first showing carried). */
+  if (aware && feature_bool(FEAT_MSGID)) {
+    generate_msgid(msgid, sizeof(msgid));
+    sendcmdto_set_s2s_tags(history_event_time_ms(NULL), msgid);
+  }
+  if (s->hs_effective_away == BOUNCE_AWAY_PRESENT)
+    sendcmdto_one(p, CMD_AWAY, link, "");
+  else if (s->hs_effective_away == BOUNCE_AWAY_STAR)
+    sendcmdto_one(p, CMD_AWAY, link, ":%s",
+                  aware ? "*" : away_text_for(NULL, "*"));
+  else
+    sendcmdto_one(p, CMD_AWAY, link, ":%s",
+                  s->hs_effective_away_msg[0] ? s->hs_effective_away_msg
+                                              : BOUNCE_AWAY_WORD);
+}
+
+/** Can a restatement go toward @a link (a direct server link, not going)? */
+static int restate_link_ok(struct Client *link)
+{
+  return link && IsServer(link) && MyConnect(link) && !IsDead(link)
+         && !HasFlag(link, FLAG_CLOSING);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_away_restate_to(struct Client *link)
+{
+  char token[BOUNCE_AWAY_BARRIER_TOKENLEN];
+
+  if (!restate_link_ok(link) || !cli_serv(link))
+    return;
+  if (!bounce_away_barrier_token(token, sizeof(token),
+                                 cli_serv(link)->link_serial))
+    return;
+  /* The normal queue, behind our whole burst: a priority PING (as
+   * check_pings sends) could overtake it.  One parameter: no AsLL reply
+   * (parc > 3 there) and no forwarding (no destination); the far side
+   * answers "PONG <itself> :<token>" on its own normal queue, behind every
+   * line it made reading our burst (fix round 4). */
+  cli_serv(link)->away_barrier = 1;
+  sendcmdto_one(&me, CMD_PING, link, ":%s", token);
+}
+
+/** See include/bouncer_session.h. */
+int bounce_away_barrier_pong(struct Client *link, const char *token)
+{
+  char expected[BOUNCE_AWAY_BARRIER_TOKENLEN];
+  struct BouncerSession *s;
+  int i;
+
+  if (!link || !IsServer(link) || !MyConnect(link) || !cli_serv(link))
+    return 0;
+  if (!bounce_away_barrier_token(expected, sizeof(expected),
+                                 cli_serv(link)->link_serial)
+      || !bounce_away_barrier_match(cli_serv(link)->away_barrier, token,
+                                    expected))
+    return 0;
+  /* Once per establishment: a repeat PONG finds the barrier cleared. */
+  cli_serv(link)->away_barrier = 0;
+  /* Every line the far side made while reading our burst -- its D.2
+   * demote or swap, the BX C converts and re-filed devices with their aw=
+   * reports, a retired held ghost's Q -- came ahead of this PONG and has
+   * been read.  The link's merge window closes, and each record whose
+   * decision those lines deferred is decided once, from the whole merged
+   * membership (fix round 5; the relink reconciliation the user allowed,
+   * not a recompute: a record with nothing pending is not decided). */
+  cli_serv(link)->away_merge =
+    bounce_away_merge_window(BOUNCE_AWAY_MERGE_PONG,
+                             cli_serv(link)->away_merge, IsIRCv3Aware(link));
+  away_merge_decide_pending(link, BOUNCE_AWAY_MERGE_PONG);
+  if (!restate_link_ok(link))
+    return 1;
+  /* Then each decision of ours is the one after the merge: restate it
+   * toward the link, deciding nothing again. */
+  for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
+    for (s = tokenHash[i]; s; s = s->hs_tnext)
+      restate_one(s, link);
+  return 1;
 }
 
 /** Re-aggregate effective away across a session and broadcast on change. */
 void bounce_recompute_session_away(struct BouncerSession *session)
 {
-  int new_effective = 0;
-  char new_msg[AWAYLEN + 1];
-  int prev_effective;
-  int msg_changed;
-  const char *eff_msg;
-  struct Client *primary;
-  int i;
-
-  if (!session || !session->hs_client)
-    return;
-
-  primary = session->hs_client;
-  /* Defensive: if exit_one_client failed to null hs_client when the
-   * primary was freed (pre-existing burst-desync can leave hs_client !=
-   * dying bcptr, so the session-owner cleanup branch skips), MyConnect /
-   * cli_user reads below would deref freed memory.  IsUser is a cheap
-   * sanity gate — a freed Client has cli_status zeroed in the typical
-   * free path.  Not bulletproof against full UAF (reused memory could
-   * pass), but pairs with the tokenHash sweep in exit_one_client. */
-  if (!IsUser(primary) || !cli_user(primary)) {
-    session->hs_client = NULL;
-    return;
-  }
-  prev_effective = session->hs_effective_away;
-  bounce_compute_effective_away(session, &new_effective, new_msg);
-
-  if (new_effective == 0)
-    eff_msg = "";
-  else if (new_effective == 1)
-    eff_msg = new_msg[0] ? new_msg : "";
-  else
-    eff_msg = "*"; /* the star itself; substituted per viewer at emission */
-
-  msg_changed = (new_effective == 1 && prev_effective == 1)
-                && 0 != ircd_strcmp(eff_msg, session->hs_effective_away_msg);
-
-  if (new_effective == prev_effective && !msg_changed)
-    return;
-
-  /* Mirror onto every local session connection's cli_user->away. */
-  if (MyConnect(primary))
-    user_set_away(cli_user(primary), new_effective ? (char *)eff_msg : NULL);
-  for (i = 0; i < session->hs_alias_count; i++) {
-    struct Client *al = findNUser(session->hs_aliases[i].ba_numeric);
-    if (al && IsBouncerAlias(al) && MyConnect(al))
-      user_set_away(cli_user(al), new_effective ? (char *)eff_msg : NULL);
-  }
-
-  /* Broadcast.  Pick the source carefully:
-   *
-   * - If primary is local, use primary directly.
-   * - If primary is remote, using primary as `from` would send primary's
-   *   numeric to primary's own home server, producing a "Fake direction"
-   *   protocol violation.  Substitute a local alias as the from instead;
-   *   the auto-rewrite branch in sendcmdto_serv_butone then does split
-   *   delivery (alias numeric to primary's direction, primary numeric
-   *   elsewhere), which is the correct alias-aware S2S routing.
-   * - If primary is remote and we have no local alias, skip the
-   *   broadcast — there's no local connection authoritative enough to
-   *   speak for the session here.  Primary's home server will handle.
-   *
-   * butone=NULL: every channel member of primary needs to know,
-   * including primary's own IRC client. */
-  {
-    struct Client *broadcaster = MyConnect(primary) ? primary : NULL;
-    if (!broadcaster) {
-      int j;
-      for (j = 0; j < session->hs_alias_count; j++) {
-        struct Client *al = findNUser(session->hs_aliases[j].ba_numeric);
-        if (al && IsBouncerAlias(al) && MyConnect(al)) {
-          broadcaster = al;
-          break;
-        }
-      }
-    }
-
-    if (broadcaster) {
-      char away_msgid[64] = "";
-      uint64_t away_time_ms = 0;
-      if (feature_bool(FEAT_MSGID)) {
-        struct timeval tv;
-        generate_msgid(away_msgid, sizeof(away_msgid));
-        gettimeofday(&tv, NULL);
-        away_time_ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-        sendcmdto_set_s2s_tags(away_time_ms, away_msgid);
-        sendcmdto_want_s2s_tags(1);
-      }
-
-      /* eff_msg is "" for new_effective == 0, so one call covers present,
-       * a normal away message, and the all-connections-AWAY-* case; the
-       * star gets FEAT_AWAY_STAR_MSG for legacy peers downstream, same as
-       * every other AWAY broadcast (away_send_to_servers). */
-      away_send_to_servers(broadcaster, NULL, eff_msg);
-      if (away_msgid[0])
-        sendcmdto_set_client_msgid(away_msgid);
-      if (new_effective == 0)
-        sendcmdto_common_channels_capab_butone(primary, CMD_AWAY, NULL,
-                                               CAP_AWAYNOTIFY, CAP_NONE, "");
-      else
-        away_notify_common(primary, NULL, eff_msg);
-      sendcmdto_set_client_msgid(NULL);
-    }
-  }
-
-  session->hs_effective_away = new_effective;
-  ircd_strncpy(session->hs_effective_away_msg, eff_msg, AWAYLEN + 1);
+  session_away_decide(session, NULL);
 }
+
+/** See include/bouncer_session.h. */
+void bounce_session_away_event(struct BouncerSession *session,
+                               struct Client *told)
+{
+  session_away_decide(session, told);
+}
+
+/** Does @a c belong to session @a s (its primary, or a device on its
+ * roster)? */
+static int session_has_member(struct BouncerSession *s, struct Client *c)
+{
+  return s->hs_client == c || session_roster_has(s, c);
+}
+
+/** Another server's member @a c reported its own away state (BX U aw=,
+ * or an older server's AWAY from it), its event kept with it: every
+ * session of ours it belongs to whose primary is ours decides again (the
+ * newest explicit event wins).  @return how many did. */
+static int member_away_changed(struct Client *c)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+  int decided = 0;
+
+  if (!c || !IsUser(c) || !IsAccount(c) || !cli_user(c))
+    return 0;
+  as = bounce_find_by_account(cli_user(c)->account);
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    if (!s->hs_client || !MyConnect(s->hs_client)
+        || !session_has_member(s, c))
+      continue;
+    session_away_decide(s, NULL);
+    decided++;
+  }
+  return decided;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_member_away_report(struct Client *c, const char *away,
+                              const char *msgid, uint64_t time_ms)
+{
+  struct bounce_away_report r;
+  struct Client *server;
+  uint64_t ms;
+
+  if (!c || MyConnect(c) || !IsBouncerAlias(c))
+    return 0;
+  bounce_away_parse(away, BOUNCE_AWAY_FORM_LINE, AWAYLEN, &r);
+  server = cli_user(c) ? cli_user(c)->server : NULL;
+  ms = bounce_away_report_ms(time_ms, server && IsBurstOrBurstAck(server),
+                             history_event_time_ms(NULL));
+  member_own_away_set(c, &r, ms, time_ms ? msgid : "");
+  return member_away_changed(c);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_effective_away_heard(struct Client *primary, const char *away,
+                                 uint64_t time_ms)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+  struct bounce_away_report r;
+
+  if (!primary || MyConnect(primary) || !IsAccount(primary)
+      || !cli_user(primary))
+    return;
+  bounce_away_parse(away, BOUNCE_AWAY_FORM_LINE, AWAYLEN, &r);
+  as = bounce_find_by_account(cli_user(primary)->account);
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_client == primary) {
+      s->hs_effective_away = r.state;
+      ircd_strncpy(s->hs_effective_away_msg,
+                   r.state == BOUNCE_AWAY_PRESENT ? ""
+                   : r.state == BOUNCE_AWAY_STAR ? "*" : away,
+                   AWAYLEN + 1);
+      /* The line's time is the shown-event mark: an event of a member
+       * newer than it is a first showing, should we come to decide. */
+      s->hs_effective_away_ms = time_ms ? time_ms : history_event_time_ms(NULL);
+    }
+}
+
 
 /** Get the total number of connections for a session. */
 int bounce_connection_count(struct BouncerSession *session)
@@ -16466,25 +18669,34 @@ void bounce_send_channel_state(struct Client *cptr)
   if (!cli_user(cptr))
     return;
 
-  /* Wrap the JOIN/TOPIC/NAMES burst in a draft/persistence batch
-   * whenever the client has negotiated `batch` and has at least one
-   * channel to restore.  The cap gate is `batch` only — the batch
-   * envelope is what requires client understanding, and unknown batch
-   * types are tolerated per the batch spec.  Clients that additionally
-   * negotiate `draft/persistence` know to treat the batch contents as
-   * restoration rather than live activity; clients with only `batch`
-   * still benefit from the grouping signal.
-   * cli_batch_id is expected to be clear here (callers run during
-   * registration before any other batch could be open);
-   * send_batch_start would overwrite it otherwise. */
-  wrap_in_persistence_batch =
-      MyConnect(cptr)
-      && CapRecipientHas(cptr, CAP_BATCH)
-      && cli_user(cptr)->channel != NULL
-      && cli_batch_id(cptr)[0] == '\0';
+  /* Wrap the JOIN/TOPIC/NAMES burst in a batch when the client has
+   * negotiated `batch`, has at least one channel to restore, and can know
+   * the batch's type: unsolicited output a client may not understand is
+   * cap-gated.  The persistence draft defines no batch type, so:
+   *  - a connection that negotiated evilnet.github.io/persistence gets a
+   *    batch of that type (N027);
+   *  - while PERSISTENCE_DRAFT_EXTRAS keeps the old names working, any
+   *    other gets the old draft/persistence type, as before, so a client
+   *    written against it (Seance before evilnet/seance#327) still
+   *    recognises its restore (unknown batch types are tolerated per the
+   *    batch spec, the grey area of this transition);
+   *  - otherwise the same lines go out unwrapped.
+   * Inside another batch open on the answer (a labeled registration
+   * line's labeled-response batch) it is nested in it (send.c's nesting
+   * model), never left out. */
+  {
+    const char *batch_type = NULL;
 
-  if (wrap_in_persistence_batch)
-    send_batch_start(cptr, "draft/persistence");
+    if (MyConnect(cptr)
+        && CapRecipientHas(cptr, CAP_BATCH)
+        && cli_user(cptr)->channel != NULL)
+      batch_type = persistence_restore_batch_type(
+          cli_active_own(cptr),
+          feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS));
+    wrap_in_persistence_batch = batch_type != NULL;
+    if (wrap_in_persistence_batch)
+      send_batch_start(cptr, batch_type);
+  }
 
   for (member = cli_user(cptr)->channel; member; member = member->next_channel) {
     struct Channel *chptr = member->channel;

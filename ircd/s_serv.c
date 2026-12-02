@@ -114,6 +114,18 @@ int a_kills_b_too(struct Client *a, struct Client *b)
   return (a == b ? 1 : 0);
 }
 
+/** Send every network ban we hold (G-lines, shuns, jupes, Z-lines) to a
+ * directly linked server, each with its lastmod.
+ * @param cptr The link.
+ */
+static void server_ban_burst(struct Client *cptr)
+{
+  gline_burst(cptr);
+  shun_burst(cptr);
+  jupe_burst(cptr);
+  zline_burst(cptr);
+}
+
 /** Handle a connection that has sent a valid PASS and SERVER.
  * @param cptr New peer server.
  * @param aconf Connect block for \a cptr.
@@ -141,11 +153,15 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
      *               F=BX F (reconcile-end) handshake supported,
      *               H=bouncer hold mark (,H) stamped and relayed -- only
      *                 while P10_MESSAGE_TAGS is on, as the mark rides the
-     *                 compact tags.
+     *                 compact tags,
+     *               N=the one writer of its session users' nicks (BX W),
+     *                 always: both ends of a route must agree,
+     *               S=status messages relayed as PRIVMSG/NOTICE marked
+     *                 ,P<status> (always).
      *  Legacy peers ignore unknown flag chars (set_server_flags has no
      *  default in its switch).
      */
-    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%s :%s",
+    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
 		  cli_name(&me), cli_serv(&me)->timestamp,
 		  cli_serv(cptr)->timestamp, MAJOR_PROTOCOL, NumServCap(&me),
 		  feature_bool(FEAT_HUB) ? "h" : "",
@@ -171,6 +187,10 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
     static unsigned long link_serials;
     cli_serv(cptr)->link_serial = ++link_serials;
   }
+  /* Its away merge window opens: until its barrier PONG, a session away
+   * decision due on a line from it is decided once, at that PONG (W3 Task
+   * 16 fix round 5). */
+  bounce_away_merge_link_up(cptr);
 
 /*    nextping = CurrentTime; */
 
@@ -212,7 +232,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
     if (!match(cli_name(&me), cli_name(cptr)))
       continue;
     sendcmdto_one(&me, CMD_SERVER, acptr,
-		  "%s 2 0 %Tu J%02u %s%s +%s%s%s%s%s%s%s%s :%s", cli_name(cptr),
+		  "%s 2 0 %Tu J%02u %s%s +%s%s%s%s%s%s%s%s%s%s :%s", cli_name(cptr),
 		  cli_serv(cptr)->timestamp, Protocol(cptr), NumServCap(cptr),
 		  IsHub(cptr) ? "h" : "", IsService(cptr) ? "s" : "",
 		  IsIPv6(cptr) ? "6" : "", IsOpLevels(cptr) ? "o" : "",
@@ -220,17 +240,17 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 		  IsRenameCapable(cptr) ? "r" : "",
 		  IsBxfAware(cptr) ? "F" : "",
 		  IsHoldMark(cptr) ? "H" : "",
+		  IsNickWriter(cptr) ? "N" : "",
+		  IsStatusMsgAware(cptr) ? "S" : "",
                   cli_info(cptr));
   }
 
   /* Send these as early as possible so that glined users/zlined users/juped servers can
    * be removed from the network while the remote server is still chewing
-   * our burst.
+   * our burst.  A gated link gets them again at release
+   * (server_release_burst_gate()).
    */
-  gline_burst(cptr);
-  shun_burst(cptr);
-  jupe_burst(cptr);
-  zline_burst(cptr);
+  server_ban_burst(cptr);
 
   /* Burst webpush subscriptions to newly linked server.  Gate on
    * IsIRCv3Aware like ML below — legacy peers (X3) error on unknown
@@ -244,23 +264,13 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
   /* Advertise multiline capability — legacy servers (X3, vanilla ircu)
    * log PARSE ERROR on ML.  Gate on IsIRCv3Aware(cptr).  Comment about
    * "legacy servers ignore" was wrong: X3 explicitly errors on unknown
-   * tokens.
-   * Also burst ML capability for all known ML-capable servers so that when
-   * server C links to B after A already linked to B, C learns about A's
-   * capability (not just B's).
+   * tokens.  The other ML-capable servers we know are announced below,
+   * after the SERVER lines that introduce them.
    */
-  if (feature_bool(FEAT_CAP_draft_multiline) && IsIRCv3Aware(cptr)) {
-    struct Client *srv;
+  if (feature_bool(FEAT_CAP_draft_multiline) && IsIRCv3Aware(cptr))
     sendcmdto_one(&me, CMD_MULTILINE, cptr, "%d %d",
                   feature_int(FEAT_MULTILINE_MAX_BYTES),
                   feature_int(FEAT_MULTILINE_MAX_LINES));
-    for (srv = GlobalClientList; srv; srv = cli_next(srv)) {
-      if (IsServer(srv) && !IsMe(srv) && srv != cptr && IsMultiline(srv))
-        sendcmdto_one(srv, CMD_MULTILINE, cptr, "%u %u",
-                      cli_serv(srv)->ml_max_bytes,
-                      cli_serv(srv)->ml_max_lines);
-    }
-  }
 
   /*
    * Pass on my client information to the new server
@@ -292,7 +302,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
       if (0 == match(cli_name(&me), cli_name(acptr)))
         continue;
       sendcmdto_one(cli_serv(acptr)->up, CMD_SERVER, cptr,
-		    "%s %d 0 %Tu %s%u %s%s +%s%s%s%s%s%s%s%s :%s", cli_name(acptr),
+		    "%s %d 0 %Tu %s%u %s%s +%s%s%s%s%s%s%s%s%s%s :%s", cli_name(acptr),
 		    cli_hopcount(acptr) + 1, cli_serv(acptr)->timestamp,
 		    protocol_str, Protocol(acptr), NumServCap(acptr),
 		    IsHub(acptr) ? "h" : "", IsService(acptr) ? "s" : "",
@@ -301,7 +311,29 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 		    IsRenameCapable(acptr) ? "r" : "",
 		    IsBxfAware(acptr) ? "F" : "",
 		    IsHoldMark(acptr) ? "H" : "",
+		    IsNickWriter(acptr) ? "N" : "",
+		    IsStatusMsgAware(acptr) ? "S" : "",
                     cli_info(acptr));
+    }
+  }
+
+  /* Burst the ML capability of every other ML-capable server we know, so
+   * that when server C links to B after A already linked to B, C learns
+   * about A's capability (not just B's).  Only now, after the SERVER lines
+   * above: an "<A> ML" sent before A's introduction has a prefix the new
+   * server does not know yet, so it dropped the line and never knew A
+   * takes ML -- and the originating server of a multiline batch decides by
+   * the ML flag of every server on the way (ml_route_carries_multiline).
+   * Exactly the servers whose SERVER line went out above. */
+  if (feature_bool(FEAT_CAP_draft_multiline) && IsIRCv3Aware(cptr)) {
+    struct Client *srv;
+    for (srv = GlobalClientList; srv; srv = cli_next(srv)) {
+      if (!IsServer(srv) || cli_from(srv) == cptr || !IsMultiline(srv)
+          || 0 == match(cli_name(&me), cli_name(srv)))
+        continue;
+      sendcmdto_one(srv, CMD_MULTILINE, cptr, "%u %u",
+                    cli_serv(srv)->ml_max_bytes,
+                    cli_serv(srv)->ml_max_lines);
     }
   }
 
@@ -343,9 +375,10 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
  * For any peer, IRCv3-aware or legacy: it runs inline at the end of
  * server_estab (the peer's SERVER line) unless bouncer convergence is
  * in flight, in which case server_estab gates the peer and this runs at
- * release instead -- from bounce_release_idle_gates at a
- * convergence-completion site (a peer's EB, an attach or revive) or
- * from the 1-second bounce_legacy_burst_gate_tick fallback.  Either
+ * release instead (server_release_burst_gate()) -- from
+ * bounce_release_idle_gates at a convergence-completion site (a peer's
+ * EB, an attach or revive) or from the 1-second
+ * bounce_legacy_burst_gate_tick fallback.  Either
  * way, by the time we reach this point any active-vs-active demote has
  * flipped its loser to alias state, so the IsBouncerAlias filter on the
  * N loop (and on bounce_burst's session iteration) keeps duplicate
@@ -456,6 +489,25 @@ int server_finish_burst(struct Client *cptr)
         sendcmdto_one(cli_user(acptr)->server, CMD_SWHOIS, cptr, "%C :%s", acptr,
                       cli_user(acptr)->swhois);
 
+      /* The user's away state.  The N carries none, so without this the
+       * far side shows every user it learns in this burst as present
+       * until the next AWAY change (and m_burst's away-notify on the
+       * netjoin never fires).  A user in a bouncer session is left out
+       * (aliases never reach here): the session's away is decided and
+       * sent by the server holding it, which restates it to its own links
+       * at their away barrier (bounce_away_restate_to()).  A session held
+       * elsewhere and learned through this burst is therefore not told
+       * to this link, as before.  The pre-away star goes as a star to an
+       * IRCv3-aware link and as the configured text to a legacy one, as
+       * away_send_to_servers() does for a fork user's star. */
+      if (!EmptyString(cli_user(acptr)->away) && !bounce_get_session(acptr)) {
+        const char *away = cli_user(acptr)->away;
+
+        if (away[0] == '*' && away[1] == '\0' && !IsIRCv3Aware(cptr))
+          away = away_text_for(NULL, away);
+        sendcmdto_one(acptr, CMD_AWAY, cptr, ":%s", away);
+      }
+
       if (cli_version(acptr) && !EmptyString(cli_version(acptr)))
         sendcmdto_one(cli_user(acptr)->server, CMD_MARK, cptr, "%s %s :%s",
                       cli_name(acptr), MARK_CVERSION, cli_version(acptr));
@@ -562,9 +614,26 @@ int server_finish_burst(struct Client *cptr)
              * final fix wave, M-2). */
             if (!md_key_replicable(entry->key))
               continue;
-            if (!metadata_lmdb_is_available()
-                || metadata_account_get_version(account, entry->key, &v,
-                                                valbuf, sizeof(valbuf)) != 0) {
+            /* The account's rows as the store holds them, and nothing
+             * else.  A key in memory with no row is not the account's: a
+             * mode its connection class gives by default (register_user
+             * applies class modes after loading the account; they are
+             * noted in memory only, metadata_mode_sync_restore()).  Sent
+             * as a row, a peer with no row took it, stored it and relayed
+             * it: every relink turned class defaults into preferences
+             * stored on every server (metadata audit 2026-11-23).  A read
+             * error sends nothing either: a pull fills the gap. */
+            if (metadata_lmdb_is_available()) {
+              if (metadata_account_get_version(account, entry->key, &v,
+                                               valbuf, sizeof(valbuf)) != 0)
+                continue;
+            } else {
+              /* No store: memory is all there is, at stamp 0 (any stored
+               * row wins over it) -- but a mode-synced key here may be a
+               * class default, and the user's modes travel on the N line
+               * anyway. */
+              if (metadata_key_mode_synced(entry->key))
+                continue;
               memset(&v.st, 0, sizeof(v.st));
               v.tombstone = 0;
               v.vis = entry->visibility;
@@ -597,8 +666,12 @@ int server_finish_burst(struct Client *cptr)
    */
   {
     struct Channel *chptr;
-    for (chptr = GlobalChannelList; chptr; chptr = chptr->next)
+    for (chptr = GlobalChannelList; chptr; chptr = chptr->next) {
       send_channel_modes(cptr, chptr);
+      /* A relocation tombstone's BURST says only "+z, +L <target>"; its
+       * record follows, so that the new link dissolves it on time too. */
+      relocate_burst(cptr, chptr);
+    }
   }
   sendcmdto_one(&me, CMD_END_OF_BURST, cptr, "");
   /* Pair EA with EB so the EOB handshake completes symmetrically even
@@ -614,5 +687,51 @@ int server_finish_burst(struct Client *cptr)
   sendcmdto_one(&me, CMD_END_OF_BURST_ACK, cptr, "");
   sendcmdto_set_inbound_link(inbound);
   return 0;
+}
+
+/** Release a link's burst gate: send the ban bursts again, then the
+ * deferred tail of the burst (server_finish_burst()).
+ *
+ * While the link was gated, every ban change (GL, SU, JU, ZL) relayed
+ * through the serv_butone senders was held back from it: an oper's
+ * carries the oper's numeric, which the link does not know yet, and a
+ * stock server drops a ban line from an unknown prefix
+ * (bounce_burst_gate_passes()).  The burst tail carries no ban, so the
+ * ban bursts go again here, ahead of it as in server_estab.  A ban the
+ * link already has comes with the same lastmod and is a no-op there;
+ * one it has newer is left alone while we are still bursting to it
+ * (IsBurstOrBurstAck on its side until our EB, which ends the tail).
+ * A ban removed with REMOVE while the link was gated is not in our
+ * lists any more and cannot be carried this way.
+ *
+ * The two release paths call this: bounce_release_idle_gates (the wait
+ * is over) and bounce_legacy_burst_gate_tick (the deadline passed).
+ * @param cptr The gated link.
+ * @return Zero.
+ */
+int server_release_burst_gate(struct Client *cptr)
+{
+  /* As in server_finish_burst: the release can run while another link's
+   * line is handled, and none of these lines is that line's. */
+  struct Client *inbound = sendcmdto_inbound_link();
+
+  cli_burst_gate_deadline(cptr) = 0;
+  ClearBurstGated(cptr);
+
+  sendcmdto_set_inbound_link(NULL);
+  server_ban_burst(cptr);
+  sendcmdto_set_inbound_link(inbound);
+
+  {
+    int ret = server_finish_burst(cptr);
+
+    /* Our burst is fully out now: when the link's own end of burst came
+     * already (it waited behind the gate), the holder's away barrier PING
+     * goes, and its PONG restates the sessions' away decisions to the link
+     * (bounce_away_restate_to(); W3 Task 16 fix rounds 2 and 4). */
+    if (!IsBurst(cptr))
+      bounce_away_restate_to(cptr);
+    return ret;
+  }
 }
 

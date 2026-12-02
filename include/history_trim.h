@@ -273,6 +273,23 @@ void htrim_set_coverage_cb(htrim_coverage_fn cb);
  * rows older than it may be missing inside retention; 0 = none. */
 uint64_t htrim_coverage_floor_ms(void);
 
+/** Called once after a committed slice that deleted rows on
+ * HTRIM_PATH_OWNER (an over-share owner's eviction), with every target
+ * those deletes touched -- deduplicated, folded as the by_time keys hold
+ * them, in byte order -- and the newest row time (epoch ms) deleted from
+ * each.  Only the owner-path deletes count: other paths in the same slice
+ * are not reported, a failed commit reports nothing.  The receive windows
+ * (W5 Task 9, Q1) are clipped up to those times: rows of other owners
+ * stay, so the span no longer counts as wholly received here.  Runs at
+ * the end of htrim_slice_commit (owner deletes only happen in the
+ * engine's own evict slices: the slice timer, never inside a store). */
+typedef void (*htrim_owner_trimmed_fn)(const char *const *targets,
+                                       const uint64_t *newest_ms, int count);
+
+/** Register the owner-trimmed callback (NULL = none).  It survives
+ * htrim_init / htrim_shutdown. */
+void htrim_set_owner_trimmed_cb(htrim_owner_trimmed_fn cb);
+
 /** @return non-zero while an eviction drain is under way. */
 int htrim_draining(void);
 
@@ -410,6 +427,15 @@ void htrim_slice_set_phase(struct htrim_slice *s, enum htrim_phase ph);
  * accounting delta (-rec->bytes, only when @a counted), its touched
  * target and the @a path counter, all applied at commit.
  *
+ * A REDACT row (HTC_F_REDACT with a redact parent) takes the original it
+ * redacts with it, under the same @a path and in the same batch, whenever
+ * that original is still stored in the same target: an original left
+ * behind would replay the redacted text.  Not for HTRIM_PATH_INCARNATION
+ * (the losing side's REDACT row must not destroy the winner's rows), and
+ * not when the original is itself a REDACT row.  A row reached twice in
+ * one slice (by its walk and by a REDACT row's delete) is staged and
+ * counted once.
+ *
  * A row the engine cannot read is still removed from the index, so a walk
  * over by_time always advances: @a rec NULL (its by_time value did not
  * parse), a by_time key without a readable target/msgid, an empty
@@ -421,8 +447,9 @@ void htrim_slice_set_phase(struct htrim_slice *s, enum htrim_phase ph);
  * @return 0: staged (in full, or index-only as above);
  *         -1: an invalid call (NULL slice or key, a bad @a path, the
  *             engine not started) -- nothing staged, @a s unchanged;
- *         -2: @a s is poisoned (a batch op failed, now or earlier): its
- *             commit applies nothing; abort it. */
+ *         -2: @a s is poisoned (a batch op failed, now or earlier, or a
+ *             read the REDACT cascade needed to find or size the
+ *             original failed): its commit applies nothing; abort it. */
 int htrim_delete_row(struct htrim_slice *s, enum htrim_path path,
                      const void *bt_key, size_t bt_klen,
                      const struct htc_rec *rec, int counted);

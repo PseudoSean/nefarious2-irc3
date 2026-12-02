@@ -83,6 +83,7 @@
 #include "account_id.h"
 #include "bouncer_session.h"
 #include "client.h"
+#include "history.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_features.h"
@@ -127,9 +128,12 @@ static struct Client *decode_auth_id(const char *id)
 
   /* Bounds-check the wire-supplied fd before indexing LocalClientArray
    * [MAXCONNECTIONS] (fd is unsigned, so >= also catches a negative-wrapped
-   * value); MAXCONNECTIONS is the array bound, not HighestFd. */
-  if (fd >= MAXCONNECTIONS || !(cptr = LocalClientArray[fd]) || !cli_loc(cptr)
-      || cli_loc(cptr)->cookie != cookie)
+   * value); MAXCONNECTIONS is the array bound, not HighestFd.  A cookie is
+   * never 0 (auth_do_loc()); 0 is what a client has between PASS and its
+   * request going out -- for good on a server port, where it has no User
+   * either -- so it names nobody. */
+  if (!cookie || fd >= MAXCONNECTIONS || !(cptr = LocalClientArray[fd])
+      || !cli_loc(cptr) || cli_loc(cptr)->cookie != cookie)
     return NULL;
   return cptr;
 }
@@ -155,6 +159,24 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
     return protocol_violation(cptr, "ACCOUNT from non-server %s",
 			      cli_name(sptr));
 
+  /* Channel-rename arbitration borrows this command for two lines that
+   * are not account messages at all:
+   *
+   *   AC <user> R <cookie> <#chan> RENAME <new>   a server asks services
+   *   AC <cookie> A|D RENAME [:<reason>]          services answer
+   *
+   * They are taken out here, before anything below can read the first as
+   * an account stamp for <user> (the cookie as the account name, or the
+   * letter R without EXTENDED_ACCOUNTS) or look the second's cookie up as
+   * a numeric: this server relays the query toward services and the reply
+   * toward the server named in the cookie, or completes its own request
+   * (m_rename.c, "Services arbitration across servers").  This handler is
+   * the SERVER slot of the ACCOUNT message only (parse.c: every other
+   * slot is m_ignore) and the source was just checked to be a server, so
+   * no user can inject either line. */
+  if (rename_services_ac(cptr, sptr, parc, parv))
+    return 0;
+
   if (feature_bool(FEAT_EXTENDED_ACCOUNTS)) {
     if (strlen(parv[2]) != 1)
       return protocol_violation(cptr, "ACCOUNT detected invalid subcommand token "
@@ -175,34 +197,40 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
         assert(0 != cli_user(acptr)->account[0]);
 
         exit_ghost = bounce_account_deauth_apply(acptr);
+        /* Account bans (~a:) no longer match: the verdicts cached for the
+         * removed account go (a member of ours; a remote one caches none
+         * here). */
+        if (MyConnect(acptr))
+          member_ban_cache_clear(acptr);
 
         {
           char ac_msgid[64] = "";
+          uint64_t ac_time = 0;
           if (feature_bool(FEAT_MSGID)) {
             if (cli_s2s_msgid(cptr)[0])
               ircd_strncpy(ac_msgid, cli_s2s_msgid(cptr), sizeof(ac_msgid));
             else
               generate_msgid(ac_msgid, sizeof(ac_msgid));
-            sendcmdto_set_client_msgid(ac_msgid);
+            /* The event's one time: the link's with its msgid, else the
+             * minted msgid's. */
+            ac_time = history_event_time_ms(cli_s2s_msgid(cptr)[0] ? cptr : NULL);
+            sendcmdto_set_client_event(ac_msgid, ac_time);
           }
-          sendcmdto_common_channels_capab_butone(acptr, CMD_ACCOUNT, acptr, CAP_ACCNOTIFY, CAP_NONE,
-                                                 "*");
+          /* account-notify: the observers, and the user's own
+           * connections ("including themselves"). */
+          sendcmdto_common_channels_capab_session(acptr, CMD_ACCOUNT, CAP_ACCNOTIFY,
+                                                  "*");
           sendcmdto_set_client_msgid(NULL);
 
           /* Set S2S tags before relay so downstream servers reuse this msgid */
           if (ac_msgid[0]) {
-            uint64_t ac_time = cli_s2s_time_ms(cptr) ? cli_s2s_time_ms(cptr) : 0;
-            if (!ac_time) {
-              struct timeval tv;
-              gettimeofday(&tv, NULL);
-              ac_time = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-            }
             sendcmdto_set_s2s_tags(ac_time, ac_msgid);
             sendcmdto_want_s2s_tags(1);
           }
         }
 
         sendcmdto_serv_butone(sptr, CMD_ACCOUNT, cptr, "%C U", acptr);
+        sendcmdto_set_client_msgid(NULL);   /* the time set_s2s_tags() armed */
 
         /* A local held ghost has nothing left to revive into once its
          * account is gone; it leaves now that the clear has been relayed
@@ -245,6 +273,11 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
           ircd_strncpy(cli_user(acptr)->account, parv[3], ACCOUNTLEN + 1);
           SetAccount(acptr);
+          /* Account bans (~a:) match by account: a member of ours forgets
+           * the verdicts cached for its previous account.  (A remote
+           * user's memberships cache nothing here.) */
+          if (MyConnect(acptr))
+            member_ban_cache_clear(acptr);
 
           /* Count this member's channels only on a false->true account
            * transition.  An account CHANGE ('M') arrives with the user
@@ -254,14 +287,52 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
           if (!was_account)
             channel_account_adjust(acptr, +1);
 
-          /* Strict-presence anchor transfer: R = session->account,
-           * M = account rename. */
+          /* Strict-presence anchor transfer: R = session->account, with
+           * the open interval's start.  An M is one of two things, told
+           * apart by the line's SOURCE, which every relay keeps (this
+           * function's and stock master's both relay with sptr): services
+           * RENAMING the account (X3's RENAME, irc_rename(), from its own
+           * server) -- the same owner, so the start carries over -- or the
+           * user's OWN server announcing that the user re-authenticated to
+           * a DIFFERENT account (sasl_broadcast_account()) -- the new
+           * account was not there before, so it is present from now on,
+           * never earlier.  Only the user's server can announce its
+           * re-authentication; a services server is never a user's
+           * server. */
           if (!was_account)
             presence_anchor_transfer(acptr, cli_session_id(acptr), 1,
                                      cli_user(acptr)->account, 0);
           else
-            presence_anchor_transfer(acptr, presence_old_acct, 0,
-                                     cli_user(acptr)->account, 0);
+            presence_anchor_move(acptr, presence_old_acct, 0,
+                                 cli_user(acptr)->account, 0,
+                                 sptr != cli_user(acptr)->server);
+
+          /* A switch announced for a client this server holds as a
+           * connection of a bouncer session: the user's own server refuses
+           * those (sasl_reauth_refused()), so only an older build, a race
+           * or a bug sends it.  Applied all the same -- ignored, the
+           * account would differ here from everywhere else -- and told:
+           * the session and its devices stay on the old account.  No
+           * repair is attempted. */
+          if (was_account && sptr == cli_user(acptr)->server
+              && (bounce_client_in_session(acptr) || IsBouncerHold(acptr))) {
+            static time_t member_switch_rate;
+
+            log_write(LS_USER, L_WARNING, 0, "ACCOUNT: %s changed the account "
+                      "of %C, a connection of a bouncer session (%s), from %s "
+                      "to %s: the session keeps the old account",
+                      cli_name(sptr), acptr, cli_session_id(acptr),
+                      presence_old_acct, cli_user(acptr)->account);
+            sendto_opmask_butone_ratelimited(0, SNO_NETWORK, &member_switch_rate,
+                                             "ACCOUNT: %s changed the account of "
+                                             "%C, a connection of a bouncer "
+                                             "session (%s), from %s to %s: the "
+                                             "session keeps the old account",
+                                             cli_name(sptr), acptr,
+                                             cli_session_id(acptr),
+                                             presence_old_acct,
+                                             cli_user(acptr)->account);
+          }
         }
 
         if (parc > 4) {
@@ -294,24 +365,26 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
         {
           char ac_msgid[64] = "";
+          uint64_t ac_time = 0;
           if (feature_bool(FEAT_MSGID)) {
             if (cli_s2s_msgid(cptr)[0])
               ircd_strncpy(ac_msgid, cli_s2s_msgid(cptr), sizeof(ac_msgid));
             else
               generate_msgid(ac_msgid, sizeof(ac_msgid));
-            sendcmdto_set_client_msgid(ac_msgid);
+            /* The event's one time: the link's with its msgid, else the
+             * minted msgid's. */
+            ac_time = history_event_time_ms(cli_s2s_msgid(cptr)[0] ? cptr : NULL);
+            sendcmdto_set_client_event(ac_msgid, ac_time);
           }
-          sendcmdto_common_channels_capab_butone(acptr, CMD_ACCOUNT, acptr, CAP_ACCNOTIFY, CAP_NONE,
-                                                 "%s", cli_user(acptr)->account);
+          /* account-notify: the observers, and the user's own
+           * connections ("including themselves"), before the host
+           * changes below -- the line every one of them gets is the
+           * same. */
+          sendcmdto_common_channels_capab_session(acptr, CMD_ACCOUNT, CAP_ACCNOTIFY,
+                                                  "%s", cli_user(acptr)->account);
           sendcmdto_set_client_msgid(NULL);
 
           if (ac_msgid[0]) {
-            uint64_t ac_time = cli_s2s_time_ms(cptr) ? cli_s2s_time_ms(cptr) : 0;
-            if (!ac_time) {
-              struct timeval tv;
-              gettimeofday(&tv, NULL);
-              ac_time = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-            }
             sendcmdto_set_s2s_tags(ac_time, ac_msgid);
             sendcmdto_want_s2s_tags(1);
           }
@@ -327,6 +400,7 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
         else
           sendcmdto_serv_butone(sptr, CMD_ACCOUNT, cptr, "%C %c %s",
                                 acptr, type, parv[3]);
+        sendcmdto_set_client_msgid(NULL);   /* the time set_s2s_tags() armed */
       }
 
       if (((feature_int(FEAT_HOST_HIDING_STYLE) == 1) ||
@@ -363,30 +437,13 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
                       parv[1], parv[2], parv[3], parv[4], parv[5]);
       return 0;
     } else if (type == 'A' || type == 'D') {
-      /* LOC Replies (A=accept, D=deny) or Rename Permission Replies */
+      /* LOC Replies (A=accept, D=deny).  A rename permission reply has
+       * the same two letters, and carries the explicit RENAME
+       * discriminator (parv[3]) so that its cookie is never looked up as
+       * a server numeric here (F2); rename_services_ac() above has
+       * already taken it. */
       if (parc < 3)
         return need_more_params(sptr, "ACCOUNT");
-
-      /* Rename reply carries the explicit RENAME discriminator (parv[3]);
-       * route by cookie without FindNServer so a decimal cookie can't
-       * alias a server numeric (F2). */
-      if (parc > 3 && !ircd_strcmp(parv[3], "RENAME")) {
-        unsigned int cookie = atoi(parv[1]);
-        struct PendingRename *pr = pending_rename_find(cookie);
-
-        if (pr) {
-          if (type == 'A') {
-            Debug((DEBUG_DEBUG, "ACCOUNT rename allow cookie=%u", cookie));
-            pending_rename_complete(pr);
-          } else {
-            /* Deny response: parv[4] contains the reason (trailing param) */
-            const char *reason = (parc > 4) ? parv[4] : "Permission denied";
-            Debug((DEBUG_DEBUG, "ACCOUNT rename deny cookie=%u reason=%s", cookie, reason));
-            pending_rename_deny(pr, reason);
-          }
-        }
-        return 0;
-      }
 
       /* First check if this is a server numeric (LOC reply) */
       acptr = FindNServer(parv[1]);
@@ -441,10 +498,13 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
       MyFree(cli_loc(acptr));
 
+      /* Let registration go on.  Its result says whether acptr survived
+       * it (CPTR_KILLED when registration exited the client, or a
+       * bouncer revive freed it); cptr is the server link, so it must
+       * not be returned from here. */
       if (cli_auth(acptr))
-        return auth_set_account(cli_auth(acptr), cli_user(acptr)->account);
-      else
-        return 0;
+        auth_set_account(cli_auth(acptr), cli_user(acptr)->account);
+      return 0;
     } else {
       return protocol_violation(cptr, "ACCOUNT sub-type '%s' not implemented",
                                 parv[2]);
@@ -479,6 +539,8 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
     ircd_strncpy(cli_user(acptr)->account, parv[2], ACCOUNTLEN + 1);
     SetAccount(acptr);
+    if (MyConnect(acptr))
+      member_ban_cache_clear(acptr);   /* account bans match it now */
     /* Chathistory-gate parity with the EXTENDED_ACCOUNTS branch: count
      * the member's channels (the !IsAccount bail above guarantees this
      * is a false->true transition). */
@@ -489,24 +551,22 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
     {
       char ac_msgid[64] = "";
+      uint64_t ac_time = 0;
       if (feature_bool(FEAT_MSGID)) {
         if (cli_s2s_msgid(cptr)[0])
           ircd_strncpy(ac_msgid, cli_s2s_msgid(cptr), sizeof(ac_msgid));
         else
           generate_msgid(ac_msgid, sizeof(ac_msgid));
-        sendcmdto_set_client_msgid(ac_msgid);
+        /* The event's one time: the link's with its msgid, else the
+         * minted msgid's. */
+        ac_time = history_event_time_ms(cli_s2s_msgid(cptr)[0] ? cptr : NULL);
+        sendcmdto_set_client_event(ac_msgid, ac_time);
       }
-      sendcmdto_common_channels_capab_butone(acptr, CMD_ACCOUNT, acptr, CAP_ACCNOTIFY, CAP_NONE,
-                                             "%s", cli_user(acptr)->account);
+      sendcmdto_common_channels_capab_session(acptr, CMD_ACCOUNT, CAP_ACCNOTIFY,
+                                              "%s", cli_user(acptr)->account);
       sendcmdto_set_client_msgid(NULL);
 
       if (ac_msgid[0]) {
-        uint64_t ac_time = cli_s2s_time_ms(cptr) ? cli_s2s_time_ms(cptr) : 0;
-        if (!ac_time) {
-          struct timeval tv;
-          gettimeofday(&tv, NULL);
-          ac_time = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-        }
         sendcmdto_set_s2s_tags(ac_time, ac_msgid);
         sendcmdto_want_s2s_tags(1);
       }
@@ -521,6 +581,7 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
                           cli_user(acptr)->acc_create ? "%C %s %Tu" : "%C %s",
                           acptr, cli_user(acptr)->account,
                           cli_user(acptr)->acc_create);
+    sendcmdto_set_client_msgid(NULL);   /* the time set_s2s_tags() armed */
     /* Our connection's login: the account's modes (push-2 final fix
      * wave, I-1), as the extended form above. */
     metadata_mode_sync_restore(acptr, 1);

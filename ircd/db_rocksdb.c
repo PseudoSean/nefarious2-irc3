@@ -114,9 +114,14 @@ struct db_iter {
 /* Error tracking                                                       */
 /* -------------------------------------------------------------------- */
 
+/* A muted thread (a thread pool worker reading the store, see
+ * log_thread_mute) leaves last_error alone: the main thread writes and
+ * prints it unlocked, so a worker's write could tear it.  The worker's
+ * caller still sees the failure in the return code and reports it on the
+ * main thread. */
 static void env_record_error(struct db_env *env, const char *where, const char *errptr)
 {
-  if (!env)
+  if (!env || log_thread_muted())
     return;
   ircd_snprintf(NULL, env->last_error, sizeof env->last_error,
                 "%s: %s", where, errptr ? errptr : "(unknown)");
@@ -336,6 +341,15 @@ int db_env_open(const char *path,
     rocksdb_options_set_write_buffer_size(env->db_opts, opts->write_buffer_bytes);
   if (opts && opts->random_access)
     rocksdb_options_set_advise_random_on_open(env->db_opts, 1);
+  if (opts && opts->max_total_wal_bytes)
+    rocksdb_options_set_max_total_wal_size(env->db_opts,
+                                           opts->max_total_wal_bytes);
+  /* RocksDB's info log (LOG, renamed LOG.old.<ts> at every open): left at
+   * the library defaults it kept 1000 old files, unbounded in size, with
+   * periodic stats dumps at INFO.  Keep a few, roll them, log warnings. */
+  rocksdb_options_set_info_log_level(env->db_opts, 2 /* WARN_LEVEL */);
+  rocksdb_options_set_keep_log_file_num(env->db_opts, 10);
+  rocksdb_options_set_max_log_file_size(env->db_opts, 16UL * 1024 * 1024);
 
   env->wopts_normal = rocksdb_writeoptions_create();
   rocksdb_writeoptions_set_sync(env->wopts_normal, 0);
@@ -493,16 +507,18 @@ void db_env_close(struct db_env *env)
   MyFree(env);
 }
 
+/* A durable sync is an fsync of the WAL: every write has gone to it
+ * (write()n, not fsynced, under wopts_normal) before rocksdb_write
+ * returned, for every CF.  This used to be rocksdb_flush() -- a memtable
+ * flush of the DEFAULT CF only, waiting out any write stall, which left
+ * the other CFs' writes as unsynced as before (history_shutdown()'s "final
+ * sync" fsynced nothing on the bed). */
 int db_env_sync(struct db_env *env)
 {
   char *err = NULL;
-  rocksdb_flushoptions_t *fopts;
   if (!env || !env->db)
     return DB_ERR_OTHER;
-  fopts = rocksdb_flushoptions_create();
-  rocksdb_flushoptions_set_wait(fopts, 1);
-  rocksdb_flush(env->db, fopts, &err);
-  rocksdb_flushoptions_destroy(fopts);
+  rocksdb_flush_wal(env->db, 1, &err);
   if (err) {
     int rc = translate_errptr(err);
     env_record_error(env, "flush", err);

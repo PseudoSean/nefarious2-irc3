@@ -17,24 +17,26 @@
  *
  * Specification: https://github.com/ircv3/ircv3-specifications/pull/503
  *
- * Phase 1 subcommands:
+ * The specification's subcommands:
  *   STATUS                  - query effective hold state
  *   GET                     - alias for STATUS (per draft)
  *   SET ON|OFF|DEFAULT      - set the persistence preference
+ * and the fork's extras, announced by evilnet.github.io/persistence and
+ * open to every connection: ATTACH, DETACH, LIST, PROFILE, REPLAY.
  *
  * Reply form:
  *   :<server> PERSISTENCE STATUS ON|OFF
- *   :<server> PERSISTENCE SET ON|OFF|DEFAULT
+ *   :<server> PERSISTENCE SET ON|OFF|DEFAULT   (before the STATUS; see
+ *                                               send_set_echo())
  *
  * Storage is the existing `draft/persistence/hold` metadata key (PRIVATE):
  *   ON      -> draft/persistence/hold = "1"
  *   OFF     -> draft/persistence/hold = "0"
  *   DEFAULT -> key deleted; falls back to FEAT_BOUNCER_DEFAULT_HOLD
  *
- * The `bouncer/` prefix is registered as server-managed (see
- * metadata.c::metadata_key_is_server_managed) so client-initiated
- * METADATA SET on this key is refused; PERSISTENCE is the supported
- * interface.
+ * The key is server-managed (metadata.c::metadata_key_is_server_managed),
+ * so client-initiated METADATA SET on it is refused; PERSISTENCE is the
+ * supported interface.
  */
 #include "config.h"
 
@@ -160,16 +162,29 @@ static const char *persistence_state_keyword(struct Client *cptr)
  *
  * Wire form: `:<server> PERSISTENCE <what> <state>`
  *
- * Uses sendrawto_one because PERSISTENCE has no S2S token registered
- * in msg.h yet — Phase 1 is client-facing only.
+ * Raw (PERSISTENCE has no S2S token registered in msg.h yet -- Phase 1
+ * is client-facing only), as part of the answer: sendrawto_one_answer().
  */
 static void send_persistence_reply(struct Client *to, const char *what,
                                    const char *state)
 {
   if (!to || !MyConnect(to))
     return;
-  sendrawto_one(to, ":%s PERSISTENCE %s %s",
+  sendrawto_one_answer(to, ":%s PERSISTENCE %s %s",
                 cli_name(&me), what, state);
+}
+
+/** The "PERSISTENCE SET <state>" line a SET is answered with before its
+ * STATUS.  The spec answers SET with the STATUS alone; this line is the
+ * fork's (Seance shows it), so only a connection that negotiated
+ * evilnet.github.io/persistence gets it, or any while
+ * PERSISTENCE_DRAFT_EXTRAS keeps the old behaviour for clients written
+ * against it. */
+static void send_set_echo(struct Client *to, const char *state)
+{
+  if (CapOwnHas(to, CAP_EVILNET_PERSISTENCE)
+      || feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS))
+    send_persistence_reply(to, "SET", state);
 }
 
 /** Public accessor for the resolved auto-replay state.  Used by
@@ -221,9 +236,11 @@ void persistence_send_status(struct Client *to)
   if (!to || !MyConnect(to))
     return;
   persistence_client_setting(to, client_setting, sizeof(client_setting));
-  sendrawto_one(to, ":%s PERSISTENCE STATUS %s %s",
-                cli_name(&me), client_setting,
-                persistence_state_keyword(to));
+  /* inside the answer's batch (registration's, or the PERSISTENCE
+   * command's: sendrawto_one_answer()) */
+  sendrawto_one_answer(to, ":%s PERSISTENCE STATUS %s %s",
+                       cli_name(&me), client_setting,
+                       persistence_state_keyword(to));
 }
 
 /** Send the STATUS of a hold turned off: client-setting OFF, effective
@@ -233,7 +250,7 @@ static void persistence_send_status_off(struct Client *to)
 {
   if (!to || !MyConnect(to))
     return;
-  sendrawto_one(to, ":%s PERSISTENCE STATUS OFF OFF", cli_name(&me));
+  sendrawto_one_answer(to, ":%s PERSISTENCE STATUS OFF OFF", cli_name(&me));
 }
 
 /** Handle STATUS / GET subcommand.  Both report the effective state. */
@@ -308,7 +325,7 @@ static int persistence_cmd_set(struct Client *sptr, int parc, char *parv[])
      * reply sends the STATUS itself, after the SET line. */
     if (!bounce_get_session(sptr))
       bounce_hold_on(sptr, 0, NULL);
-    send_persistence_reply(sptr, "SET", "ON");
+    send_set_echo(sptr, "ON");
     persistence_send_status(sptr);
     return 0;
   }
@@ -328,7 +345,7 @@ static int persistence_cmd_set(struct Client *sptr, int parc, char *parv[])
      * primary carries on outside it, every device of it goes. */
     if (session)
       bounce_member_end(session, sptr, sptr, BOUNCE_MEMBER_END_HOLD_OFF, NULL);
-    send_persistence_reply(sptr, "SET", "OFF");
+    send_set_echo(sptr, "OFF");
     /* A carried end is the holder's to apply: nothing here is OFF yet, so
      * the status is the outcome the reply promises. */
     if (carried)
@@ -341,7 +358,7 @@ static int persistence_cmd_set(struct Client *sptr, int parc, char *parv[])
   if (0 == ircd_strcmp(arg, "DEFAULT")) {
     metadata_account_write(&me, cli_account(sptr), "draft/persistence/hold",
                            NULL, METADATA_VIS_PRIVATE);
-    send_persistence_reply(sptr, "SET", "DEFAULT");
+    send_set_echo(sptr, "DEFAULT");
     persistence_send_status(sptr);
     return 0;
   }
@@ -363,10 +380,10 @@ static void persistence_list_cb(const char *name, const char *parent, void *cook
 {
   struct persistence_list_ctx *ctx = (struct persistence_list_ctx *)cookie;
   if (parent && parent[0])
-    sendrawto_one(ctx->to, ":%s PERSISTENCE PROFILE %s parent=%s",
+    sendrawto_one_answer(ctx->to, ":%s PERSISTENCE PROFILE %s parent=%s",
                   cli_name(&me), name, parent);
   else
-    sendrawto_one(ctx->to, ":%s PERSISTENCE PROFILE %s",
+    sendrawto_one_answer(ctx->to, ":%s PERSISTENCE PROFILE %s",
                   cli_name(&me), name);
   ctx->count++;
 }
@@ -382,7 +399,7 @@ static int persistence_cmd_profile_list(struct Client *sptr)
               "Failed to enumerate profiles");
     return 0;
   }
-  sendrawto_one(sptr, ":%s PERSISTENCE PROFILE ENDOFLIST",
+  sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE ENDOFLIST",
                 cli_name(&me));
   return 0;
 }
@@ -420,7 +437,7 @@ static int persistence_cmd_profile_create(struct Client *sptr,
                   "PROFILE CREATE %s", name);
     return 0;
   }
-  sendrawto_one(sptr, ":%s PERSISTENCE PROFILE CREATED %s parent=%s",
+  sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE CREATED %s parent=%s",
                 cli_name(&me), name,
                 (parent && parent[0]) ? parent : PERSISTENCE_PROFILE_DEFAULT);
   return 0;
@@ -454,7 +471,7 @@ static int persistence_cmd_profile_delete(struct Client *sptr,
                   "PROFILE DELETE %s", name);
     return 0;
   }
-  sendrawto_one(sptr, ":%s PERSISTENCE PROFILE DELETED %s",
+  sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE DELETED %s",
                 cli_name(&me), name);
   return 0;
 }
@@ -464,6 +481,7 @@ static int persistence_cmd_profile_rename(struct Client *sptr,
 {
   const char *old_name;
   const char *new_name;
+  int rc;
 
   if (parc < 5) {
     send_fail(sptr, "PERSISTENCE", "INVALID_PARAMETERS", "PROFILE RENAME",
@@ -486,13 +504,20 @@ static int persistence_cmd_profile_rename(struct Client *sptr,
                   "PROFILE RENAME %s %s", old_name, new_name);
     return 0;
   }
-  if (persistence_profile_rename(cli_account(sptr), old_name, new_name) < 0) {
+  rc = persistence_profile_rename(cli_account(sptr), old_name, new_name);
+  if (rc == PERSISTENCE_PROFILE_BADKEY) {
+    send_fail_ctx(sptr, "PERSISTENCE", "INVALID_PARAMETERS",
+                  "A setting's key would be too long under the new name",
+                  "PROFILE RENAME %s %s", old_name, new_name);
+    return 0;
+  }
+  if (rc < 0) {
     send_fail_ctx(sptr, "PERSISTENCE", "INTERNAL_ERROR",
                   "Profile rename failed",
                   "PROFILE RENAME %s %s", old_name, new_name);
     return 0;
   }
-  sendrawto_one(sptr, ":%s PERSISTENCE PROFILE RENAMED %s %s",
+  sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE RENAMED %s %s",
                 cli_name(&me), old_name, new_name);
   return 0;
 }
@@ -535,10 +560,10 @@ static int persistence_cmd_profile_get(struct Client *sptr,
       return 0;
     }
     if (value[0])
-      sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
+      sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
                     cli_name(&me), name, key, value);
     else
-      sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s",
+      sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s",
                     cli_name(&me), name, key);
     return 0;
   }
@@ -552,10 +577,10 @@ static int persistence_cmd_profile_get(struct Client *sptr,
     return 0;
   }
   if (rc == 0)
-    sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
+    sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
                   cli_name(&me), name, key, value);
   else
-    sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s",
+    sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s",
                   cli_name(&me), name, key);
   return 0;
 }
@@ -566,6 +591,7 @@ static int persistence_cmd_profile_set(struct Client *sptr,
   const char *name;
   const char *key;
   const char *value = NULL;
+  int rc;
 
   if (parc < 6) {
     send_fail(sptr, "PERSISTENCE", "INVALID_PARAMETERS", "PROFILE SET",
@@ -595,7 +621,6 @@ static int persistence_cmd_profile_set(struct Client *sptr,
   /* Special-case the `channels` key — set operations (+#x / -#x) and
    * DEFAULT (clear), not whole-value replacement. */
   if (0 == ircd_strcmp(key, "channels")) {
-    int rc;
     if (value == NULL) {
       rc = persistence_profile_channels_clear(cli_account(sptr), name);
     } else if (value[0] == '+') {
@@ -619,25 +644,31 @@ static int persistence_cmd_profile_set(struct Client *sptr,
       return 0;
     }
     if (value)
-      sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s channels %s",
+      sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s channels %s",
                     cli_name(&me), name, value);
     else
-      sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s channels",
+      sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s channels",
                     cli_name(&me), name);
     return 0;
   }
 
-  if (persistence_profile_set(cli_account(sptr), name, key, value) < 0) {
+  rc = persistence_profile_set(cli_account(sptr), name, key, value);
+  if (rc == PERSISTENCE_PROFILE_BADKEY) {
+    send_fail_ctx(sptr, "PERSISTENCE", "INVALID_PARAMETERS",
+                  "Setting key too long", "PROFILE SET %s %s", name, key);
+    return 0;
+  }
+  if (rc < 0) {
     send_fail_ctx(sptr, "PERSISTENCE", "INTERNAL_ERROR",
                   "Profile set failed (cycle, invalid value, or storage error)",
                   "PROFILE SET %s %s", name, key);
     return 0;
   }
   if (value)
-    sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
+    sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s :%s",
                   cli_name(&me), name, key, value);
   else
-    sendrawto_one(sptr, ":%s PERSISTENCE PROFILE %s %s",
+    sendrawto_one_answer(sptr, ":%s PERSISTENCE PROFILE %s %s",
                   cli_name(&me), name, key);
   return 0;
 }
@@ -696,7 +727,7 @@ static void persistence_send_replay_status(struct Client *to)
     return;
   persistence_replay_client_setting(to, client_setting, sizeof(client_setting));
   eff = persistence_effective_replay(to) ? "ON" : "OFF";
-  sendrawto_one(to, ":%s PERSISTENCE REPLAY STATUS %s %s",
+  sendrawto_one_answer(to, ":%s PERSISTENCE REPLAY STATUS %s %s",
                 cli_name(&me), client_setting, eff);
 }
 
@@ -991,11 +1022,11 @@ static int persistence_cmd_list(struct Client *sptr)
                     sess->hs_chancount == 1 ? "" : "s",
                     (i < sess->hs_chancount) ? " (list truncated)" : "");
 
-    sendrawto_one(sptr, ":%s PERSISTENCE SESSION %s %s %s %s :%s",
+    sendrawto_one_answer(sptr, ":%s PERSISTENCE SESSION %s %s %s %s :%s",
                   cli_name(&me), sess->hs_sessid, state, nick,
                   used ? chanbuf : "*", info);
   }
-  sendrawto_one(sptr, ":%s PERSISTENCE ENDOFLIST", cli_name(&me));
+  sendrawto_one_answer(sptr, ":%s PERSISTENCE ENDOFLIST", cli_name(&me));
   return 0;
 }
 
@@ -1012,11 +1043,31 @@ int m_persistence(struct Client *cptr, struct Client *sptr,
 
   sub = parv[1];
 
+  /* labeled-response: one labeled answer, whatever the subcommand sends
+   * (SET is answered by its reply and the STATUS; a hold turned on may
+   * join the account's session and send its channel state): one line
+   * carries the label, several are one labeled batch, none is ACKed --
+   * counted as they go out (labeled_batch_defer()). */
+  labeled_batch_defer(sptr);
+
   if (0 == ircd_strcmp(sub, "STATUS") || 0 == ircd_strcmp(sub, "GET"))
     return persistence_cmd_status(sptr);
 
   if (0 == ircd_strcmp(sub, "SET"))
     return persistence_cmd_set(sptr, parc, parv);
+
+  /* Everything below is ours, not the spec's (N027), which says
+   * "Implementations SHOULD ignore unrecognized subcommands, to be
+   * compatible with future extensions of this specification": the
+   * command is meant to be extended.  evilnet.github.io/persistence
+   * announces these subcommands (and names the restore batch); it does
+   * not gate them, and neither does PERSISTENCE_DRAFT_EXTRAS.  A bouncer
+   * user whose client knows neither cap must still be able to
+   * /quote PERSISTENCE REPLAY SET OFF, and the spec's own SET needs no
+   * cap either.  A gate would protect nothing: each handler requires
+   * the account (ATTACH and LIST also take a completed SASL exchange
+   * before registration) and acts on that account's own sessions and
+   * settings only. */
 
   if (0 == ircd_strcmp(sub, "PROFILE"))
     return persistence_cmd_profile(sptr, parc, parv);
@@ -1033,6 +1084,10 @@ int m_persistence(struct Client *cptr, struct Client *sptr,
   if (0 == ircd_strcmp(sub, "LIST"))
     return persistence_cmd_list(sptr);
 
+  /* A subcommand this server does not have is answered with a FAIL, as
+   * it always has been, so a client (or a person at /quote) is not left
+   * waiting; the spec's SHOULD-ignore is what lets a peer that does not
+   * know these extras carry on. */
   send_fail_ctx(sptr, "PERSISTENCE", "INVALID_PARAMETERS",
                 "Unknown PERSISTENCE subcommand",
                 "%s", sub);

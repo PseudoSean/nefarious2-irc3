@@ -383,14 +383,26 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   if (cli_listing(sptr))            /* Already listing ? */
   {
-    /* Close any labeled-response batch from the previous LIST */
-    if (cli_listing(sptr)->batch_id[0] && has_active_batch(sptr))
+    int abort_only = (parc < 2 || 0 == ircd_strcmp("STOP", parv[1]));
+
+    /* Close any labeled-response batch from the previous LIST (its own,
+     * detached from the stack: send.c's nesting model) */
+    if (cli_listing(sptr)->batch_id[0]) {
+      batch_resume(sptr, cli_listing(sptr)->batch_id);
       send_batch_end(sptr);
+    }
     MyFree(cli_listing(sptr));
     cli_listing(sptr) = 0;
+    /* This line's answer starts with the abort's RPL_LISTEND.  LIST or
+     * LIST STOP: that one line, labeled.  A new LIST: the abort's 323 and
+     * the whole new listing, one labeled batch -- opened before the 323,
+     * which would otherwise take the label and leave the listing unlabeled
+     * and unbatched (labeled_batch_start() below is then a no-op). */
+    if (!abort_only)
+      labeled_batch_start(sptr);
     send_reply(sptr, RPL_LISTEND);
     update_write(sptr);
-    if (parc < 2 || 0 == ircd_strcmp("STOP", parv[1]))
+    if (abort_only)
       return 0;                 /* Let LIST or LIST STOP abort a listing. */
   }
 
@@ -414,6 +426,10 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
   }
 
+  /* One labeled-response batch for the whole answer, RPL_LISTSTART
+   * included (a label answers one line or one batch); parse_client() ends
+   * it with the line, or the asynchronous LIST takes it over below. */
+  labeled_batch_start(sptr);
   send_reply(sptr, RPL_LISTSTART);
 
   if (!show_channels)
@@ -424,31 +440,25 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       cli_listing(sptr) = (struct ListingArgs*) MyMalloc(sizeof(struct ListingArgs));
       assert(0 != cli_listing(sptr));
       memcpy(cli_listing(sptr), &args, sizeof(struct ListingArgs));
-      /* Open labeled-response batch for async LIST — stays open across event loop iterations */
+      /* Open labeled-response batch for async LIST — stays open across
+       * event loop iterations.  It is the LIST's own: taken off the
+       * connection's stack once opened (batch_detach) and put back only
+       * while list_next_channels() sends into it, so a later line is
+       * never nested in it nor disturbs it (send.c's nesting model). */
       cli_listing(sptr)->batch_id[0] = '\0';
-      if (MyConnect(sptr) && cli_label(sptr)[0] &&
-          feature_bool(FEAT_CAP_labeled_response) &&
-          CapActive(sptr, CAP_LABELEDRESP) &&
-          feature_bool(FEAT_CAP_batch) && CapActive(sptr, CAP_BATCH)) {
-        send_batch_start(sptr, "labeled-response");
-        ircd_strncpy(cli_listing(sptr)->batch_id, cli_batch_id(sptr),
+      if (cli_labeled_batch(sptr))
+        batch_detach(sptr, cli_listing(sptr)->batch_id,
                      sizeof(cli_listing(sptr)->batch_id));
-      }
       list_next_channels(sptr);
       return 0;
     }
-    /* Sanity fail — sync path */
-    {
-      int lb = labeled_batch_start(sptr);
-      send_reply(sptr, RPL_LISTEND);
-      if (lb) labeled_batch_end(sptr);
-    }
+    /* Sanity fail — sync path (in the line's labeled batch) */
+    send_reply(sptr, RPL_LISTEND);
     return 0;
   }
 
-  /* Specific channel names — sync path */
+  /* Specific channel names — sync path (in the line's labeled batch) */
   {
-    int lb = labeled_batch_start(sptr);
     for (; (name = ircd_strtok(&p, parv[1], ",")); parv[1] = 0)
     {
       chptr = FindChannel(name);
@@ -460,7 +470,6 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
                    chptr->users - number_of_zombies(chptr), chptr->topic);
     }
     send_reply(sptr, RPL_LISTEND);
-    if (lb) labeled_batch_end(sptr);
   }
   return 0;
 }

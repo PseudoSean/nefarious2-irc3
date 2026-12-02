@@ -81,8 +81,11 @@
  */
 #include "config.h"
 
+#include "bouncer_session.h"
 #include "channel.h"
+#include "chathistory_presence.h"
 #include "client.h"
+#include "destruct_event.h"
 #include "hash.h"
 #include "history.h"
 #include "ircd.h"
@@ -93,13 +96,16 @@
 #include "ircd_string.h"
 #include "list.h"
 #include "match.h"
+#include "metadata_sync.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
 #include "s_conf.h"
 #include "s_misc.h"
 #include "send.h"
+#include "s_user.h"
 #include "struct.h"
+#include "sys.h"
 #include "ircd_snprintf.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
@@ -125,7 +131,20 @@ netride_modes(int parc, char **parv, const char *curr_key)
       if (--parc > 0 && strcmp(curr_key, *++parv))
         result |= MODE_KEY;
       break;
+    /* Every other letter mode_parse() gives a parameter to while adding
+     * (channel.c, the BURST takes the same path): the limit and redirect
+     * l L, the op-level passwords A U, the lists b e and the prefixes o h
+     * v.  Pass over theirs, so 'k' compares its own.  No exmode takes
+     * one. */
     case 'l':
+    case 'L':
+    case 'A':
+    case 'U':
+    case 'b':
+    case 'e':
+    case 'o':
+    case 'h':
+    case 'v':
       if (--parc > 0)
         ++parv;
       break;
@@ -159,6 +178,273 @@ netride_exmodes(int parc, char **parv, const char *curr_key)
     }
   }
   return result;
+}
+
+/** Whether a BURST's winning modes shut @a victim out of the channel (the
+ * Net Rider rule): a key it did not match, or +i/+r/+a/+O/+Z it does not
+ * pass.  @a victim is never a bouncer device on its own: +Z holds a
+ * session to the join rule (m_join.c), under which a session with any
+ * plaintext connection is plaintext.
+ * @param[in] victim A local user, a session's primary when it is in one.
+ * @param[in] check_modes netride_modes() of the BURST.
+ * @param[in] check_exmodes netride_exmodes() of the BURST.
+ * @return Non-zero when @a victim rides out. */
+static int
+netride_kicks(struct Client *victim, int check_modes, int check_exmodes)
+{
+  if (check_modes & MODE_KEY)
+    return 1;
+  if ((check_modes & MODE_INVITEONLY) && !IsAnOper(victim))
+    return 1;
+  if ((check_modes & MODE_REGONLY) && !IsAccount(victim))
+    return 1;
+  if ((check_exmodes & EXMODE_ADMINONLY) && !IsAdmin(victim))
+    return 1;
+  if ((check_exmodes & EXMODE_OPERONLY) && !IsAnOper(victim))
+    return 1;
+  if ((check_exmodes & EXMODE_SSLONLY)
+      && (!IsSSL(victim) || bounce_session_has_plaintext(victim)))
+    return 1;
+  return 0;
+}
+
+/** A Net Rider KICK ms_burst() made, kept until the channel has taken the
+ * BURST's TS and modes: its row is stored then, under the surviving
+ * incarnation, unless the merged channel is +P. */
+struct NetRiderKick {
+  char nick[NICKLEN + 1];       /**< The kicked member, as the KICK named it. */
+  char msgid[64];               /**< The KICK's msgid ("" with msgids off). */
+  uint64_t ms;                  /**< The KICK's time (0 with msgids off). */
+  int wanted;                   /**< channel_store_wanted(chptr, 1) at the
+                                 *   KICK, the rider still a member (m1) */
+};
+
+/** The BURST lines ms_burst() relays for the one it received, in two
+ * forms: with op-levels for the peers that have them, and with "o" for
+ * the others.  What is relayed can be longer than what came in -- a short
+ * ban mask is expanded ("a" becomes "a!*@*"), a member's mode field can
+ * grow -- so it goes on as many lines as it needs, split as
+ * send_channel_modes() splits a channel's own BURST: each line starts
+ * "<source> B <channel> <timestamp>", the modes go on the first one, and
+ * members and bans continue on the next.  Each buffer holds at most one
+ * line, so no input overruns it. */
+struct BurstRelay {
+  struct Client *sptr;          /**< Source of the BURST. */
+  struct Client *cptr;          /**< The link it came from: not sent back. */
+  struct Channel *chptr;        /**< The channel. */
+  int room;                     /**< Bytes a line has after its prefix. */
+  int excepts;                  /**< Ban exceptions are relayed (EXCEPTS). */
+  int modes_pending;            /**< The modes are not on a line yet. */
+  int lines;                    /**< Lines sent so far. */
+  int nickpos, nickposo, banpos, expos;
+  char modestr[BUFSIZE], modestro[BUFSIZE];  /**< " +modes params" or "" */
+  char nickstr[BUFSIZE], nickstro[BUFSIZE];  /**< " nick[:mode],..." or "" */
+  char banstr[BUFSIZE];         /**< " :%ban ban" (and the separator
+                                 *   before the exceptions) or "" */
+  char exstr[BUFSIZE];          /**< "~ except except" or "" */
+};
+
+/** Start the relay of a BURST of @a chptr from @a sptr, received on
+ * @a cptr.  Called once the channel has its final timestamp. */
+static void burst_relay_init(struct BurstRelay *rl, struct Client *sptr,
+                             struct Client *cptr, struct Channel *chptr)
+{
+  char ts[24];
+  int prefix;
+
+  rl->sptr = sptr;
+  rl->cptr = cptr;
+  rl->chptr = chptr;
+  rl->excepts = feature_bool(FEAT_EXCEPTS);
+  rl->modes_pending = rl->lines = 0;
+  rl->nickpos = rl->nickposo = rl->banpos = rl->expos = 0;
+  rl->modestr[0] = rl->modestro[0] = '\0';
+  ircd_snprintf(0, ts, sizeof(ts), "%Tu", chptr->creationtime);
+  /* "<source> B <channel> <ts>", the source a numnick of at most
+   * NUMNICKLEN characters; a line is at most BUFSIZE - 2 before CR LF. */
+  prefix = NUMNICKLEN + 3 + strlen(chptr->chname) + 1 + strlen(ts);
+  rl->room = IRCD_MAX(BUFSIZE - 2 - prefix, 0);
+}
+
+/** Whether the line being built has nothing on it. */
+static int burst_relay_empty(const struct BurstRelay *rl)
+{
+  return !rl->modes_pending && !rl->nickpos && !rl->nickposo
+    && !rl->banpos && !rl->expos;
+}
+
+/** Bytes the line being built takes, in its longer form. */
+static int burst_relay_used(const struct BurstRelay *rl)
+{
+  int used = 0;
+
+  if (rl->modes_pending)
+    used += IRCD_MAX(strlen(rl->modestr), strlen(rl->modestro));
+  used += IRCD_MAX(rl->nickpos, rl->nickposo) + rl->banpos;
+  if (rl->excepts)
+    used += rl->expos;
+  return used;
+}
+
+/** Send the line built so far, in both forms, and start an empty one. */
+static void burst_relay_send(struct BurstRelay *rl)
+{
+  const char *modes = rl->modes_pending ? rl->modestr : "";
+  const char *modeso = rl->modes_pending ? rl->modestro : "";
+
+  rl->nickstr[rl->nickpos] = '\0';
+  rl->nickstro[rl->nickposo] = '\0';
+  rl->banstr[rl->banpos] = '\0';
+  rl->exstr[rl->expos] = '\0';
+
+  /* Send oplevels to servers with oplevels support. */
+  sendcmdto_flag_serv_butone(rl->sptr, CMD_BURST, rl->cptr, FLAG_OPLEVELS,
+                             FLAG_LAST_FLAG, "%H %Tu%s%s%s%s", rl->chptr,
+                             rl->chptr->creationtime, modes, rl->nickstr,
+                             rl->banstr, rl->excepts ? rl->exstr : "");
+  /* Send mode o to servers without oplevels support. */
+  sendcmdto_flag_serv_butone(rl->sptr, CMD_BURST, rl->cptr, FLAG_LAST_FLAG,
+                             FLAG_OPLEVELS, "%H %Tu%s%s%s%s", rl->chptr,
+                             rl->chptr->creationtime, modeso, rl->nickstro,
+                             rl->banstr, rl->excepts ? rl->exstr : "");
+
+  rl->modes_pending = 0;
+  rl->nickpos = rl->nickposo = rl->banpos = rl->expos = 0;
+  rl->lines++;
+}
+
+/** Make room for @a len more bytes on the line being built: when they do
+ * not fit, send the line and start a new one.
+ * @return Non-zero when a new line was started. */
+static int burst_relay_need(struct BurstRelay *rl, int len)
+{
+  if (burst_relay_empty(rl) || burst_relay_used(rl) + len <= rl->room)
+    return 0;
+  burst_relay_send(rl);
+  return 1;
+}
+
+/** Take the modes the BURST has set so far (@a mbuf) for the relay.
+ * They go on the next line sent; normally that is the first, as the mode
+ * parameters come before the members and bans. */
+static void burst_relay_modes(struct BurstRelay *rl, struct ModeBuf *mbuf)
+{
+  char modes[BUFSIZE], modeso[BUFSIZE];
+
+  modebuf_extract(mbuf, modes + 1, 1);
+  modebuf_extract(mbuf, modeso + 1, 0);
+  modes[0] = modes[1] ? ' ' : '\0';
+  modeso[0] = modeso[1] ? ' ' : '\0';
+  if (!strcmp(modes, rl->modestr) && !strcmp(modeso, rl->modestro))
+    return;
+  ircd_strncpy(rl->modestr, modes, sizeof(rl->modestr));
+  ircd_strncpy(rl->modestro, modeso, sizeof(rl->modestro));
+  rl->modes_pending = (modes[0] != '\0');
+}
+
+/** Relay a ban (@a except: a ban exception) the BURST added. */
+static void burst_relay_ban(struct BurstRelay *rl, const char *ban, int except)
+{
+  int len = strlen(ban);
+
+  if (except && !rl->excepts)
+    return;             /* not relayed without EXCEPTS */
+
+  /* " :%" opens the list, a space separates; an exception puts its
+   * separator in banstr and itself in exstr, after the "~ " that ends the
+   * bans. */
+  burst_relay_need(rl, (rl->banpos ? 1 : 3)
+                   + (except ? (rl->expos ? 1 : 2) : 0) + len);
+  if (rl->banpos + 3 + len >= (int)sizeof(rl->banstr)
+      || rl->expos + 2 + len >= (int)sizeof(rl->exstr))
+    return;             /* longer than a line: cannot happen */
+
+  if (!rl->banpos) {
+    memcpy(rl->banstr, " :%", 3);
+    rl->banpos = 3;
+  } else
+    rl->banstr[rl->banpos++] = ' ';
+
+  if (except) {
+    if (!rl->expos) {
+      memcpy(rl->exstr, "~ ", 2);
+      rl->expos = 2;
+    } else
+      rl->exstr[rl->expos++] = ' ';
+    memcpy(rl->exstr + rl->expos, ban, len);
+    rl->expos += len;
+  } else {
+    memcpy(rl->banstr + rl->banpos, ban, len);
+    rl->banpos += len;
+  }
+}
+
+/** Relay a member the BURST named: @a ent in the op-level form, @a ento
+ * in the "o" form, each with its separator, both from
+ * burst_member_entry().  The caller has made room with
+ * burst_relay_need(). */
+static void burst_relay_member(struct BurstRelay *rl, const char *ent,
+                               const char *ento)
+{
+  int len = strlen(ent), leno = strlen(ento);
+
+  if (rl->nickpos + len >= (int)sizeof(rl->nickstr)
+      || rl->nickposo + leno >= (int)sizeof(rl->nickstro))
+    return;             /* longer than a line: cannot happen */
+  memcpy(rl->nickstr + rl->nickpos, ent, len);
+  rl->nickpos += len;
+  memcpy(rl->nickstro + rl->nickposo, ento, leno);
+  rl->nickposo += leno;
+}
+
+/** Size of a member's relay entry: a separator, the numnick, and a mode
+ * field (':', 'v', 'h', and an op-level of up to ten digits). */
+#define BURST_ENTRY_LEN (1 + NUMNICKLEN + 3 + 10 + 1)
+
+/** A member's entry in the relayed member list, in both forms: the
+ * separator (@a first: ' ', else ','), @a nick, and a ":<mode>" field
+ * when its mode (@a mode, @a oplevel) is not the one the previous entry
+ * left (@a last_mode, @a last_oplevel), which are updated.  @a nick is a
+ * numnick findNUser() resolved, so at most NUMNICKLEN characters. */
+static void burst_member_entry(char *ent, char *ento, int first,
+                               const char *nick, int mode, int oplevel,
+                               int *last_mode, int *last_oplevel)
+{
+  char num[16];
+  int pos = 0, poso = 0;
+
+  ent[pos++] = ento[poso++] = first ? ' ' : ',';
+  for (; *nick && pos < 1 + NUMNICKLEN; nick++)
+    ent[pos++] = ento[poso++] = *nick;
+
+  if (mode != *last_mode) { /* if mode changed... */
+    *last_mode = mode;
+    *last_oplevel = oplevel;
+
+    ent[pos++] = ento[poso++] = ':'; /* add a specifier */
+    if (mode & CHFL_VOICE)
+      ent[pos++] = ento[poso++] = 'v';
+    if (mode & CHFL_HALFOP)
+      ent[pos++] = ento[poso++] = 'h';
+    if (mode & CHFL_CHANOP) {
+      if (oplevel != MAXOPLEVEL) {
+        ircd_snprintf(0, num, sizeof(num), "%u", oplevel);
+        memcpy(ent + pos, num, strlen(num));
+        pos += strlen(num);
+      } else
+        ent[pos++] = 'o';
+      ento[poso++] = 'o';
+    }
+  } else if (mode & CHFL_CHANOP && oplevel != *last_oplevel) {
+    /* if just op level changed... */
+    ent[pos++] = ento[poso++] = ':'; /* add a specifier */
+    ircd_snprintf(0, num, sizeof(num), "%u", oplevel - *last_oplevel);
+    memcpy(ent + pos, num, strlen(num));
+    pos += strlen(num);
+    ento[poso++] = 'o';
+    *last_oplevel = oplevel;
+  }
+  ent[pos] = ento[poso] = '\0';
 }
 
 /*
@@ -233,12 +519,21 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   struct ModeBuf modebuf, *mbuf = 0;
   struct Channel *chptr;
   time_t timestamp;
-  struct Membership *member, *nmember;
+  struct Membership *member;
   struct Ban *lp, **lp_p;
   unsigned int parse_flags = (MODE_PARSE_FORCE | MODE_PARSE_BURST);
-  int param, nickpos = 0, nickposo = 0, banpos = 0, expos = 0;
-  char modestr[BUFSIZE], modestro[BUFSIZE], nickstr[BUFSIZE];
-  char nickstro[BUFSIZE], banstr[BUFSIZE], exstr[BUFSIZE];
+  int param, banned = 0, excepted = 0;
+  struct BurstRelay relay;
+  struct NetRiderKick *riders = NULL;   /* this BURST's Net Rider KICKs */
+  int nriders = 0, riders_max = 0;
+  unsigned int wiped_exmode = 0;        /* our extended modes, at a TS loss */
+  int lost_persist = 0;                 /* our +z went at a TS loss */
+  unsigned int wipe_exmode = ~0u;       /* the extended modes a TS loss takes */
+
+  /* A channel's state from a server (its own, or relayed): a BURST from
+   * a user would be applied and relayed with the user as its source. */
+  if (!IsServer(sptr))
+    return protocol_violation(sptr, "BURST from non-server %s", cli_name(sptr));
 
   if (parc < 3)
     return protocol_violation(sptr,"Too few parameters for BURST");
@@ -286,7 +581,17 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       /* If one side of the net.junction does the above
          timestamp = chptr->creationtime, then the other
 	 side must do this: */
+      time_t old_ts = chptr->creationtime;
+
       chptr->creationtime = timestamp;	/* Use the same TS on both sides. */
+#ifdef USE_ROCKSDB
+      history_recv_reset(chptr);	/* another TS: W5 Task 9 fix round 1, M6 */
+#endif
+      /* Our EMPTY channel takes the other side's later timestamp: from
+       * here on it is the channel the other side made.  A relocation
+       * tombstone bound to ours -- as its own channel, or as its target
+       * -- does not follow it (m_rename.c). */
+      relocate_channel_restamped(chptr, old_ts);
     }
     /* In more complex cases, we might still end up with a
        creationtime desync of a few seconds, but that should
@@ -322,33 +627,82 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       {
         /* Clear any outstanding rogue invites */
         mode_invite_clear(chptr);
-        for (member = chptr->members; member; member = nmember)
+        /* Kick as netrider each local user the winning modes shut out
+         * (netride_kicks()).  A bouncer session is kicked once, as its
+         * primary: a device's alias membership is never kicked on its own
+         * -- the primary's removal takes its devices out with it
+         * (bounce_sync_alias_part()), and a KICK naming a device's numeric
+         * is unknown to a legacy peer (bouncer-architecture #10).
+         *
+         * A kick can take other members with it (those devices; every
+         * zombie, once only zombies are left) and can destroy the channel,
+         * so no member is held across one: after each kick the walk looks
+         * the channel up again and starts over from the head.  A local
+         * member is removed at once (make_zombie()), so none is kicked
+         * twice and each pass is shorter.
+         *
+         * Each KICK is one event, minted here: one msgid and one time for
+         * the S2S KICK (@A, so every receiver delivers and stores it under
+         * them), our members' line, the presence close and our row.  The
+         * row waits until the channel has taken the BURST's TS and modes
+         * (below): stored now it would carry the losing incarnation and be
+         * pruned with it, and miss a +P the BURST brings. */
+        member = chptr->members;
+        while (member)
         {
-          nmember = member->next_member;
-          if (!MyUser(member->user) || IsZombie(member))
+          struct Client *victim = member->user;
+          char msgid[64] = "";
+          uint64_t ms = 0;
+
+          if (!MyUser(victim) || IsZombie(member) || IsMemberAlias(member)
+              || !netride_kicks(victim, check_modes, check_exmodes))
+          {
+            member = member->next_member;
             continue;
-          /* Kick as netrider if key mismatch *or* remote channel is
-           * +i (unless user is an oper) *or* remote channel is +r
-           * (unless user has an account).
-           */
-          if (!(check_modes & MODE_KEY)
-              && (!(check_modes & MODE_INVITEONLY) || IsAnOper(member->user))
-              && (!(check_modes & MODE_REGONLY) || IsAccount(member->user))
-              && (!(check_exmodes & EXMODE_ADMINONLY) || IsAdmin(member->user))
-              && (!(check_exmodes & EXMODE_OPERONLY) || IsAnOper(member->user))
-              && (!(check_exmodes & EXMODE_SSLONLY) || IsSSL(member->user)))
-            continue;
-          sendcmdto_serv_butone(&me, CMD_KICK, NULL, "%H %C :Net Rider", chptr, member->user);
-          sendcmdto_channel_butserv_butone(&his, CMD_KICK, chptr, NULL, 0, "%H %C :Net Rider", chptr, member->user);
-          make_zombie(member, member->user, &me, &me, chptr);
+          }
+          if (feature_bool(FEAT_MSGID)) {
+            generate_msgid(msgid, sizeof(msgid));
+            ms = history_event_time_ms(NULL);
+            sendcmdto_set_s2s_tags(ms, msgid);
+            sendcmdto_want_s2s_tags(1);
+          }
+          sendcmdto_serv_butone(&me, CMD_KICK, NULL, "%H %C :Net Rider", chptr, victim);
+          if (msgid[0])
+            sendcmdto_set_client_event(msgid, ms);
+          sendcmdto_channel_butserv_butone(&his, CMD_KICK, chptr, NULL, 0, "%H %C :Net Rider", chptr, victim);
+          sendcmdto_set_client_msgid(NULL);
+          if (nriders == riders_max) {
+            riders_max = riders_max ? 2 * riders_max : 8;
+            riders = (struct NetRiderKick *)MyRealloc(riders,
+                                                      riders_max * sizeof(*riders));
+          }
+          ircd_strncpy(riders[nriders].nick, cli_name(victim),
+                       sizeof(riders[nriders].nick));
+          ircd_strncpy(riders[nriders].msgid, msgid, sizeof(riders[nriders].msgid));
+          riders[nriders].ms = ms;
+          /* The storage gate as the channel was at this KICK, the rider
+           * still counted (its departure can take the channel's last
+           * authenticated member); +P is checked again at the store. */
+          riders[nriders].wanted = channel_store_wanted(chptr, 1);
+          nriders++;
+          /* The victim's presence closes at the KICK's own time. */
+          presence_set_event_time(msgid[0] ? presence_event_time(msgid, ms) : 0);
+          make_zombie(member, victim, &me, &me, chptr);
+          presence_set_event_time(0);
+          /* Looked up by the BURST's own name: chptr may be gone. */
+          if (!(chptr = FindChannel(parv[1])))
+            break;
+          member = chptr->members;
         }
       }
       break;
     }
 
     /* If the channel had only locals, it went away by now. */
-    if (!(chptr = get_channel(sptr, parv[1], CGT_CREATE)))
+    if (!(chptr = get_channel(sptr, parv[1], CGT_CREATE))) {
+      MyFree(riders);
       return 0; /* can't create the channel? */
+    }
   }
 
   /* turn off burst joined flag */
@@ -367,16 +721,59 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
      * creationtime they carry. */
     if (chptr->creationtime)
       history_purge_incarnation(chptr->chname, chptr->creationtime);
+    /* What this server received was the losing incarnation's traffic,
+     * never the surviving side's: its receive windows go too, and one
+     * still open (local members stay) restarts now (W5 Task 9).  A channel
+     * new here takes an older TS as well: a record left by an earlier
+     * incarnation of the name says nothing about this one (fix round 1,
+     * M6).
+     * Every restart lands here for every channel it held (Ruling R34):
+     * a channel the restart restored (a held ghost's) is recreated at boot
+     * time and loses this burst, any other is new here; so the windows
+     * from before a server's last restart are gone after its first burst,
+     * and scrollback wholly before that restart always federates.
+     * Accepted; keeping them needs an incarnation stamp on the record. */
+    history_recv_reset(chptr);
 #endif
+    /* +z is taken only from a BURST that could set it again: mode_parse()
+     * takes +z from a server only while that server is in its netburst,
+     * or from services.  Every server a netburst's BURST reaches, directly
+     * or relayed, has its source in its netburst, so the winner's +z comes
+     * back below; a BURST sent outside a netburst (the bouncer's mode
+     * BURST) cannot set it, and our +z is left as it is, as it always was.
+     * Whether +z held the channel open is noted before a relocation
+     * tombstone's record takes its own +z off (just below): a channel left
+     * empty without it then needs a destruct event, once the BURST is
+     * taken in. */
+    if (!IsBurst(sptr) && !IsService(sptr))
+      wipe_exmode &= ~EXMODE_PERSIST;
+    lost_persist = !!(chptr->mode.exmode & wipe_exmode & EXMODE_PERSIST);
+    /* Our channel of this name lost: a relocation tombstone held for it
+     * is over (its record, its +z and its redirect). */
+    if (chptr->creationtime)
+      relocate_tombstone_ts_lost(chptr);
+    /* Its metadata goes with its modes and topic (owner, 2026-11-24): the
+     * winner's rows follow its BURST, stamped.  A channel new here has
+     * none to lose, and a +R channel's stored rows from before it last
+     * emptied here are kept for the winner's +R to load. */
+    if (chptr->creationtime)
+      channel_metadata_ts_lost(chptr);
     chptr->creationtime = timestamp;
 
     modebuf_init(mbuf = &modebuf, &me, cptr, chptr,
 		 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY);
     modebuf_mode(mbuf, MODE_DEL | chptr->mode.mode); /* wipeout modes */
     chptr->mode.mode &= MODE_BURSTADDED | MODE_WASDELJOINS;
-    /* mode.exmode (+H/+P and friends) is deliberately NOT wiped here: a
-     * pre-#114 legacy winner has no letters for the fork-only extended
-     * modes and could not have meant to clear them. */
+    /* The extended modes go with the rest (#168): the BURST's mode string
+     * sets the winner's again, every one of them (channel_modes() bursts
+     * them all).  Kept, they were the loser's on top of the winner's here
+     * and nowhere else, and the next netjoin at equal timestamps spread
+     * them.  Like the classic modes, they are wiped here and on every
+     * other server the BURST reaches, each of which finds its own copy
+     * younger: nothing is sent to any server for it. */
+    wiped_exmode = chptr->mode.exmode & wipe_exmode;
+    modebuf_exmode(mbuf, MODE_DEL | wiped_exmode);
+    chptr->mode.exmode &= ~wiped_exmode;
 
     /* wipeout any limit and keys that are set */
     parse_flags |= (MODE_PARSE_SET | MODE_PARSE_WIPEOUT);
@@ -404,17 +801,27 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     parse_flags |= MODE_PARSE_SET; /* set new modes */
   }
 
+  /* Our channel won (the incoming one is younger): the channel rows this
+   * link sends after this BURST are the loser's, and are dropped
+   * (metadata_burst_lost()).  Any other outcome clears the mark. */
+  metadata_burst_mark(cptr, chptr,
+                      chptr->creationtime && chptr->creationtime < timestamp);
+
+  burst_relay_init(&relay, sptr, cptr, chptr);
+
   param = 3; /* parse parameters */
   while (param < parc) {
     switch (*parv[param]) {
     case '+': /* parameter introduces a mode string */
       param += mode_parse(mbuf, cptr, sptr, chptr, parc - param,
 			  parv + param, parse_flags, NULL);
+      if (parse_flags & MODE_PARSE_SET)
+        burst_relay_modes(&relay, mbuf);
       break;
 
     case '%': /* parameter contains bans */
       if (parse_flags & MODE_PARSE_SET) {
-	char *banlist = parv[param] + 1, *p = 0, *ban, *ptr;
+	char *banlist = parv[param] + 1, *p = 0, *ban;
 	struct Ban *newban;
         int excepts = 0;
 
@@ -455,27 +862,11 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	  }
 
 	  if (ban) { /* add the new ban to the end of the list */
-	    /* Build ban buffer */
-	    if (!banpos) {
-	      banstr[banpos++] = ' ';
-	      banstr[banpos++] = ':';
-	      banstr[banpos++] = '%';
-	    } else
-	      banstr[banpos++] = ' ';
-
-            if (excepts) {
-              if (!expos) {
-                exstr[expos++] = '~';
-                exstr[expos++] = ' ';
-              } else
-                exstr[expos++] = ' ';
-
-              for (ptr = ban; *ptr; ptr++) /* add ban exception to buffer */
-                exstr[expos++] = *ptr;
-            } else {
-              for (ptr = ban; *ptr; ptr++) /* add ban to buffer */
-                banstr[banpos++] = *ptr;
-            }
+	    /* Relay it: a ban that does not fit the line goes on the next. */
+	    burst_relay_ban(&relay, ban, excepts);
+	    banned = 1;
+	    if (excepts)
+	      excepted = 1;
 
 	    newban = make_ban(ban); /* create new ban */
             strcpy(newban->who, "*");
@@ -596,45 +987,24 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	  if (!(acptr = findNUser(nick)) || cli_from(acptr) != cptr)
 	    continue; /* ignore this client */
 
-	  /* Build nick buffer */
-	  nickstr[nickpos] = nickpos ? ',' : ' '; /* first char */
-          nickstro[nickposo] = nickposo ? ',' : ' '; /* first char */
-	  nickpos++;
-          nickposo++;
+	  /* Relay the member.  One that does not fit the line goes on the
+	   * next, and states its mode there: a receiver reads each line's
+	   * mode fields from scratch. */
+	  {
+	    char ent[BURST_ENTRY_LEN], ento[BURST_ENTRY_LEN];
+	    int entry_mode = last_mode, entry_oplevel = last_oplevel;
 
-	  for (ptr = nick; *ptr; ptr++) { /* store nick */
-	    nickstr[nickpos++] = *ptr;
-            nickstro[nickposo++] = *ptr;
-          }
-
-	  if (current_mode != last_mode) { /* if mode changed... */
-	    last_mode = current_mode;
-	    last_oplevel = oplevel;
-
-	    nickstr[nickpos++] = ':'; /* add a specifier */
-            nickstro[nickposo++] = ':'; /* add a specifier */
-	    if (current_mode & CHFL_VOICE) {
-	      nickstr[nickpos++] = 'v';
-              nickstro[nickposo++] = 'v';
-            }
-            if (current_mode & CHFL_HALFOP) {
-              nickstr[nickpos++] = 'h';
-              nickstro[nickposo++] = 'h';
-            }
-	    if (current_mode & CHFL_CHANOP)
-            {
-              if (oplevel != MAXOPLEVEL)
-	        nickpos += ircd_snprintf(0, nickstr + nickpos, sizeof(nickstr) - nickpos, "%u", oplevel);
-              else
-                nickstr[nickpos++] = 'o';
-              nickstro[nickposo++] = 'o';
-            }
-	  } else if (current_mode & CHFL_CHANOP && oplevel != last_oplevel) { /* if just op level changed... */
-	    nickstr[nickpos++] = ':'; /* add a specifier */
-            nickstro[nickposo++] = ':'; /* add a specifier */
-	    nickpos += ircd_snprintf(0, nickstr + nickpos, sizeof(nickstr) - nickpos, "%u", oplevel - last_oplevel);
-            nickstro[nickposo++] = 'o';
-            last_oplevel = oplevel;
+	    burst_member_entry(ent, ento, !relay.nickpos, nick, current_mode,
+	                       oplevel, &entry_mode, &entry_oplevel);
+	    if (burst_relay_need(&relay, IRCD_MAX(strlen(ent), strlen(ento)))) {
+	      entry_mode = base_mode;
+	      entry_oplevel = 0;
+	      burst_member_entry(ent, ento, 1, nick, current_mode, oplevel,
+	                         &entry_mode, &entry_oplevel);
+	    }
+	    burst_relay_member(&relay, ent, ento);
+	    last_mode = entry_mode;
+	    last_oplevel = entry_oplevel;
 	  }
 
 	  if (!(member = find_member_link(chptr, acptr)))
@@ -644,7 +1014,8 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
               char burst_msgid[64] = "";
               if (feature_bool(FEAT_MSGID)) {
                 generate_msgid(burst_msgid, sizeof(burst_msgid));
-                sendcmdto_set_client_msgid(burst_msgid);
+                /* its own time, the msgid's mint time */
+                sendcmdto_set_client_event(burst_msgid, history_event_time_ms(NULL));
               }
               sendcmdto_channel_capab_butserv_butone(acptr, CMD_JOIN, chptr, NULL, 0,
                                                      CAP_NONE, CAP_EXTJOIN, "%H", chptr);
@@ -652,10 +1023,32 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                                                      CAP_EXTJOIN, CAP_NONE, "%H %s :%s",
                                                      chptr, IsAccount(acptr) ? cli_account(acptr) : "*",
                                                      cli_info(acptr));
-              if (cli_user(acptr)->away)
-                sendcmdto_channel_capab_butserv_butone(acptr, CMD_AWAY, chptr, NULL, 0,
-                                                       CAP_AWAYNOTIFY, CAP_NONE, ":%s",
-                                                       cli_user(acptr)->away);
+              if (cli_user(acptr)->away) {
+                const char *away = cli_user(acptr)->away;
+
+                /* The AWAY is an event of its own: it gets its own msgid,
+                 * not the JOIN's, and its time from the same clock the
+                 * JOIN's comes from, so it never sorts before it. */
+                if (burst_msgid[0]) {
+                  generate_msgid(burst_msgid, sizeof(burst_msgid));
+                  sendcmdto_set_client_event(burst_msgid,
+                                             history_event_time_ms(NULL));
+                }
+                /* The pre-away star as a star to draft/pre-away clients
+                 * and as the configured text to the rest, as
+                 * away_notify_channel() does (which skips chghost
+                 * clients, as its callers need; a netjoin skips no one). */
+                if (away[0] == '*' && away[1] == '\0') {
+                  sendcmdto_set_extra_withcap(CAP_DRAFT_PREAWAY);
+                  sendcmdto_channel_capab_butserv_butone(acptr, CMD_AWAY, chptr, NULL, 0,
+                                                         CAP_AWAYNOTIFY, CAP_NONE, ":*");
+                  sendcmdto_channel_capab_butserv_butone(acptr, CMD_AWAY, chptr, NULL, 0,
+                                                         CAP_AWAYNOTIFY, CAP_DRAFT_PREAWAY,
+                                                         ":%s", away_text_for(NULL, away));
+                } else
+                  sendcmdto_channel_capab_butserv_butone(acptr, CMD_AWAY, chptr, NULL, 0,
+                                                         CAP_AWAYNOTIFY, CAP_NONE, ":%s", away);
+              }
               sendcmdto_set_client_msgid(NULL);
             }
 	  }
@@ -680,33 +1073,43 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     } /* switch (*parv[param]) */
   } /* while (param < parc) */
 
-  nickstr[nickpos] = '\0';
-  nickstro[nickposo] = '\0';
-  banstr[banpos] = '\0';
-  exstr[expos] = '\0';
+  /* A +H or +P the TS loss took re-decides the receive window (R43), once
+   * the winner's are back: mode_parse() saw only what the BURST set. */
+  if (wiped_exmode)
+    channel_store_modes_changed(chptr, wiped_exmode);
 
-  if (parse_flags & MODE_PARSE_SET) {
-    modebuf_extract(mbuf, modestr + 1, 1); /* for sending BURST onward */
-    modebuf_extract(mbuf, modestro + 1, 0); /* for sending BURST onward */
-    modestr[0] = modestr[1] ? ' ' : '\0';
-    modestro[0] = modestro[1] ? ' ' : '\0';
-  } else {
-    modestr[0] = '\0';
-    modestro[0] = '\0';
+  /* A channel the TS loss took +z off, which the winner's modes, applied
+   * by now, do not hold open either, gets what a -z gets in mode_parse():
+   * when nobody is in it, a destruct event.  Left as it was, nothing would
+   * ever remove it.  A member joining in the meantime cancels it. */
+  if (lost_persist && !(chptr->mode.exmode & EXMODE_PERSIST) && chptr->users == 0)
+    schedule_destruct_event_1m(chptr);
+
+  /* The Net Rider KICKs (made only when our TS lost), stored now: under
+   * the surviving incarnation, taken above, and after the BURST's modes
+   * are applied, so channel_store_kick() sees the winning side's +P and
+   * not ours (the TS loss wiped our extended modes). */
+#ifdef USE_ROCKSDB
+  {
+    int nr;
+    for (nr = 0; nr < nriders; nr++)
+      channel_store_kick(&his, chptr, riders[nr].nick, "Net Rider",
+                         riders[nr].msgid[0] ? riders[nr].msgid : NULL,
+                         riders[nr].ms, riders[nr].wanted);
   }
+#endif
+  MyFree(riders);
 
-  /* Send oplevels to servers with oplevels support. */
-  sendcmdto_flag_serv_butone(sptr, CMD_BURST, cptr, FLAG_OPLEVELS, FLAG_LAST_FLAG,
-                             "%H %Tu%s%s%s%s", chptr, chptr->creationtime, modestr,
-                             nickstr, banstr, feature_bool(FEAT_EXCEPTS) ? exstr : "");
-  /* Send mode o to servers without oplevels support. */
-  sendcmdto_flag_serv_butone(sptr, CMD_BURST, cptr, FLAG_LAST_FLAG, FLAG_OPLEVELS,
-                             "%H %Tu%s%s%s%s", chptr, chptr->creationtime, modestro,
-                             nickstro, banstr, feature_bool(FEAT_EXCEPTS) ? exstr : "");
+  /* Send the relay's last line (its only one, unless it was split; an
+   * empty BURST is relayed as one). */
+  if (parse_flags & MODE_PARSE_SET)
+    burst_relay_modes(&relay, mbuf);
+  if (!burst_relay_empty(&relay) || !relay.lines)
+    burst_relay_send(&relay);
 
-  if (parse_flags & MODE_PARSE_WIPEOUT || banpos)
+  if (parse_flags & MODE_PARSE_WIPEOUT || banned)
     mode_ban_invalidate(chptr);
-  if (parse_flags & MODE_PARSE_WIPEOUT || expos)
+  if (parse_flags & MODE_PARSE_WIPEOUT || excepted)
     mode_except_invalidate(chptr);
 
   if (parse_flags & MODE_PARSE_SET) { /* any modes changed? */
@@ -779,5 +1182,12 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
   }
 
-  return mbuf ? modebuf_flush(mbuf) : 0;
+  {
+    int ret = mbuf ? modebuf_flush(mbuf) : 0;
+
+    /* A relocation tombstone keeps its form through a merge, and one
+     * that was waiting for this channel's BURST gets its channel. */
+    relocate_tombstone_burst_done(chptr);
+    return ret;
+  }
 }

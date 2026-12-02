@@ -23,6 +23,18 @@
  * operations (like bcrypt/PBKDF2 password hashing) from the main event loop.
  * Results are delivered back to the main thread via callbacks.
  *
+ * Its other user is a long read of a store (store_job.h: the federated
+ * SEARCH responder's scan), which keeps its own count of the jobs it has
+ * in the pool so a password check waits behind a bounded number of them
+ * (store_jobs_cap), never behind every read asked for.  A work
+ * function runs beside the main thread: it may touch only what it was
+ * handed and what is documented as safe off the main thread.  It cannot
+ * log: the pool mutes its workers (log_thread_mute), so what a task has
+ * to report goes back in its result and is logged from its callback (a
+ * failed assert() still says which one: log_dying_line).  And
+ * an allocation that fails on a worker ends the process (ircd_alloc.c
+ * alloc_failed): there is no restart from off the main thread.
+ *
  * Usage:
  * 1. Call thread_pool_init() at startup
  * 2. Submit work with thread_pool_submit()
@@ -38,6 +50,9 @@
 
 /** Default number of worker threads */
 #define THREAD_POOL_SIZE_DEFAULT 4
+
+/** Most worker threads THREAD_POOL_SIZE may ask for. */
+#define THREAD_POOL_SIZE_MAX 64
 
 /** Maximum pending tasks before submit() blocks or fails */
 #define THREAD_POOL_MAX_PENDING 256
@@ -68,8 +83,10 @@ int thread_pool_init(int num_threads);
 
 /**
  * Shut down the thread pool.
- * Waits for pending tasks to complete, then terminates worker threads.
- * Any tasks submitted after this returns will fail.
+ * Waits for the tasks the workers are running and delivers them, then
+ * terminates the worker threads.  Queued tasks that no worker had started
+ * are discarded: their callback runs with a NULL result and must free what
+ * it owns.  Any tasks submitted after this returns will fail.
  */
 void thread_pool_shutdown(void);
 
@@ -112,6 +129,12 @@ int thread_pool_get_signal_fd(void);
 int thread_pool_is_running(void);
 
 /**
+ * Get the number of worker threads.
+ * @return The pool's worker count, 0 if it is not running
+ */
+int thread_pool_workers(void);
+
+/**
  * Get thread pool statistics.
  * @param[out] pending Number of tasks waiting to be processed
  * @param[out] completed Total tasks completed since init
@@ -129,6 +152,7 @@ void thread_pool_stats(unsigned int *pending, unsigned long *completed,
 #define thread_pool_poll()                          do {} while (0)
 #define thread_pool_get_signal_fd()                 (-1)
 #define thread_pool_is_running()                    (0)
+#define thread_pool_workers()                       (0)
 #define thread_pool_stats(p, c, a)                  do { if (p) *(p) = 0; if (c) *(c) = 0; if (a) *(a) = 0; } while (0)
 
 #endif /* HAVE_PTHREAD */

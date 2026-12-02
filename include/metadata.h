@@ -29,7 +29,46 @@
 
 #ifndef INCLUDED_metadata_lww_h
 #include "metadata_lww.h"
+
 #endif
+#ifndef INCLUDED_metadata_prereg_h
+#include "metadata_prereg.h"
+#endif
+
+/* The metadata capability half of "metadata-aware": draft/metadata-2
+ * today.  The owner (2026-11-12): draft/metadata-3 will not replace it,
+ * "it's just another layer; we'll ultimately have to handle both" -- a
+ * second capability is OR'd in here (and in MetadataCapIn()), every site
+ * asks MetadataAware() / MetadataCapActive(), and version-specific
+ * differences stay at the edges.  The caller includes client.h and
+ * capab.h. */
+#define MetadataCapActive(cli)  CapActive((cli), CAP_DRAFT_METADATA2)
+/* A CapSet (a CAP REQ's removals, say) names the metadata capability. */
+#define MetadataCapIn(set)      CapHas((set), CAP_DRAFT_METADATA2)
+/* A capability is the metadata capability, or batch: the two that make a
+ * client metadata-aware. */
+#define MetadataAwareCap(cap)   ((cap) == CAP_DRAFT_METADATA2 || (cap) == CAP_BATCH)
+
+/** @a cli is a metadata-aware client: the metadata capability AND batch
+ * both active on its connection.  "This specification depends on the
+ * batch capability which MUST be negotiated to use draft/metadata-2"; the
+ * owner's reading (2026-11-12): negotiating draft/metadata-2 is a no-op
+ * until batch is negotiated too -- the proposed draft/metadata-3
+ * (ircv3-specifications PR #613) words the same rule: "A metadata-aware
+ * client is a client who has negotiated both the draft/metadata-3
+ * capability and the batch capability."  The cap is ACKed alone (the order
+ * of negotiation is never enforced).  After registration a client that is
+ * not metadata-aware is treated exactly as one without the cap, until
+ * batch is there, and again whenever either is dropped (which clears its
+ * subscriptions: m_cap.c).  During registration negotiation is still in
+ * progress, and batch is judged when it ends (owner, 2026-11-12, "the
+ * order of capability negotiation is not significant and MUST NOT be
+ * enforced"): a client with the metadata capability may SET, SUB and
+ * UNSUB before batch arrives (their replies are not batches), and
+ * metadata_burst_self_to_client() decides once, at registration
+ * (metadata_registration_check()).  Per connection: a bouncer device's
+ * own caps. */
+#define MetadataAware(cli) (MetadataCapActive(cli) && CapActive((cli), CAP_BATCH))
 
 struct Client;
 struct Channel;
@@ -37,7 +76,12 @@ struct Channel;
 /** Maximum length of a metadata key name */
 #define METADATA_KEY_LEN 64
 
-/** Maximum length of a metadata value */
+/** Our buffer size for a metadata value, its NUL included: a value of up
+ * to 1023 bytes can be held, stored and read back.  Not from any spec
+ * (draft/metadata-2 only has a server announce its own max-value-bytes);
+ * chosen with the first implementation (f8232880).  The limit a client
+ * meets is METADATA_MAX_VALUE_BYTES (300), and a peer's row is refused
+ * only past this buffer (m_metadata.c metadata_check_received()). */
 #define METADATA_VALUE_LEN 1024
 
 /** Visibility levels for metadata */
@@ -50,8 +94,16 @@ struct MetadataEntry {
   char key[METADATA_KEY_LEN];           /**< Key name */
   char *value;                          /**< Value (dynamically allocated) */
   int visibility;                       /**< Visibility level */
+  struct md_stamp st;                   /**< A channel's row: its LWW stamp
+                                         *   (0.0.0: none).  A user's
+                                         *   entries leave it zero. */
   struct MetadataEntry *next;           /**< Next entry in list */
 };
+
+/* struct MetadataPrereg -- a before-connect write, cli_metadata_prereg --
+ * is metadata_prereg.h's, which sizes it with these two limits. */
+typedef char metadata_prereg_key_len_check[(MD_PREREG_KEY_LEN == METADATA_KEY_LEN) ? 1 : -1];
+typedef char metadata_prereg_value_len_check[(MD_PREREG_VALUE_LEN == METADATA_VALUE_LEN) ? 1 : -1];
 
 /** Metadata subscription for a client */
 struct MetadataSub {
@@ -123,6 +175,14 @@ extern int metadata_account_set_permanent(const char *account, const char *key, 
  * @return Head of metadata list (caller must free).
  */
 extern struct MetadataEntry *metadata_account_list(const char *account);
+
+/** Would metadata_account_list() return a row for @a account?  Stops at
+ * the first such row instead of reading them all.  Tombstones are not
+ * rows (they live in the clock store); a server-managed key is.
+ * @param[in] account Account name.
+ * @return 1 yes; 0 no, the store unavailable, or a read error.
+ */
+extern int metadata_account_has_rows(const char *account);
 
 /*
  * Read Marker API (IRCv3 draft/read-marker)
@@ -238,15 +298,118 @@ extern struct MetadataEntry *metadata_list_client(struct Client *cptr);
 
 /** Emit the draft/metadata-2 self-metadata BATCH to @a to.
  *
- * Caller-side cap/account gating is folded in: if @a to does not
- * have CAP_DRAFT_METADATA2 active, this is a no-op.  Used by
+ * The registration check is folded in (metadata_registration_check()):
+ * a client that is not metadata-aware when it runs gets nothing, and loses
+ * what it set before registration.  Used by
  * register_user (normal path) and the bouncer-revive / alias-setup
  * fast paths so each emit point doesn't have to repeat the BATCH
  * open / METADATA loop / batch end sequence.
  *
  * @param[in] to Client receiving the burst (must be local).
+ * @param[in] path Which registration: MD_REG_FRESH (introduced by N after
+ *   the burst), MD_REG_ATTACH (a device attached to a session: known to
+ *   the network), MD_REG_REVIVE (a held session's client revived: known
+ *   to the network, its memory the session's own).
  */
-extern void metadata_burst_self_to_client(struct Client *to);
+extern void metadata_burst_self_to_client(struct Client *to, int path);
+
+/** metadata_burst_self_to_client()'s registration paths. */
+#define MD_REG_FRESH  0   /**< register_user()'s own: the N follows */
+#define MD_REG_ATTACH 1   /**< a device attaching (bounce_setup_local_alias()) */
+#define MD_REG_REVIVE 2   /**< a held session revived (register_user()) */
+
+/** The registration check (owner, 2026-11-12): whether batch was
+ * negotiated is judged once, when registration ends -- the point the
+ * registration burst goes out, on each path (register_user(), the bouncer
+ * revive, a device attach; metadata_burst_self_to_client() runs it).
+ * A metadata-aware client keeps what it set before registration -- and
+ * when it is logged in by then, those writes are merged into its account
+ * (owner, 2026-11-13: metadata_prereg.h's rule, metadata_prereg_merge()).
+ * One that is not never became metadata-aware: its own keys (a client
+ * with no account: everything it set before registration), its
+ * before-connect writes and its subscriptions are dropped, and it is
+ * inert from then on.
+ * @param[in] cptr A local client completing registration.
+ * @param[in] path As for metadata_burst_self_to_client().
+ * @return Non-zero if it is metadata-aware.
+ */
+extern int metadata_registration_check(struct Client *cptr, int path);
+
+/** Note a before-connect write of @a cptr (a client of ours still
+ * registering) to itself: the last write per key is kept, with @a st, the
+ * time its SET was accepted, until registration ends
+ * (cli_metadata_prereg).  Sets and deletes are each capped at
+ * METADATA_MAX_KEYS (md_prereg_fits()): an account never holds more user
+ * keys than that, so no more of either can matter.
+ * @return 0, -1 on allocation failure, -2 when the note is over its cap
+ *   (the SET is to be refused: LIMIT_REACHED). */
+extern int metadata_prereg_record(struct Client *cptr, const char *key,
+                                  const char *value, int visibility,
+                                  const struct md_stamp *st);
+
+/** Note a before-connect CLEAR of @a cptr, stamped @a st (the time it
+ * was accepted): every earlier note goes, and the CLEAR is the only note
+ * until later writes are noted after it (md_prereg_note_clear()).
+ * @return 0, or -1 on allocation failure (nothing changed). */
+extern int metadata_prereg_record_clear(struct Client *cptr,
+                                        const struct md_stamp *st);
+
+/** A key a CLEAR deletes: not server-managed (draft/persistence/), not
+ * internal (md_key_replicable(): last_present, the CLEAR floor). */
+extern int metadata_key_clearable(const char *key);
+
+/** The account's CLEAR floor (owner, 2026-11-13): the stamp of its latest
+ * CLEAR, kept in its store as an internal tombstone row, purged with the
+ * tombstones (METADATA_TOMBSTONE_TTL, never sooner than STALE_AFTER).
+ * @return 1 and @a out set when there is one. */
+extern int metadata_account_floor_get(const char *account, struct md_stamp *out);
+
+/** Record a CLEAR of @a account at @a tc: the floor goes up to @a tc, never
+ * down (md_floor_raises()). */
+extern void metadata_account_floor_raise(const char *account,
+                                         const struct md_stamp *tc);
+
+/** Whether @a account has a CLEAR floor in force (md_floor_in_force()). */
+extern int metadata_account_floor_in_force(const char *account);
+
+/** Does the account's floor turn the incoming row @a in for @a key into a
+ * tombstone (md_floor_converts(): a live row of a key a CLEAR deletes,
+ * older than a floor in force)?
+ * @return 1 and @a floor set to the floor's stamp when it does. */
+extern int metadata_floor_converts(const char *account, const char *key,
+                                   const struct md_version *in,
+                                   struct md_stamp *floor);
+
+/** Call @a each with every live user key of @a account in the store and
+ * its visibility -- not a server-managed key (draft/persistence/), not an
+ * internal one (md_key_replicable(): last_present) -- once the walk is
+ * over, so @a each may write the store.  The set a CLEAR deletes beyond
+ * the keys its client held in memory, and all a before-connect CLEAR
+ * deletes at the merge.
+ * @param[in] account Account name.
+ * @param[in] each Called per key.
+ * @param[in] arg Passed to @a each. */
+extern void metadata_account_clear_keys(const char *account,
+                                        void (*each)(void *arg, const char *key,
+                                                     int vis),
+                                        void *arg);
+
+/** Drop @a cptr's before-connect writes. */
+extern void metadata_prereg_free(struct Client *cptr);
+
+/** Hand @a from's before-connect writes to @a to (a bouncer revive: the
+ * connection that registered becomes the held session's client), dropping
+ * any @a to had. */
+extern void metadata_prereg_move(struct Client *to, struct Client *from);
+
+/** Announce to the network the keys a client of ours set before
+ * registration and kept (a metadata-aware client with no account): run by
+ * register_user() after the client's N, since a peer drops a line for a
+ * client it does not know.  The keys were kept in memory only until then
+ * (metadata_client_write()).
+ * @param[in] cptr A local client that has just been introduced.
+ */
+extern void metadata_announce_registered(struct Client *cptr);
 
 /** Clear all metadata for a client.
  * @param[in] cptr Client to clear.
@@ -312,17 +475,18 @@ extern int metadata_count_client(struct Client *cptr);
  */
 extern int metadata_count_channel(struct Channel *chptr);
 
-/** Count persisted metadata keys for an account, excluding
- * server-managed keys.  Used to enforce FEAT_METADATA_MAX_KEYS against
- * LMDB-persisted rows for offline accounts (the oper "*account" SET
- * path), where there is no in-memory MetadataEntry list to walk.
- * Bounded: stops counting at FEAT_METADATA_MAX_KEYS + 1 so a
- * pathological account cannot make the scan unbounded.
+/** Count persisted metadata keys for an account (or a +R channel), only
+ * those that count toward the cap (metadata_key_counts()).  Used where
+ * there is no in-memory MetadataEntry list to walk: METADATA_MAX_KEYS for
+ * the oper "*account" SET path, the key ceiling for a peer's account row.
+ * Bounded: stops counting at @a limit + 1 so a pathological account
+ * cannot make the scan unbounded.
  * @param[in] account Account name.
- * @return Number of keys (possibly capped at max_keys + 1), or 0 on
+ * @param[in] limit The most keys the caller compares against (negative: 0).
+ * @return Number of keys (possibly capped at @a limit + 1), or 0 on
  *         storage unavailable/error.
  */
-extern int metadata_account_count_keys(const char *account);
+extern int metadata_account_count_keys(const char *account, int limit);
 
 /** Test whether a metadata key is server-managed.
  * Server-managed keys live under the reserved prefix (draft/persistence/...).
@@ -333,6 +497,98 @@ extern int metadata_account_count_keys(const char *account);
  * @return Non-zero if the key is server-managed.
  */
 extern int metadata_key_is_server_managed(const char *key);
+
+/** Remove every stored row of @a name (an account or a channel), value
+ * rows and clock rows alike, leaving no tombstone -- a channel that lost
+ * on TS (metadata_channel_forget()), whose rows must not beat the
+ * winner's.  Unlike metadata_account_clear(), which deletes with a fresh
+ * stamp.  @return 0, or -1 (no store, a name over CHANNELLEN, an error). */
+extern int metadata_account_forget(const char *name);
+
+/* Channel metadata, LWW-stamped like an account's (metadata audit
+ * 2026-11-23 item 1; owner's rulings 2026-11-24).  Every channel keeps
+ * its rows' stamps and its tombstones in memory (chptr->metadata,
+ * chptr->metadata_dead); a +R channel keeps them in the store too,
+ * under each row's own stamp.  A tombstone lives tombstone_lifetime(),
+ * as an account's does. */
+
+/** @a key's version on @a chptr: memory, else (+R) the store.
+ * @return 0 (a live row or a tombstone in @a out), 1 (none), -1 (error). */
+extern int metadata_channel_get_version(struct Channel *chptr, const char *key,
+                                        struct md_version *out, char *valbuf,
+                                        size_t vlen);
+
+/** Merge one stamped row into @a chptr by the LWW rule (md_lww_take): on
+ * taking it, memory changes and a +R channel's store gets the row under
+ * its own stamp; the stamp is folded into the HLC.  @a old_vis (may be
+ * NULL) gets the visibility a change is told with: the replaced live
+ * row's, else the row's own.
+ * @return 1 taken, 2 taken but saying the same thing, 0 kept the local
+ * version, -1 error. */
+extern int metadata_channel_merge(struct Channel *chptr, const char *key,
+                                  const struct md_version *in, int *old_vis);
+
+/** A write made here (a client's SET or delete, HISTORY SET): stamped now
+ * (after every stamp this server has seen) and merged.  @a out (may be
+ * NULL) gets the version written, for the wire; its value is @a value.
+ * @return as metadata_channel_merge(). */
+extern int metadata_channel_write(struct Channel *chptr, const char *key,
+                                  const char *value, int vis,
+                                  struct md_version *out);
+
+/** @a chptr lost on channel TS (owner, 2026-11-24): drop every row, every
+ * tombstone and the CLEAR floor, and its stored rows
+ * (metadata_account_forget()), so the winner's rows are taken whatever
+ * their stamps.  Tells no one: the caller does. */
+extern void metadata_channel_forget(struct Channel *chptr);
+
+/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too). */
+extern void metadata_channel_floor_raise(struct Channel *chptr,
+                                         const struct md_stamp *st);
+
+/** Whether the live row @a in of @a key, written before @a chptr's CLEAR
+ * floor (md_floor_converts()), becomes a tombstone at the floor's stamp
+ * (@a floor gets it), as an account's does (metadata_floor_converts()). */
+extern int metadata_channel_floor_converts(struct Channel *chptr,
+                                           const char *key,
+                                           const struct md_version *in,
+                                           struct md_stamp *floor);
+
+/** Visit @a chptr's live rows and its tombstones still in force (the
+ * link burst's set); @a cb returning non-zero stops the walk. */
+extern void metadata_channel_foreach_version(struct Channel *chptr,
+                                             int (*cb)(const char *key,
+                                                       const struct md_version *v,
+                                                       void *arg),
+                                             void *arg);
+
+/** Whether @a key counts toward METADATA_MAX_KEYS on a target (owner,
+ * 2026-11-24).  The cap is for a target's own keys: a server-managed key
+ * (draft/persistence/...), a mode-synced key on a user (umode.*,
+ * chathistory.nostorage, chathistory.pm), and a key in the IRCv3 metadata
+ * registry (ircv3.net/registry, its user or channel list) stand outside it.
+ * Each of those is one of a fixed few, so the store stays bounded.
+ * @param[in] key The key.
+ * @param[in] is_channel Non-zero for a channel target.
+ * @return non-zero if it counts. */
+extern int metadata_key_counts(const char *key, int is_channel);
+
+/** The draft/metadata-2 max-keys value: "the maximum number of keys a
+ * client is allowed to set on its own nickname" -- METADATA_MAX_KEYS plus
+ * every key outside the cap a client may set on itself (the registry's
+ * user keys and the mode-synced keys that are not server-managed). */
+extern int metadata_max_keys_total(void);
+
+/** The most keys that count toward the cap a server keeps for one target
+ * it did not write: four times METADATA_MAX_KEYS, and never under four
+ * times its default (20).  The cap itself is the writing server's (owner,
+ * 2026-11-24): a server applies a peer's row whatever its own cap says,
+ * or a server with a lower cap -- or both halves of a split filling the
+ * last places with different keys -- would hold another set of keys than
+ * its peers for good, which no pull can repair.  The ceiling only stops a
+ * runaway peer.  A channel's tombstones are held to it too (the oldest
+ * goes past it). */
+extern int metadata_key_ceiling(void);
 
 /** Check if a viewer can see a metadata entry.
  * @param[in] viewer Client viewing the metadata.
@@ -358,6 +614,12 @@ extern void metadata_free_entry(struct MetadataEntry *entry);
  * @param[in] cptr Client being freed.
  */
 extern void metadata_free_client(struct Client *cptr);
+/** Drop @a cptr's in-memory metadata list only: no store row, no
+ * subscription, no notice.  For a session device whose account is
+ * cleared (bounce_apply_alias_field): it held the account's keys, which
+ * the account's deauth removes (metadata_clear_client() on the primary).
+ */
+extern void metadata_clear_client_memory(struct Client *cptr);
 
 /** Free all metadata for a channel (called on channel destruction).
  * @param[in] chptr Channel being freed.
@@ -436,6 +698,13 @@ extern void metadata_send_join_notifications(struct Client *joiner, struct Chann
 extern void metadata_notify_subscribers(const char *target, const char *key,
                                         const char *value, int visibility);
 
+/** metadata_notify_subscribers(), telling everyone but @a butone (NULL:
+ * everyone) -- a client whose registration burst carries the change.
+ */
+extern void metadata_notify_subscribers_butone(const char *target, const char *key,
+                                               const char *value, int visibility,
+                                               struct Client *butone);
+
 /** Change one key of @a cptr's in-memory metadata and its mode-sync flag
  * (metadata_mode_sync[]) only: no store row, no notification, nothing
  * sent.  For a server that learns a user's mode-synced key from another
@@ -462,6 +731,25 @@ extern void metadata_notify_subscribers(const char *target, const char *key,
  */
 extern void metadata_mode_sync_restore(struct Client *cptr, int live);
 
+/** Whether @a key is one of the mode-synced keys (metadata_mode_sync[]:
+ * umode.*, chathistory.nostorage, chathistory.pm, draft/persistence/hold),
+ * whose value a connection's mode can hold in memory with no stored row
+ * (its class default).
+ * @return 1 if mode-synced, 0 if not. */
+extern int metadata_key_mode_synced(const char *key);
+
+/** Re-derive our connection's mode-synced flags (metadata_mode_sync[]) for
+ * the account it now holds, after a SASL account change: each key the
+ * account has a row for follows the row (as metadata_mode_sync_restore()
+ * with @a live); each key it has none for takes the connection class's
+ * default (umode_class_default()), what a connection that registered
+ * without an account has -- no flag survives from the previous account.
+ * Each change through umode_sync_apply() (echo, counts, M line, no row
+ * written); no hold-on planner, no session joined or made.  Not for a
+ * device (bouncer alias) or a remote copy.
+ * @param[in] cptr Our connection, a user with an account. */
+extern void metadata_mode_sync_rederive(struct Client *cptr);
+
 extern void metadata_client_memory_set(struct Client *cptr, const char *key,
                                        const char *value, int visibility);
 
@@ -472,6 +760,16 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  * md_stamp shape the metadata_lww.h codec and store use.
  */
 extern struct md_stamp metadata_stamp_now(void);
+
+/** At start-up, once the store is open: move this server's clock past the
+ * newest stamp the store holds (account and channel rows, live or
+ * tombstone), so a write made right after a restart is never stamped
+ * below the row it replaces.  A stored stamp further ahead of the wall
+ * clock than HLC_MAX_FORWARD_MS moves the clock only as far as that bound
+ * (the most a peer's reading may move it), with a warning.
+ * @return 0 when the store was read, -1 when there is no store.
+ */
+extern int metadata_clock_seed(void);
 
 /** Write (or tombstone) one stamped account-metadata row: the value row
  * and its clock row (metadata_clock column family) in one write batch.
@@ -515,7 +813,10 @@ extern int metadata_account_get_version(const char *account, const char *key,
  * @param[in] account Account name.
  * @param[in] key Metadata key.
  * @param[in] in Incoming version to merge.
- * @return 1 (taken), 0 (kept the local version), -1 (error).
+ * @return 1 (taken), 2 (taken, changing nothing a subscriber has seen:
+ *   md_row_unchanged() -- the same content, only the stamp moved, or a
+ *   tombstone where there was no row), 0 (kept the local version), -1
+ *   (error).
  */
 extern int metadata_account_merge(const char *account, const char *key,
                                   const struct md_version *in);
@@ -552,6 +853,25 @@ extern int metadata_account_foreach_version(const char *account,
  */
 extern void metadata_account_apply_memory(const char *account, const char *key,
                                           const char *value, int vis);
+
+/** metadata_account_apply_memory() for a client's before-connect write
+ * merged into its account at registration (metadata_prereg_merge()):
+ * @a quiet, when not NULL, is that client on the path that introduces it
+ * by N after the burst -- nobody knows it yet, so its own list entry and
+ * mode flag are set silently (the N carries the flag), as at
+ * metadata_mode_sync_restore(..., 0); @a butone, when not NULL, is told
+ * nothing: its registration burst carries the key, and a mode-synced key
+ * changes its flag (as the account's connection, or as a device through
+ * its primary's session mirror) without a MODE line -- its sign-on mode
+ * line says it (umode_sync_apply_butone()).  @a tell 0: no METADATA
+ * notification to anyone -- a taken row that says what the replaced one
+ * said (ms_metadata_stamped(), metadata_account_merge() 2); memory and
+ * mode flags are still applied (a mode already so changes nothing).
+ */
+extern void metadata_account_apply_memory_ex(const char *account, const char *key,
+                                             const char *value, int vis,
+                                             struct Client *quiet,
+                                             struct Client *butone, int tell);
 
 /* X3 dependency removed - Nefarious is now authoritative for metadata */
 

@@ -28,6 +28,7 @@
 #include "capab.h"
 #include "client.h"
 #include "IPcheck.h"
+#include "input_hold.h"
 #include "channel.h"
 #include "class.h"
 #include "gline.h"
@@ -737,9 +738,11 @@ static int completed_connection(struct Client* cptr)
   /* Flag string: h=hub, 6=ipv6, o=oplevels, v=IRCv3-aware S2S extensions,
    * F=BX F (reconcile-end) handshake supported, H=bouncer hold mark (,H)
    * stamped and relayed (only while P10_MESSAGE_TAGS is on: the mark
-   * rides the compact tags).
+   * rides the compact tags), N=the one writer of its session users' nicks
+   * (BX W; always, so both ends of a route agree), S=status messages
+   * relayed as PRIVMSG/NOTICE marked ,P<status> (always).
    * Legacy peers ignore unknown flag chars. */
-  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%s :%s",
+  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
                 cli_name(&me), cli_serv(&me)->timestamp, newts,
 		MAJOR_PROTOCOL, NumServCap(&me),
 		feature_bool(FEAT_HUB) ? "h" : "",
@@ -795,6 +798,20 @@ int exit_dead_client(struct Client *cptr, const char *dflt)
 void close_connection(struct Client *cptr)
 {
   struct ConfItem* aconf;
+
+  /* iauth knows a user connection by its descriptor (start_auth() sends
+   * the C on a user port) and is owed "<fd> D" when that socket closes:
+   * here, whichever path closes it -- exit_client(), a bouncer hold (the
+   * client stays, a held ghost), BX X's close of a device of ours.  It
+   * goes before the descriptor is touched: socket_del_keepfd() below
+   * makes cli_fd -1, and once close() returns the number belongs to the
+   * next accept(), whose C must come after this D (iauthd-ts and
+   * iauthd.pl exit on a C for a number they still hold).  A client with no
+   * descriptor sends nothing: a held ghost's exit, whose hold already
+   * told iauth.  A revive closes no socket (bounce_revive() moves the
+   * descriptor onto the ghost, whose own close owes the D later). */
+  if ((IsUser(cptr) || IsUserPort(cptr)) && cli_fd(cptr) >= 0)
+    auth_send_exit(cptr);
 
   if (IsServer(cptr)) {
     ServerStats->is_sv++;
@@ -897,6 +914,10 @@ void close_connection(struct Client *cptr)
   MsgQClear(&(cli_sendQ(cptr)));
   client_drop_sendq(cli_connect(cptr));
   DBufClear(&(cli_recvQ(cptr)));
+  /* The queue a hold kept is gone with the socket: so is the hold, and its
+   * allowance (a held ghost keeps its Connection; a revive onto it must
+   * find neither). */
+  input_hold_clear(&con_input_hold(cli_connect(cptr)));
   memset(cli_passwd(cptr), 0, sizeof(cli_passwd(cptr)));
   set_snomask(cptr, 0, SNO_SET);
 
@@ -1231,17 +1252,21 @@ static int ws_deliver(struct Client *cptr, char *buf, int len)
   /* WebSocket IRC: messages don't require \r\n, add \n for parser */
   if (buf[len - 1] != '\n')
     buf[len++] = '\n';
-  classify = recv_classify(cptr, buf, len);
-  if (classify == RECV_CLASSIFY_TAG_OVERRUN
-      || classify == RECV_CLASSIFY_MSG_OVERRUN) {
-    const char *why = classify == RECV_CLASSIFY_TAG_OVERRUN
-                      ? "Excess Flood: tag region too large"
-                      : "Excess Flood: message region too large";
+  /* An overlong message is cut down and answered with ERR_INPUTTOOLONG
+   * when parsed, as on a plain connection (recv_clip()).  Every message
+   * ends in the LF added above and is at most WS_MAX_PAYLOAD, under
+   * recv_clip()'s flood bound, so the Close below (1009, RFC 6455
+   * §7.4.1, as for a frame over WS_MAX_PAYLOAD) is a guard that cannot
+   * fire today. */
+  {
+    unsigned int kept = len;
 
-    /* A line over a recv cap is a message too big to process: RFC 6455
-     * §7.4.1 gives that 1009, as a frame over WS_MAX_PAYLOAD gets, and
-     * keeps 1008 (policy) for when "there is no other more suitable
-     * status code (e.g., 1003 or 1009)".  The reason is the exit's. */
+    classify = recv_clip(cptr, buf, &kept);
+    len = kept;
+  }
+  if (classify != RECV_CLASSIFY_OK) {
+    const char *why = "Excess Flood: line too long";
+
     websocket_set_close(cptr, 1009, why);
     return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, why);
   }
@@ -1280,6 +1305,208 @@ static int ws_frag_feed(struct Client *cptr, int opcode, int is_fin,
   }
 }
 
+/*
+ * The orphan hold.  A bouncer device of ours whose primary is momentarily
+ * gone -- a promote, or the session's end, is on its way (a BX P, a BS X),
+ * and the orphan sweep re-points or exits it within its window
+ * (BOUNCE_ORPHAN_GRACE / BOUNCE_ORPHAN_WAIT_MAX, bouncer_session.c) -- can
+ * do nothing correct: it has no face to speak with (a channel's speak
+ * check refuses it) and its lines would go out under a numeric legacy
+ * servers drop.  So while it is one its input is held, not parsed: the
+ * socket is still read into the receive queue (a closed socket, and the
+ * liveness a read gives check_pings(), are seen at once), the lines stay
+ * there in order, and once it has a primary again (or is a primary
+ * itself) they are parsed as if they had just arrived -- woken at once
+ * (client_input_wake(), from bouncer_session.c's alias_set_primary(),
+ * through which every write of a local alias's primary goes), and by the
+ * 2-second process timer read_packet() keeps armed while lines wait.  A
+ * QUIT in the queue ends the connection promptly: the lines before it are
+ * dropped with it, as an EOF drops what is queued.  The hold changes
+ * nothing of the session and nothing of when the orphan is resolved.
+ *
+ * Bounded (the pure rules: input_hold.c): at INPUT_HOLD_MAX the orphan
+ * sweep is asked to run at once (never inline) and the lines wait for that
+ * pass; only if the device is still an orphan after it are they parsed as
+ * an orphan's (the speak check refuses it); INPUT_HOLD_AFTER_ASK seconds
+ * after that request (the ceiling) they are parsed whatever happened -- the
+ * request always comes first, however late the hold is looked at.  The
+ * queue may grow to twice the usual cap while held and for at most
+ * INPUT_HOLD_GRACE seconds after the release
+ * (less once it is back under the usual cap), once per hold; then the
+ * usual cap applies whatever the backlog -- a time limit, not "until
+ * drained", which a client that keeps sending would keep for good, nor
+ * "leave the socket unread while it drains", which would stop the reads
+ * check_pings() goes by.  Released lines are charged fake lag as they are
+ * parsed, as lines that arrived together always are.
+ */
+#if INPUT_HOLD_MAX <= BOUNCE_ORPHAN_WAIT_MAX + BOUNCE_ORPHAN_GRACE
+#error "INPUT_HOLD_MAX must outlast the orphan sweep's window"
+#endif
+
+/** One queued line of a held connection, for the QUIT scan. */
+static char heldscan[FULL_MSG_SIZE];
+
+/** dbuf_find_line()'s matcher: a QUIT (input_hold_is_quit()). */
+static int line_is_quit(const char *line, void *ctx)
+{
+  (void)ctx;
+  return input_hold_is_quit(line);
+}
+
+/** How much a user connection's receive queue may hold before it is an
+ * excess flood (input_hold_cap(): its class's recvq plus one message of
+ * the largest size; twice that while held and a while after).
+ * @param[in] cptr A local client.
+ * @return The cap in bytes. */
+static unsigned int recvq_cap(struct Client *cptr)
+{
+  return input_hold_cap(&con_input_hold(cli_connect(cptr)),
+                        get_recvq(cptr) + FULL_MSG_SIZE,
+                        DBufLength(&(cli_recvQ(cptr))), CurrentTime);
+}
+
+/** Is @a cptr a holdable orphan: a registered bouncer device of ours with
+ * no primary, not on its way out? */
+static int input_orphan(struct Client *cptr)
+{
+  return IsUser(cptr) && IsBouncerAlias(cptr) && !cli_alias_primary(cptr)
+         && !HasFlag(cptr, FLAG_CLOSING) && !HasFlag(cptr, FLAG_KILLED);
+}
+
+/** Run the hold's rule for @a cptr (input_hold_step()), and log what
+ * changed.
+ * @param[in] cptr A local client.
+ * @return What to do with its queued lines. */
+static enum input_hold_action input_hold_run(struct Client *cptr)
+{
+  struct InputHold *h = &con_input_hold(cli_connect(cptr));
+  time_t since = h->since;
+  enum input_hold_event ev;
+  enum input_hold_action act;
+
+  act = input_hold_step(h, input_orphan(cptr), CurrentTime,
+                        bounce_orphan_sweep_count(), &ev);
+  switch (ev) {
+  case INPUT_HOLD_EV_NONE:
+    break;
+  case INPUT_HOLD_EV_BEGAN:
+    log_write(LS_USER, L_INFO, 0, "Bouncer: device %s%s (%s) has no primary: "
+              "its input is held", cli_yxx(&me), cli_yxx(cptr), cli_name(cptr));
+    break;
+  case INPUT_HOLD_EV_ENDED:
+    log_write(LS_USER, L_INFO, 0, "Bouncer: device %s%s (%s) %s after %d s: "
+              "its %u queued bytes are parsed now",
+              cli_yxx(&me), cli_yxx(cptr), cli_name(cptr),
+              (HasFlag(cptr, FLAG_CLOSING) || HasFlag(cptr, FLAG_KILLED))
+                ? "is leaving"
+                : !IsBouncerAlias(cptr) ? "is a primary now"
+                                        : "has a primary again",
+              (int)(CurrentTime - since), DBufLength(&(cli_recvQ(cptr))));
+    break;
+  case INPUT_HOLD_EV_ASKED:
+    log_write(LS_USER, L_NOTICE, 0, "Bouncer: device %s%s (%s) still has no "
+              "primary after %d s: the orphan sweep is asked to run now",
+              cli_yxx(&me), cli_yxx(cptr), cli_name(cptr),
+              (int)(CurrentTime - since));
+    bounce_orphan_sweep_now();
+    break;
+  case INPUT_HOLD_EV_SWEPT:
+    log_write(LS_USER, L_NOTICE, 0, "Bouncer: device %s%s (%s) is still an "
+              "orphan after the sweep: its input is parsed as an orphan's",
+              cli_yxx(&me), cli_yxx(cptr), cli_name(cptr));
+    break;
+  case INPUT_HOLD_EV_CEILING:
+    log_write(LS_USER, L_WARNING, 0, "Bouncer: device %s%s (%s) still has no "
+              "primary after %d s and no orphan sweep has run: its input is "
+              "released at the hold's ceiling", cli_yxx(&me), cli_yxx(cptr),
+              cli_name(cptr), (int)(CurrentTime - since));
+    break;
+  }
+  return act;
+}
+
+/** Is @a cptr's input held (its lines not parsed now)?  input_hold_run(),
+ * and, while held, a QUIT found in the queue: the lines before it are
+ * dropped so that the QUIT is the next line parsed.
+ * @param[in] cptr A local client whose queue holds a line.
+ * @return Non-zero when its lines must wait. */
+static int input_held(struct Client *cptr)
+{
+  unsigned int off = 0;
+
+  if (input_hold_run(cptr) == INPUT_HOLD_PARSE)
+    return 0;
+  if (dbuf_find_line(&(cli_recvQ(cptr)), heldscan, sizeof(heldscan),
+                     line_is_quit, NULL, &off)) {
+    if (off)
+      log_write(LS_USER, L_INFO, 0, "Bouncer: device %s%s (%s) quits while "
+                "its input is held: the %u bytes queued before its QUIT are "
+                "dropped", cli_yxx(&me), cli_yxx(cptr), cli_name(cptr), off);
+    dbuf_delete(&(cli_recvQ(cptr)), off);
+    return 0;
+  }
+  /* A long hold: a server PING now and then, so that a client whose
+   * keepalive needs inbound traffic hears something (input_hold_ping_due()).
+   * Not check_pings()'s: PingSent stays as it is (liveness is still every
+   * read), and the PONG is parsed in order at the release (m_pong()). */
+  if (input_hold_ping_due(&con_input_hold(cli_connect(cptr)), CurrentTime))
+    sendrawto_one(cptr, MSG_PING " :%s", cli_name(&me));
+  return 1;
+}
+
+/** Must @a cptr's queued lines wait for the answer to an earlier command
+ * of its that is being computed off the main thread (an OPER or SETHOST
+ * password check, ircd_crypt_verify_async())?  Lines parsed meanwhile
+ * would be answered first, and a client (or a test) that reads replies in
+ * order would take them for the earlier command's.
+ * @param[in] cptr A local client whose queue holds a line.
+ * @return Non-zero when its lines must wait. */
+static int input_awaits_answer(struct Client *cptr)
+{
+  return IsOperPending(cptr) || IsSetHostPending(cptr);
+}
+
+/** The off-thread answer @a cptr's input waited for has been sent
+ * (input_awaits_answer()): its queued lines are parsed at the event
+ * loop's next timer pass -- never here, inside the answer's callback.
+ * @param[in] cptr A local client. */
+void client_input_resume(struct Client *cptr)
+{
+  if (!cptr || !MyConnect(cptr) || !DBufLength(&(cli_recvQ(cptr))))
+    return;
+  if (t_onqueue(&(cli_proc(cptr))))
+    timer_chg(&(cli_proc(cptr)), TT_ABSOLUTE, CurrentTime);
+  else {
+    cli_freeflag(cptr) |= FREEFLAG_TIMER;
+    timer_add(&(cli_proc(cptr)), client_timer_callback, cli_connect(cptr),
+              TT_RELATIVE, 0);
+  }
+}
+
+/** A connection whose input was held may have its lines parsed again (a
+ * device of ours has a primary again, or became one): the hold ends now
+ * (its allowance starts), and its queue is processed at the event loop's
+ * next timer pass -- never here, inside whatever line of another
+ * connection ended the orphan.  A no-op for a connection that is not
+ * held or is still an orphan.
+ * @param[in] cptr A client (any; only a local held one is woken). */
+void client_input_wake(struct Client *cptr)
+{
+  if (!cptr || !MyConnect(cptr) || !cli_connect(cptr)
+      || !con_input_hold(cli_connect(cptr)).since || input_orphan(cptr))
+    return;
+  (void)input_hold_run(cptr);   /* ends the hold: logged, allowance set */
+  if (!DBufLength(&(cli_recvQ(cptr))))
+    return;
+  if (t_onqueue(&(cli_proc(cptr))))
+    timer_chg(&(cli_proc(cptr)), TT_ABSOLUTE, CurrentTime);
+  else {
+    cli_freeflag(cptr) |= FREEFLAG_TIMER;
+    timer_add(&(cli_proc(cptr)), client_timer_callback, cli_connect(cptr),
+              TT_RELATIVE, 0);
+  }
+}
+
 /** Read a 'packet' of data from a connection and process it.  Read in
  * 8k chunks to give a better performance rating (for server
  * connections).  Do some tricky stuff for client connections to make
@@ -1298,7 +1525,7 @@ static int read_packet(struct Client *cptr, int socket_ready)
 ssl_read_again:
 #endif
   if (socket_ready &&
-      !(IsUser(cptr) && DBufLength(&(cli_recvQ(cptr))) > get_recvq(cptr) + FULL_MSG_SIZE)) {
+      !(IsUser(cptr) && DBufLength(&(cli_recvQ(cptr))) > recvq_cap(cptr))) {
 #ifdef USE_SSL
     switch (client_recv(cptr, readbuf, sizeof(readbuf), &length)) {
 #else
@@ -1661,7 +1888,18 @@ ssl_read_again:
      * it on the end of the receive queue and do it when its
      * turn comes around.
      */
-    if (length > 0) {
+    if (length > 0 && !IsServer(cptr) && !IsHandshake(cptr)) {
+      /* A client's overlong line is cut down here and answered with
+       * ERR_INPUTTOOLONG when parsed (recv_clip()); only a line that
+       * never ends drops the client. */
+      unsigned int kept = length;
+
+      if (recv_clip(cptr, readbuf, &kept) != RECV_CLASSIFY_OK)
+        return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood: line too long");
+      length = kept;
+      if (length > 0 && dbuf_put(&(cli_recvQ(cptr)), readbuf, length) == 0)
+        return exit_client_fault(cptr, BOUNCE_FORCED_BUFFER, "dbuf_put fail");
+    } else if (length > 0) {
       int classify = recv_classify(cptr, readbuf, length);
       if (classify == RECV_CLASSIFY_TAG_OVERRUN)
         return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood: tag region too large");
@@ -1683,13 +1921,22 @@ ssl_read_again:
      * one-message-worth of headroom regardless of which caps are
      * active.  Multiline batches are budgeted at the parser layer
      * (FEAT_MULTILINE_MAX_BYTES in m_batch.c) — recv path stays out.
+     * A connection whose input is held (input_held()) may queue twice
+     * that while held and for at most INPUT_HOLD_GRACE seconds after its
+     * release (recvq_cap()).
      */
     {
-      if (DBufLength(&(cli_recvQ(cptr))) > get_recvq(cptr) + FULL_MSG_SIZE)
+      if (DBufLength(&(cli_recvQ(cptr))) > recvq_cap(cptr))
         return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood");
     }
 
-    while (DBufLength(&(cli_recvQ(cptr))) && !NoNewLine(cptr) && 
+    /* A held connection's lines wait (input_held()): the process timer
+     * below comes back for them, and client_input_wake() at once when the
+     * hold ends.  So do the lines after a command whose answer is computed
+     * off the main thread (input_awaits_answer()), until
+     * client_input_resume(). */
+    while (DBufLength(&(cli_recvQ(cptr))) && !NoNewLine(cptr) &&
+           !input_awaits_answer(cptr) && !input_held(cptr) &&
            (IsTrusted(cptr) || cli_since(cptr) - CurrentTime < 10))
     {
       dolen = dbuf_getmsg(&(cli_recvQ(cptr)), cli_buffer(cptr), FULL_MSG_SIZE);

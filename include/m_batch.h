@@ -8,6 +8,9 @@
 #ifndef INCLUDED_m_batch_h
 #define INCLUDED_m_batch_h
 
+#include <stddef.h>   /* size_t */
+#include <stdint.h>   /* uint64_t */
+
 struct Client;
 struct Channel;
 struct SLink;
@@ -23,7 +26,32 @@ extern void send_multiline_fallback(struct Client *sptr, struct Client *to,
                                      struct SLink *messages, int total_lines,
                                      int is_channel, struct Channel *chptr,
                                      const char *paste_url_str,
-                                     const char *client_tags, int is_notice);
+                                     const char *client_tags, int is_notice,
+                                     uint64_t time_ms);
+
+/** The BATCH + opener tags of a multiline batch delivered to \a to that
+ * answers none of its commands (a BX M session echo): time, msgid,
+ * account, client-only tags, on \a to's caps; never nested in a batch it
+ * has open, never labeled.  \a time_ms 0 = now.  Returns the bytes
+ * written, 0 for none (m_batch.c). */
+extern int format_batch_open_tags_delivered(char *buf, size_t buflen,
+                                            struct Client *to,
+                                            struct Client *from,
+                                            uint64_t time_ms,
+                                            const char *msgid,
+                                            const char *ctags);
+
+/** The BX M start line with the body "@<ctags>" parameter: batch id,
+ * destination, the primary's numeric (two %s), P|O, target nick, msgid,
+ * client tags, first line.  One literal for the fit check and the send
+ * (emit_bxm_to_remote_member, m_batch.c); send_s2s_tags_cmocka checks it
+ * measures the text. */
+#define BXM_START_CTAGS_FMT "M +%s %s %s%s %s %s %s @%s :%s"
+
+/** Add a PRIVMSG/NOTICE line to @a sptr's open client multiline batch
+ * (m_batch.c). */
+extern int multiline_add_message(struct Client *sptr, const char *target,
+                                 const char *text, int concat, int is_notice);
 
 /** Free any S2S multiline batches buffered against \a link.
  * Called from exit_one_client when a directly-connected server exits,
@@ -31,6 +59,22 @@ extern void send_multiline_fallback(struct Client *sptr, struct Client *to,
  * never arrive don't leak their slots in the per-link batch array.
  */
 extern void s2s_multiline_cleanup_link(struct Client *link);
+
+/** Fail @a cptr's open client multiline batch with FAIL BATCH
+ * MULTILINE_INVALID; its reference stays dead (m_batch.c). */
+extern void multiline_fail_batch(struct Client *cptr);
+
+/** Discard @a cptr's open client multiline batch silently (m_batch.c). */
+extern void multiline_discard_batch(struct Client *cptr);
+
+/** Free the lines of a multiline batch a freed Connection still had open
+ * (list.c, dealloc_connection()). */
+struct Connection;
+extern void multiline_free_connection(struct Connection *con);
+
+/** Answer the label of @a cptr's open client multiline batch (a labeled
+ * ACK) before it is discarded for draft/multiline going inert (m_batch.c). */
+extern void multiline_discard_answer(struct Client *cptr);
 
 /** Free any S2S multiline batches whose original sender is exiting.
  * Called from exit_one_client for every exiting user, so a batch whose

@@ -29,12 +29,14 @@
 #include "IPcheck.h"
 #include "class.h"
 #include "authtoken.h"
+#include "channel.h"
 #include "client.h"
 #include "crule.h"
 #include "ircd_crypt.h"
 #include "ircd_features.h"
 #include "ircd_geoip.h"
 #include "fileio.h"
+#include "gitsync.h"
 #include "gline.h"
 #include "hash.h"
 #include "ircd.h"
@@ -48,6 +50,7 @@
 #include "ircd_string.h"
 #include "list.h"
 #include "listener.h"
+#include "conf_precheck.h"
 #include "match.h"
 #include "motd.h"
 #include "numeric.h"
@@ -70,6 +73,7 @@
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -356,6 +360,16 @@ const char* conf_eval_crule(const char* name, int mask)
     }
   }
   return 0;
+}
+
+/** Detach one conf from a client (the class a DNSBL verdict gave, when
+ * the verdict is undone: s_auth.c auth_dnsbl_restart()).
+ * @param cptr Client to operate on.
+ * @param aconf The conf to detach.
+ */
+void conf_detach(struct Client *cptr, struct ConfItem *aconf)
+{
+  detach_conf(cptr, aconf);
 }
 
 /** Remove all conf entries from the client except those which match
@@ -931,6 +945,18 @@ struct WebIRCConf* find_webirc_conf(struct Client *cptr, char *passwd, int* stat
  */
 struct WebIRCConf* find_webirc_conf_by_host(struct Client *cptr)
 {
+  return find_webirc_conf_by_host_nth(cptr, 0);
+}
+
+/** Find the \a n th (from 0) WebIRC block matching \a cptr by host/IP, in
+ * the order find_webirc_conf() tries them: an asynchronous check tries
+ * each one's password in turn, as find_webirc_conf() does at once.
+ * @param[in] cptr Client to match WebIRC configuration against.
+ * @param[in] n Number of matching blocks to pass over.
+ * @return Matching WebIRCConf or NULL if there are not that many.
+ */
+struct WebIRCConf* find_webirc_conf_by_host_nth(struct Client *cptr, int n)
+{
   struct WebIRCConf *wconf;
 
   for (wconf = webircConfList; wconf; wconf = wconf->next) {
@@ -942,8 +968,9 @@ struct WebIRCConf* find_webirc_conf_by_host(struct Client *cptr)
     } else if (wconf->hostmask && match(wconf->hostmask, cli_sockhost(cptr)))
       continue;
 
-    /* Found a matching host/IP - return it (password check deferred) */
-    return wconf;
+    /* Found a matching host/IP (password check deferred) */
+    if (n-- <= 0)
+      return wconf;
   }
 
   return NULL;
@@ -1260,9 +1287,249 @@ void clear_quarantines(void)
 static int conf_error;
 /** When non-zero, indicates that the configuration file was loaded at least once. */
 static int conf_already_read;
+/** When non-zero, this is a configuration check (ircd -k): nothing is
+ * written and no listener is opened. */
+static int conf_checking;
 extern void yyparse(void);
 extern int init_lexer(void);
 extern void deinit_lexer(void);
+
+/** An include whose file did not exist when the lexer reached it. */
+struct AbsentInclude {
+  struct AbsentInclude *next;   /**< The next one, in the order read. */
+  char *name;                   /**< The file name as the include wrote it. */
+  char *file;                   /**< The configuration file holding it. */
+  int line;                     /**< Its line in that file. */
+};
+
+/** This pass's includes whose file did not exist, in the order read. */
+static struct AbsentInclude *absent_includes;
+/** Where the next one is linked. */
+static struct AbsentInclude **absent_includes_tail = &absent_includes;
+
+static void conf_error_at(const char *file, int line, const char *msg);
+
+/** Mark this run as a configuration check (ircd -k): a pass writes no
+ * file and opens no listener (conf_is_check_only()). */
+void conf_set_check_only(void)
+{
+  conf_checking = 1;
+}
+
+/** Is this run a configuration check (ircd -k)?  A check opens no
+ * listener (add_listener()) and writes no file.
+ * @return Non-zero under ircd -k.
+ */
+int conf_is_check_only(void)
+{
+  return conf_checking;
+}
+
+/** Note an include whose file does not exist (the lexer's fopen() failed
+ * with ENOENT).  It is read as nothing for now and decided by
+ * conf_settle_absent_includes() once the whole configuration has been
+ * read, when the features have their final values: the order of the
+ * include and the Features lines that make it GitSync's file does not
+ * matter.  Any other reason a file cannot be included is reported at once.
+ * @param name The file name as the include wrote it.
+ */
+void conf_include_absent(const char *name)
+{
+  struct AbsentInclude *ai = (struct AbsentInclude *) MyCalloc(1, sizeof(*ai));
+
+  DupString(ai->name, name);
+  DupString(ai->file, linefile ? linefile : "");
+  ai->line = lineno;
+  *absent_includes_tail = ai;
+  absent_includes_tail = &ai->next;
+}
+
+/** The file GitSync writes the configuration it pulls into: its
+ * GITSYNC_CONF_FILE, when GitSync is built in and enabled.
+ * @return The name, or NULL when GitSync is not built in or not enabled.
+ */
+static const char *conf_gitsync_file(void)
+{
+#ifdef USE_LIBGIT2
+  if (feature_bool(FEAT_GITSYNC_ENABLE))
+    return gitsync_conf_file();
+#endif
+  return NULL;
+}
+
+/** Spell \a name as an absolute path: a relative name is taken against
+ * \a cwd, and "." components and repeated slashes are dropped.  ".." and
+ * symbolic links are left as they are.
+ * @param[in] name A file name.
+ * @param[in] cwd The working directory, absolute.
+ * @param[out] buf Where to write the path.
+ * @param[in] size Size of \a buf.
+ * @return \a buf, or NULL if the path does not fit.
+ */
+static const char *conf_path_spell(const char *name, const char *cwd,
+                                   char *buf, size_t size)
+{
+  const char *parts[2];
+  size_t len = 0;
+  int i;
+
+  parts[0] = (name[0] == '/') ? "" : cwd;
+  parts[1] = name;
+  for (i = 0; i < 2; i++) {
+    const char *p = parts[i];
+
+    while (*p) {
+      const char *q;
+      size_t n;
+
+      while (*p == '/')
+        p++;
+      for (q = p; *q && *q != '/'; q++)
+        ;
+      n = q - p;
+      if (n && !(n == 1 && p[0] == '.')) {
+        if (len + 1 + n + 1 > size)
+          return NULL;
+        buf[len++] = '/';
+        memcpy(buf + len, p, n);
+        len += n;
+      }
+      p = q;
+    }
+  }
+  if (len + 2 > size)
+    return NULL;
+  if (len == 0)
+    buf[len++] = '/';
+  buf[len] = '\0';
+  return buf;
+}
+
+/** Whether two file names name the same path: equal once each is spelt
+ * by conf_path_spell() ("gitsync.conf", "./gitsync.conf" and the absolute
+ * path in the working directory are one file; "sub/../gitsync.conf" is
+ * not, nor is a symbolic link to it).  Names too long to spell are
+ * compared as written.
+ * @param a A file name.
+ * @param b Another.
+ * @param cwd The working directory, absolute.
+ * @return Non-zero if they are the same path.
+ */
+static int conf_same_path(const char *a, const char *b, const char *cwd)
+{
+  static char pa[PATH_MAX], pb[PATH_MAX];
+
+  if (!conf_path_spell(a, cwd, pa, sizeof(pa)) ||
+      !conf_path_spell(b, cwd, pb, sizeof(pb)))
+    return 0 == strcmp(a, b);
+  return 0 == strcmp(pa, pb);
+}
+
+/** Whether an include whose file does not exist is read as an empty file
+ * rather than reported: it names GitSync's configuration file.
+ * @param name The file name as the include wrote it.
+ * @param gitsync_file conf_gitsync_file(): NULL when GitSync is off.
+ * @return Non-zero to read the include as an empty file.
+ */
+static int conf_include_absent_ok(const char *name, const char *gitsync_file)
+{
+  char cwd[PATH_MAX];
+
+  if (!gitsync_file)
+    return 0;
+  if (!getcwd(cwd, sizeof(cwd)))
+    return 0 == strcmp(name, gitsync_file);
+  return conf_same_path(name, gitsync_file, cwd);
+}
+
+/** GitSync's configuration file is included but does not exist yet (a
+ * first start, or it was removed): it is read as empty, and an empty
+ * placeholder is written under its name -- the backup GitSync's apply
+ * restores when the first content it writes does not parse.  A
+ * configuration check (ircd -k) writes nothing.  One log line (LS_CONFIG:
+ * the operators see it too; on the first read also on stderr, as a parse
+ * error is) says so.
+ */
+static void conf_gitsync_placeholder(const struct AbsentInclude *ai)
+{
+  static const char text[] = "# GitSync configuration placeholder\n"
+    "# This file will be populated when gitsync runs\n";
+  static char msg[1024];
+  struct stat st;
+  int fd;
+  int level = L_NOTICE;
+  const char *state = "does not exist yet";
+  const char *what = ", placeholder written";
+  const char *why = "";
+
+  if (0 == stat(ai->name, &st))
+    return;     /* written for an earlier include of the same name */
+
+  if (0 == lstat(ai->name, &st) && S_ISLNK(st.st_mode)) {
+    level = L_WARNING;
+    state = "is a symbolic link to a file that does not exist";
+    what = conf_checking ? "" : ", no placeholder written over the link";
+  } else if (conf_checking)
+    what = " (configuration check: not written)";
+  /* O_EXCL: never replace a file that appeared since the include was
+   * read, nor follow a symbolic link. */
+  else if ((fd = open(ai->name, O_WRONLY | O_CREAT | O_EXCL, 0600)) >= 0) {
+    if (write(fd, text, sizeof(text) - 1) != (ssize_t) (sizeof(text) - 1)) {
+      level = L_WARNING;
+      what = ", no placeholder: ";
+      why = strerror(errno);
+    }
+    close(fd);
+  } else {
+    level = L_WARNING;
+    what = ", no placeholder: ";
+    why = strerror(errno);
+  }
+
+  ircd_snprintf(0, msg, sizeof(msg), "Included file %s (%s line %d) is "
+                "GitSync's configuration file and %s: read as empty%s%s; "
+                "GitSync's first sync writes it", ai->name, ai->file,
+                ai->line, state, what, why);
+  log_write(LS_CONFIG, level, 0, "%s", msg);
+  if (!conf_already_read)
+    fprintf(stderr, "%s\n", msg);
+
+#ifdef USE_LIBGIT2
+  /* Whatever GitSync applied is gone from the live configuration: it
+   * forgets it and syncs soon (not from its own rehash). */
+  if (!conf_checking)
+    gitsync_conf_file_lost();
+#endif
+}
+
+/** Decide this pass's includes whose file did not exist, now that the
+ * features have their final values: GitSync's configuration file, with
+ * GitSync enabled, is an empty file until the first sync writes it; any
+ * other is the error it always was ("Cannot include <file>: No such file
+ * or directory"), reported at the include's own file and line.  Runs
+ * before anything reads the error flag of the pass.
+ */
+static void conf_settle_absent_includes(void)
+{
+  static char msg[1024];
+  struct AbsentInclude *ai;
+  const char *gitsync_file = conf_gitsync_file();
+
+  while ((ai = absent_includes)) {
+    absent_includes = ai->next;
+    if (conf_include_absent_ok(ai->name, gitsync_file))
+      conf_gitsync_placeholder(ai);
+    else {
+      ircd_snprintf(0, msg, sizeof(msg), "Cannot include %s: %s", ai->name,
+                    strerror(ENOENT));
+      conf_error_at(ai->file, ai->line, msg);
+    }
+    MyFree(ai->name);
+    MyFree(ai->file);
+    MyFree(ai);
+  }
+  absent_includes_tail = &absent_includes;
+}
 
 /** Read configuration file.
  * @return Zero on failure, non-zero on success. */
@@ -1273,15 +1540,35 @@ int read_configuration_file(void)
   clear_nameservers(); /* clear previous list of DNS servers */
   sasl_conf_reset_pending(); /* clear Webhook{} / Keycloak{} pending */
   authtoken_conf_begin();    /* clear Authtoken{} pending */
+  auth_conf_begin();         /* clear the pending IAuth{} */
   if (!init_lexer())
     return 0;
   yyparse();
   deinit_lexer();
   feature_mark(); /* reset unmarked features */
+  conf_settle_absent_includes(); /* GitSync's file, or the error */
   sasl_conf_apply(); /* push pending Webhook{}/Keycloak{} into libkc */
   authtoken_conf_apply(); /* diff Authtoken{} services: TOKEN NEW/DEL */
+  auth_conf_apply();      /* spawn (or keep) the last IAuth{} block's program */
   conf_already_read = 1;
   return 1;
+}
+
+/** Report an error message about the configuration file, at a file and
+ * line of it.
+ * @param file The configuration file.
+ * @param line The line in it.
+ * @param msg The error to report.
+ */
+static void conf_error_at(const char *file, int line, const char *msg)
+{
+ sendto_opmask_butone(0, SNO_ALL, "Config parse error in file %s on line %d: %s",
+                      file, line, msg);
+ log_write(LS_CONFIG, L_ERROR, 0, "Config parse error in file %s on line %d: %s",
+           file, line, msg);
+ if (!conf_already_read)
+   fprintf(stderr, "Config parse error in file %s on line %d: %s\n", file, line, msg);
+ conf_error = 1;
 }
 
 /** Report an error message about the configuration file.
@@ -1290,13 +1577,7 @@ int read_configuration_file(void)
 void
 yyerror(const char *msg)
 {
- sendto_opmask_butone(0, SNO_ALL, "Config parse error in file %s on line %d: %s",
-                      linefile, lineno, msg);
- log_write(LS_CONFIG, L_ERROR, 0, "Config parse error in file %s on line %d: %s",
-           linefile, lineno, msg);
- if (!conf_already_read)
-   fprintf(stderr, "Config parse error in file %s on line %d: %s\n", linefile, lineno, msg);
- conf_error = 1;
+  conf_error_at(linefile, lineno, msg);
 }
 
 /** Get the configuration error flag.
@@ -1306,6 +1587,19 @@ int
 conf_get_error_flag(void)
 {
   return conf_error;
+}
+
+/** Whether the last rehash() returned without applying anything. */
+static int rehash_abandoned;
+
+/** Did the last rehash() stop before it discarded anything?  Then the
+ * running configuration is the one from before it.
+ * @return Non-zero if it did.
+ */
+int
+conf_rehash_abandoned(void)
+{
+  return rehash_abandoned;
 }
 
 /** Attach CONF_UWORLD items to a server and everything attached to it. */
@@ -1350,7 +1644,374 @@ static void close_mappings(void)
   GlobalServiceMapList = NULL;
 }
 
-/** Reload the configuration file.
+extern FBFILE *lexer_open_config(void);
+extern void lexer_close_config(void);
+
+/** The file rehash_open_conf() opened, and what it was then. */
+static FBFILE *rehash_conf_file;
+static struct stat rehash_conf_sb;
+
+/** Open the configuration file for a rehash, before anything of the
+ * running configuration is discarded.  A file that cannot be read at all
+ * -- it cannot be opened, is a directory, or is empty, as it is for a
+ * moment while a deploy rewrites or swaps it -- abandons the rehash: every
+ * listener, block, class, feature and the IAuth program stay as they are.
+ * (Read with nothing kept, such a file closed every listener and stopped
+ * IAuth, leaving the server up but deaf and no oper able to reach it.)
+ * A file that can be read is parsed as before, errors and all.
+ * @return Non-zero if the file is open for read_configuration_file();
+ * zero if the rehash is abandoned.
+ */
+static int rehash_open_conf(void)
+{
+  struct stat sb;
+  FBFILE *file;
+  const char *why;
+
+  if (!(file = lexer_open_config()))
+    why = strerror(errno);
+  else if (fbstat(&sb, file))
+    why = strerror(errno);
+  else if (S_ISDIR(sb.st_mode))
+    why = strerror(EISDIR);
+  else if (S_ISREG(sb.st_mode) && 0 == sb.st_size)
+    why = "the file is empty";
+  else {
+    rehash_conf_file = file;
+    rehash_conf_sb = sb;
+    return 1;
+  }
+
+  lexer_close_config();
+  conf_error = 1;       /* conf_get_error_flag(): GitSync restores its copy */
+  /* The notice goes to the operators who saw the rehash announced, however
+   * the CONFIG log's snomask is set, and once. */
+  log_write(LS_CONFIG, L_ERROR, LOG_NOSNOTICE, "Rehash abandoned, nothing "
+            "changed: cannot read configuration file %s: %s", configfile, why);
+  sendto_opmask_butone(0, SNO_OLDSNO, "Rehash abandoned, nothing changed: "
+                       "cannot read configuration file %s: %s",
+                       configfile, why);
+  return 0;
+}
+
+/** Whether two Connect blocks name the same peer address: the same host
+ * and the same from mask. */
+static int conf_same_peer(const struct ConfItem *a, const struct ConfItem *b)
+{
+  if (ircd_strcmp(a->host, b->host))
+    return 0;
+  if (!a->from_host || !b->from_host)
+    return a->from_host == b->from_host;
+  return 0 == ircd_strcmp(a->from_host, b->from_host);
+}
+
+/** Find the Connect block of the configuration just read under which a
+ * registered server link would be admitted if it linked now: chosen as
+ * conf_check_server() chooses one for the link's name -- by the host the
+ * link was recorded under at connect time, else by its address -- and
+ * checked as mr_server() checks it, for the SSL fingerprint.  A block
+ * that names the same peer address as the one the link holds admits the
+ * link as that one did (no address of the link has changed, and the new
+ * block's own DNS lookup may still be pending).  The password is not
+ * checked: the link proved it at its handshake and it is not kept.
+ * @param[in] cptr Registered server link.
+ * @param[in] old The Connect block the link holds.
+ * @param[out] why Why no block admits the link, when none does.
+ * @return The block, or NULL.
+ */
+static struct ConfItem *rehash_find_connect(struct Client *cptr,
+                                            const struct ConfItem *old,
+                                            const char **why)
+{
+  struct SLink *named = NULL, *lp;
+  struct ConfItem *tmp, *found;
+
+  /* the blocks attach_confs_byname() would attach, in its order */
+  for (tmp = GlobalConfList; tmp; tmp = tmp->next) {
+    if (!(tmp->status & CONF_SERVER) || IsIllegal(tmp))
+      continue;
+    if (0 == match(tmp->name, cli_name(cptr))
+        || 0 == ircd_strcmp(tmp->name, cli_name(cptr))) {
+      lp = make_link();
+      lp->value.aconf = tmp;
+      lp->next = named;
+      named = lp;
+    }
+  }
+
+  if (!(found = find_conf_byhost(named, cli_sockhost(cptr), CONF_SERVER))
+      && !(found = find_conf_byip(named, &cli_ip(cptr), CONF_SERVER)))
+    for (lp = named; lp && !found; lp = lp->next)
+      if (conf_same_peer(lp->value.aconf, old))
+        found = lp->value.aconf;
+
+  if (!named)
+    *why = "its Connect block was removed";
+  else if (!found)
+    *why = "the new Connect block does not admit it (host or address)";
+  else if (!verify_sslclifp(cptr, found)) {
+    *why = "the new Connect block does not admit it (SSL fingerprint)";
+    found = NULL;
+  }
+
+  while ((lp = named)) {
+    named = lp->next;
+    free_link(lp);
+  }
+  return found;
+}
+
+/** Name the servers behind \a sptr that a link holding \a aconf could not
+ * introduce now: beyond its maxhops, or outside its hub mask -- the tests
+ * check_loop_and_lh() makes of a new server.
+ * @param[in] aconf Connect block of the link.
+ * @param[in] sptr Server whose servers below are checked.
+ * @param[in,out] buf Names, space-separated, as far as they fit.
+ * @param[in] size Size of \a buf.
+ * @param[in,out] count Number found.
+ */
+static void rehash_out_of_limits(const struct ConfItem *aconf,
+                                 struct Client *sptr, char *buf, size_t size,
+                                 unsigned int *count)
+{
+  struct DLink *lp;
+  struct Client *acptr;
+  size_t len;
+
+  for (lp = cli_serv(sptr)->down; lp; lp = lp->next) {
+    acptr = lp->value.cptr;
+    if ((unsigned int) cli_hopcount(acptr) > aconf->maximum
+        || (aconf->hub_limit && match(aconf->hub_limit, cli_name(acptr)))) {
+      len = strlen(buf);
+      if (len + strlen(cli_name(acptr)) + 6 < size)
+        ircd_snprintf(0, buf + len, size - len, "%s%s", len ? " " : "",
+                      cli_name(acptr));
+      else if (len + 5 < size && !strstr(buf, " ..."))
+        ircd_snprintf(0, buf + len, size - len, " ...");
+      (*count)++;
+    }
+    rehash_out_of_limits(aconf, acptr, buf, size, count);
+  }
+}
+
+/** After a rehash, put a registered server link under the Connect block
+ * of the new configuration that admits it (rehash_find_connect()), so the
+ * hub mask and maxhops apply to every server it introduces from now on,
+ * and its connection class (ping frequency, SendQ) is that block's.  The
+ * new block is attached before the old one is detached, so the link always
+ * holds one; the old one, illegal, is freed with its last holder.  Servers
+ * already behind the link stay, even those the new limits would refuse:
+ * operators are told which.  When no block admits the link -- its block
+ * was removed, or now names another address or fingerprint -- the link
+ * keeps the one it linked under, as it has always done, until it drops;
+ * operators are told that too.  A rehash never drops a link.
+ * @param[in] cptr Registered server link.
+ */
+static void rehash_reattach_server(struct Client *cptr)
+{
+  struct ConfItem *old, *aconf;
+  const char *why = NULL;
+  char changes[BUFSIZE], behind[BUFSIZE];
+  unsigned int count = 0;
+  size_t len;
+
+  if (!(old = find_conf_byname(cli_confs(cptr), cli_name(cptr), CONF_SERVER))
+      || !IsIllegal(old))
+    return;
+
+  if (!(aconf = rehash_find_connect(cptr, old, &why))) {
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash: %s keeps the Connect block "
+                         "it linked under (hub mask %s, maxhops %u, class "
+                         "%s) until it drops: %s", cli_name(cptr),
+                         old->hub_limit ? old->hub_limit : "none",
+                         old->maximum, ConfClass(old), why);
+    return;
+  }
+
+  /* what changes for the link, said before the old block can be freed */
+  changes[0] = '\0';
+  if ((old->hub_limit || aconf->hub_limit)
+      && (!old->hub_limit || !aconf->hub_limit
+          || strcmp(old->hub_limit, aconf->hub_limit))) {
+    len = strlen(changes);
+    ircd_snprintf(0, changes + len, sizeof(changes) - len, ", hub mask %s -> %s",
+                  old->hub_limit ? old->hub_limit : "none",
+                  aconf->hub_limit ? aconf->hub_limit : "none");
+  }
+  if (old->maximum != aconf->maximum) {
+    len = strlen(changes);
+    ircd_snprintf(0, changes + len, sizeof(changes) - len,
+                  ", maxhops %u -> %u", old->maximum, aconf->maximum);
+  }
+  if (old->conn_class != aconf->conn_class) {
+    len = strlen(changes);
+    ircd_snprintf(0, changes + len, sizeof(changes) - len, ", class %s -> %s",
+                  ConfClass(old), ConfClass(aconf));
+  }
+  if (strcmp(old->passwd, aconf->passwd)) {
+    len = strlen(changes);
+    ircd_snprintf(0, changes + len, sizeof(changes) - len, ", password "
+                  "changed (it proved the old one; the new one applies "
+                  "when it next links)");
+  }
+
+  if (ACR_OK != attach_conf(cptr, aconf))
+    return;
+  detach_conf(cptr, old);
+  /* the SendQ and RecvQ limits are cached per connection: the new class's
+   * apply from now on (the ping frequency is read from it every time) */
+  cli_max_sendq(cptr) = 0;
+  cli_max_recvq(cptr) = 0;
+
+  if (changes[0])
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash: %s is now under its new "
+                         "Connect block: %s", cli_name(cptr), changes + 2);
+
+  behind[0] = '\0';
+  rehash_out_of_limits(aconf, cptr, behind, sizeof(behind) - 64, &count);
+  if (count)
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash: %u server%s behind %s %s "
+                         "outside its new Connect block's hub mask or maxhops "
+                         "and stay%s linked (SQUIT to remove): %s", count,
+                         count == 1 ? "" : "s", cli_name(cptr),
+                         count == 1 ? "is" : "are", count == 1 ? "s" : "",
+                         behind);
+}
+
+/** Whether the configuration file is still the one rehash_open_conf()
+ * opened, as it was then: the check read it by name, and the parse
+ * reads what was opened.  A deploy that rewrites it in place, or
+ * renames another over it, during the check would have the server parse
+ * a file the check never saw. */
+static int rehash_conf_unchanged(void)
+{
+  struct stat now, path;
+
+  return rehash_conf_file && !fbstat(&now, rehash_conf_file)
+      && !stat(configfile, &path)
+      && now.st_dev == rehash_conf_sb.st_dev
+      && now.st_ino == rehash_conf_sb.st_ino
+      && now.st_size == rehash_conf_sb.st_size
+      && now.st_mtime == rehash_conf_sb.st_mtime
+#ifdef __linux__
+      && now.st_mtim.tv_nsec == rehash_conf_sb.st_mtim.tv_nsec
+#endif
+      && path.st_dev == now.st_dev && path.st_ino == now.st_ino;
+}
+
+/** The binary a configuration check runs, chosen once at startup
+ * (conf_precheck_init()). */
+static const char *precheck_exe;
+
+/** Choose, at startup, the binary a REHASH checks the configuration
+ * with (conf_precheck_binary()): the server's own image, or under
+ * valgrind the file the server was started as. */
+void conf_precheck_init(void)
+{
+  precheck_exe = conf_precheck_binary("/proc/self/exe", SPATH);
+}
+
+/** The binary chosen at startup; SPATH if none was. */
+static const char *precheck_binary(void)
+{
+  return precheck_exe ? precheck_exe : SPATH;
+}
+
+/** Read the new configuration in a fresh "ircd -k" before anything of
+ * the running one is discarded (conf_precheck_run()).  A parse here
+ * discards as it goes -- a syntax error loses its block, an error inside
+ * the Features block every feature after it, a missing include its
+ * contents -- so only a clean pass lets the rehash go ahead.  Anything
+ * else abandons it with nothing changed and one notice saying why: the
+ * check found errors (CONF_PRECHECK_ERRORS), or it did not finish
+ * cleanly, or the file changed while it was checked (CONF_PRECHECK_FAILED:
+ * nothing is known of the file).  Rehash again to try again.
+ * @return What the check found; the rehash goes ahead only on
+ *   CONF_PRECHECK_OK. */
+static enum conf_precheck_result rehash_precheck(void)
+{
+  static char out[4096];
+  char *line, *next, *why;
+  int shown = 0, more = 0;
+  enum conf_precheck_result res;
+
+  /* "." for -d: the server is in its working directory (main() went
+   * there), and the -d it was given may be relative to where it started. */
+  res = conf_precheck_run(precheck_binary(), ".", configfile,
+                          CONF_PRECHECK_TIMEOUT_MS, out, sizeof(out));
+  /* The check read the file by name, the parse reads what was opened: a
+   * deploy that rewrote it in place, or renamed another over it, would
+   * have the server parse a file the check never saw. */
+  if (!rehash_conf_unchanged()) {
+    conf_error = 1;     /* conf_get_error_flag(): nothing was applied */
+    log_write(LS_CONFIG, L_WARNING, LOG_NOSNOTICE, "Rehash abandoned, "
+              "nothing changed: configuration file %s changed while it was "
+              "checked", configfile);
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash abandoned, nothing changed: "
+                         "configuration file %s changed while it was checked",
+                         configfile);
+    return CONF_PRECHECK_FAILED;
+  }
+  if (res == CONF_PRECHECK_OK)
+    return res;
+  conf_error = 1;       /* conf_get_error_flag(): nothing was applied */
+
+  if (res == CONF_PRECHECK_FAILED) {
+    /* conf_precheck_run() ended the output with how the check ended. */
+    why = out + strlen(out);
+    while (why > out && why[-1] == '\n')
+      *--why = '\0';
+    while (why > out && why[-1] != '\n')
+      why--;
+    log_write(LS_CONFIG, L_ERROR, LOG_NOSNOTICE, "Rehash abandoned, nothing "
+              "changed: the configuration check (ircd -k) did not finish "
+              "cleanly: %s", why);
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash abandoned, nothing changed: "
+                         "the configuration check (ircd -k) did not finish "
+                         "cleanly: %s", why);
+    if (why > out) {
+      why[-1] = '\0';
+      for (line = out; line && *line; line = next) {    /* what it said */
+        if ((next = strchr(line, '\n')))
+          *next++ = '\0';
+        if (*line)
+          log_write(LS_CONFIG, L_ERROR, LOG_NOSNOTICE, "Rehash check: %s",
+                    line);
+      }
+    }
+    return res;
+  }
+
+  log_write(LS_CONFIG, L_ERROR, LOG_NOSNOTICE, "Rehash abandoned, nothing "
+            "changed: configuration file %s has errors", configfile);
+  sendto_opmask_butone(0, SNO_OLDSNO, "Rehash abandoned, nothing changed: "
+                       "configuration file %s has errors", configfile);
+  /* What "ircd -k" printed: its errors, and whatever else it had to say
+   * about the file.  The first few go to the operators, all to the log. */
+  for (line = out; line && *line; line = next) {
+    if ((next = strchr(line, '\n')))
+      *next++ = '\0';
+    if (!*line || strstr(line, "checked okay"))
+      continue;
+    log_write(LS_CONFIG, L_ERROR, LOG_NOSNOTICE, "Rehash check: %s", line);
+    if (shown < 5) {
+      sendto_opmask_butone(0, SNO_OLDSNO, "Rehash check: %s", line);
+      shown++;
+    } else
+      more++;
+  }
+  if (more)
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash check: %d more (see the "
+                         "CONFIG log)", more);
+  else if (!shown)              /* "ircd -k" printed no reason */
+    sendto_opmask_butone(0, SNO_OLDSNO, "Rehash check: no reason given "
+                         "(no General block with a name and numeric, or the "
+                         "file could not be opened)");
+  return res;
+}
+
+/** Reload the configuration file.  A file that cannot be read at all
+ * abandons the rehash before anything is discarded (rehash_open_conf()).
  * @param cptr Client that requested rehash (if a signal, &me).
  * @param sig Type of rehash (0 = oper-requested, 1 = signal, 2 =
  *   oper-requested but do not restart resolver)
@@ -1365,10 +2026,23 @@ int rehash(struct Client *cptr, int sig)
   int               i;
   int               ret = 0;
   int               found_g = 0;
+  enum conf_precheck_result res;
 
   if (1 == sig)
     sendto_opmask_butone(0, SNO_OLDSNO,
                          "Got signal SIGHUP, reloading ircd conf. file");
+
+  /* Until the old configuration is discarded. */
+  rehash_abandoned = 1;
+  if (!rehash_open_conf())
+    return 0;
+  res = rehash_precheck();
+  rehash_conf_file = NULL;      /* init_lexer() takes it over */
+  if (res != CONF_PRECHECK_OK) {
+    lexer_close_config();
+    return 0;
+  }
+  rehash_abandoned = 0;
 
   while ((tmp2 = *tmp)) {
     if (tmp2->clients) {
@@ -1427,6 +2101,10 @@ int rehash(struct Client *cptr, int sig)
   log_reopen(); /* reopen log files */
 
   auth_close_unused();
+  /* The rehash can change what CAP LS says of sasl (its features, the
+   * Keycloak tier armed for the first time, the IAuth program, now that a
+   * removed one is gone): tell the difference (sasl_mechs.c). */
+  sasl_tell_after_rehash();
   close_listeners();
   class_delete_marked();         /* unless it fails */
 
@@ -1447,8 +2125,22 @@ int rehash(struct Client *cptr, int sig)
   for (i = 0; i <= HighestFd; i++) {
     if ((acptr = LocalClientArray[i])) {
       assert(!IsMe(acptr));
-      if (IsServer(acptr))
+      /* A registered server's UWorld blocks are detached here, and
+       * attach_conf_uworld() below attaches the new ones.  Its Connect
+       * block is replaced by the new configuration's block that admits the
+       * link, if one does (rehash_reattach_server()): check_loop_and_lh()
+       * (m_server.c) reads the hub mask and maxhops for every server the
+       * link introduces from that block, and the link's connection class
+       * is that block's.  If none does, the link keeps the block it linked
+       * under, flagged illegal, until it drops.  Every other conf stays
+       * attached where it is, flagged illegal if it was in use: a client
+       * keeps its Client and Operator blocks, and a link that is still
+       * connecting keeps everything (conf_check_server() refuses an
+       * illegal Connect block when its SERVER arrives). */
+      if (IsServer(acptr)) {
         det_confs_butmask(acptr, ~(CONF_UWORLD | CONF_ILLEGAL));
+        rehash_reattach_server(acptr);
+      }
       /* Because admin's are getting so uppity about people managing to
        * get past K/G's etc, we'll "fix" the bug by actually explaining
        * whats going on.
@@ -1461,8 +2153,12 @@ int rehash(struct Client *cptr, int sig)
                              IsUnknown(acptr) ? "Unregistered Client ":"",
                              get_client_name(acptr, SHOW_IP));
         /* Enforcement ends the bouncer session the connection carries,
-         * as a KILL does. */
-        bounce_forced_exit(cptr, acptr, BOUNCE_FORCED_BAN,
+         * as a KILL does.  The oper who asked for the rehash can be
+         * K-lined by it: once its connection has gone (CPTR_KILLED), a
+         * later match is handed no connection -- bounce_forced_exit()
+         * reads the one it is given, and this one is freed. */
+        bounce_forced_exit(ret == CPTR_KILLED ? NULL : cptr, acptr,
+                           BOUNCE_FORCED_BAN,
                            found_g == -2 ? "G-lined" :
                            (found_g == -3 ? "Z-lined" : "K-lined"));
         if (exit_client(cptr, acptr, &me, found_g == -2 ? "G-lined" :
@@ -1471,6 +2167,9 @@ int rehash(struct Client *cptr, int sig)
       }
     }
   }
+
+  /* Free the classes that only a link now under a new block still held. */
+  class_delete_marked();
 
   attach_conf_uworld(&me);
 
@@ -1485,6 +2184,10 @@ int rehash(struct Client *cptr, int sig)
   }
 
   auth_send_event("rehash", NULL);
+
+  /* A class or feature a live session's record stamp reads may have
+   * changed: re-stamped at the next persist tick. */
+  bounce_restamp_sessions();
 
   return ret;
 }
@@ -1689,9 +2392,11 @@ int conf_check_server(struct Client *cptr)
     c_conf = find_conf_byip(lp, &cli_ip(cptr), CONF_SERVER);
   /*
    * A rehash during the handshake marks the old Connect block illegal
-   * and leaves it attached only to this link (rehash detaches confs from
-   * registered servers alone); the detach below would free it, and
-   * attach_conf() would then use the freed block.  Treat it as gone.
+   * and leaves it attached to this link: rehash() moves only registered
+   * servers to a new block (rehash_reattach_server()), and detaches
+   * nothing else from a link that is still connecting.  The detach below
+   * would free it, and attach_conf() would then use the freed block.
+   * Treat it as gone.
    */
   if (c_conf && IsIllegal(c_conf))
     c_conf = NULL;
@@ -1725,7 +2430,7 @@ int verify_sslclifp(struct Client* cptr, struct ConfItem* aconf)
   if (!(aconf->sslfp))
     return 1;
 
-  if (!cli_sslclifp(cptr))
+  if (!cli_sslclifp(cptr)[0])   /* an array: test its contents */
     return 0;
 
   if (ircd_strcmp(aconf->sslfp, cli_sslclifp(cptr)) != 0)
@@ -1770,6 +2475,7 @@ int add_mark(struct Client* sptr, const char* mark)
     assert(0 != lp->value.cp);
     strcpy(lp->value.cp, mark);
     cli_marks(sptr) = lp;
+    member_ban_cache_clear(sptr);       /* ~m and ~M bans match it afresh */
   }
   return 0;
 }

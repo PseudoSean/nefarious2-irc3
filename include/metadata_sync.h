@@ -34,11 +34,26 @@ struct MdSyncEobEntry {
  * struct, not an opaque buffer, so that addition is a field, not a
  * redesign.
  */
+/** Size of a link's pull-back ring (MdSyncLink.pullback). */
+#define MDSYNC_PULLBACK_RING 64
+
 struct MdSyncLink {
   struct md_chunk chunk;  /**< reassembly state for a `+`-continued row */
+  /** The channel this link is bursting that lost on TS to ours (its
+   * creation time with it, so a later channel at the same address is
+   * never taken for it), or NULL: the channel rows that follow its BURST
+   * lines are the loser's and are dropped (metadata_burst_lost()).  Set
+   * and cleared by every BURST line from the link, cleared at its
+   * END_OF_BURST. */
+  struct Channel *burst_lost;
+  time_t burst_lost_ts;
   time_t limit_notice_last;  /**< CurrentTime of the last SNO_NETWORK
                                *   over-limit notice sent for this link
                                *   (0 = none yet); Task 5, W4 plan 1.8. */
+  time_t sessid_notice_last; /**< CurrentTime of the last SNO_NETWORK
+                               *   notice for a "!sessid" row from this
+                               *   link that named no one client here
+                               *   (mdsync_session_miss_notice()). */
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
@@ -56,6 +71,17 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
+
+  /** Review b4: the accounts this server pulled back from this link after
+   * answering its pull of an account we hold a CLEAR floor for, with when
+   * -- one pull back per account per link per MDSYNC_PULL_INTERVAL, so two
+   * servers that both hold floors stop after one pull each way.  A ring;
+   * the casefolded account name ("" = free). */
+  struct {
+    char account[ACCOUNTLEN + 1];
+    time_t at;
+  } pullback[MDSYNC_PULLBACK_RING];
+  unsigned int pullback_next;      /**< the ring's next slot to reuse */
 };
 
 /** Return this link's chunk-reassembly state, lazily allocating
@@ -89,6 +115,28 @@ extern void metadata_emit_versioned(struct Client *src, struct Client *one,
                                     struct Client *butone,
                                     const char *account, const char *key,
                                     const struct md_version *v);
+
+/** As metadata_emit_versioned(), for channel @a chname's row: the form
+ * "MD %<channel> <stamp> <key> <flags> [:piece]" (metadata audit
+ * 2026-11-23 item 1). */
+/** A BURST line from @a link for @a chptr: @a lost is non-zero when the
+ * channel lost on TS to ours (its incoming creation time newer), and the
+ * link's channel rows for it that follow are dropped until its next BURST
+ * line or its END_OF_BURST (owner, 2026-11-24: a TS-losing channel keeps
+ * no metadata).  @a chptr NULL clears the mark. */
+extern void metadata_burst_mark(struct Client *link, struct Channel *chptr,
+                                int lost);
+
+/** Whether a channel row from @a link for @a chptr belongs to that link's
+ * burst of a channel that lost on TS (metadata_burst_mark()). */
+extern int metadata_burst_lost(struct Client *link, struct Channel *chptr);
+
+extern void metadata_emit_channel_versioned(struct Client *src,
+                                            struct Client *one,
+                                            struct Client *butone,
+                                            const char *chname,
+                                            const char *key,
+                                            const struct md_version *v);
 
 /** Write one account-store row as this server's own event: mint a stamp,
  * store the row (or its tombstone), apply it to every client logged
@@ -130,8 +178,13 @@ extern int metadata_session_addressable(struct Client *target);
  * @param[in] target The user whose metadata changes.
  * @param[in] key Metadata key.
  * @param[in] value New value, or NULL to delete.
+ * A client of ours still registering writes its own memory and a note
+ * of the write only (metadata_prereg_record()), whatever account it
+ * carries: what becomes of it is decided when registration ends.
  * @param[in] vis METADATA_VIS_PUBLIC or METADATA_VIS_PRIVATE.
- * @return 0 on success, -1 when nothing was applied.
+ * @return 0 on success, -1 when nothing was applied, -2 when a
+ *   registering client's write is over the bound on what it may make us
+ *   keep (metadata_prereg_record(); refused: LIMIT_REACHED).
  */
 extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
@@ -171,6 +224,18 @@ extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
  *            METADATA_MAX_KEYS %d", the latter two already formatted
  *            with the live limit by the caller.
  */
+/** Log a "!sessid" row from @a link that this server could not apply:
+ * the id names @a qualified clients with no account here (out of @a
+ * total with that id), where exactly one is needed.  The usual cause is
+ * a session id this server never learned -- P10_MESSAGE_TAGS FALSE on a
+ * server between the client and here, or changed at runtime without a
+ * relink -- so opers on SNO_NETWORK are told too, at most once per link
+ * per 600 s.  The ircd log gets every hit.
+ */
+extern void mdsync_session_miss_notice(struct Client *link,
+                                       struct Client *sptr,
+                                       const char *target, const char *key,
+                                       size_t total, size_t qualified);
 extern void mdsync_limit_notice(struct Client *link, const char *target,
                                 const char *key, const char *why);
 

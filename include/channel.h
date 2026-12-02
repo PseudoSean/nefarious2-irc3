@@ -106,6 +106,8 @@ struct MetadataEntry;
 #define MBFL_EXCEPTED_QUIET     0x0200 /**< Channel member is ban excepted */
 #define MBFL_EXCEPTVALID_NICK   0x0400 /**< MBFL_EXCEPTED_NICK is valid */
 #define MBFL_EXCEPTED_NICK      0x0800 /**< Channel member is ban excepted */
+#define MBFL_BANCACHE_OPER      0x1000 /**< The valid verdicts were found while
+                                        *   the user was an oper */
 
 /* Channel Visibility macros */
 
@@ -394,6 +396,18 @@ struct Channel {
   unsigned int       nonsslusers;  /**< Number of clients without user mode +z */
   unsigned int       authusers;    /**< Number of authenticated (logged-in) members */
   unsigned int       aliases;      /**< Number of CHFL_ALIAS members (not counted in users) */
+  unsigned char      recv_open;    /**< This run has the channel's receive window
+                                    *   open: a local member is here and the
+                                    *   store keeps the channel's rows (W5 Task 9,
+                                    *   Task 13 R43; history_recv_update) */
+  unsigned char      recv_shut;    /**< The storage rule's channel half
+                                    *   (channel_store_open) has failed at some
+                                    *   point since the creation: a window never
+                                    *   starts at the creation (R43) */
+  int64_t            recv_open_since; /**< Where that window starts (epoch ms;
+                                    *   0 while closed).  history_recv_covers
+                                    *   reads it, never the record's copy, which
+                                    *   a failed write can leave stale */
   struct Membership* members;	   /**< Pointer to the clients on this channel*/
   struct SLink*      invites;	   /**< List of invites on this channel */
   struct Ban*        banlist;      /**< List of bans on this channel */
@@ -404,6 +418,9 @@ struct Channel {
 						*  The topic
 						*/
   struct MetadataEntry* metadata;  /**< Channel metadata (draft/metadata-2) */
+  struct MetadataEntry* metadata_dead; /**< Its tombstones (value NULL, the
+                                        *   delete's stamp in st), and the
+                                        *   CLEAR floor ("$cleared") */
   char               chname[1];	   /**< Dynamically allocated string of the
 				     * channel name
 				     */
@@ -475,6 +492,10 @@ struct JoinBuf {
   unsigned int		jb_count;	/**< Number of channels */
   unsigned int		jb_strlen;	/**< length so far */
   struct Client	       *jb_alias_source; /**< Alias for split S2S delivery (NULL if none) */
+  struct Client	       *jb_asker;	/**< Local connection whose own command the
+					     joins/parts answer (labeled-response:
+					     its copy carries the label); NULL when
+					     none does (a server's, services') */
   char			jb_msgids[MAXJOINARGS][16]; /**< Per-channel msgids for S2S relay */
   uint64_t		jb_msgid_time_ms; /**< Timestamp for S2S tags (ms since epoch) */
   struct Channel       *jb_channels[MAXJOINARGS];
@@ -510,18 +531,64 @@ extern struct PendingRename *pending_rename_find(unsigned int cookie);
 extern void pending_rename_complete(struct PendingRename *pr);
 extern void pending_rename_deny(struct PendingRename *pr, const char *reason);
 extern void pending_rename_client_exit(struct Client *cptr);
+extern void pending_rename_server_exit(struct Client *server);
+extern int rename_services_ac(struct Client *cptr, struct Client *sptr,
+                              int parc, char *parv[]);
 
-/* Relocation tombstones (evilnet/channel-relocate).  Called from
+/* Relocation tombstones (evilnet.github.io/channel-relocate).  Called from
  * destruct_channel() so a tombstone channel that dies before its grace
  * period elapses takes its record and grace timer with it. */
 extern void relocate_tombstone_channel_gone(struct Channel *chptr);
 
-/* Grace-period member status restore (spec, "Status preservation").  Called
- * from do_join() once a join to an existing channel has completed; looks up
- * and CONSUMES a status snapshot for `who` in whichever live tombstone (if
- * any) currently redirects to `newname`. */
-extern int relocate_snap_lookup(const char *newname, struct Client *who,
-                                unsigned int *flags, int *oplevel);
+/* Called by server_finish_burst() right after a channel's BURST has been
+ * sent to `cptr`: when the channel is a live tombstone, its record follows
+ * (old name, creation timestamp, target, deadline). */
+extern void relocate_burst(struct Client *cptr, struct Channel *chptr);
+
+/* A relocation tombstone's record is bound to its channel, and to its
+ * target, by name and creation timestamp, so whatever changes a channel's
+ * creationtime calls one of these (ircd/m_rename.c, "A channel's creation
+ * timestamp changes"): _ts_lost() BEFORE a channel is wiped for an older
+ * timestamp (ms_burst(), ms_join()) -- a tombstone held for it is over;
+ * relocate_channel_restamped() AFTER a timestamp is changed with the
+ * channel left as it is (mode_parse(), ms_create(), ms_burst()'s
+ * few-seconds rule) -- to an OLDER timestamp the records follow, to a
+ * later one they do not.  _burst_done(): a BURST has been taken in (a
+ * tombstone keeps its form, and one that was waiting for its channel gets
+ * it). */
+extern void relocate_tombstone_ts_lost(struct Channel *chptr);
+extern void relocate_channel_restamped(struct Channel *chptr, time_t old_ts);
+extern void relocate_tombstone_burst_done(struct Channel *chptr);
+
+/* Status preservation (spec): called from do_join() when a LOCAL user's
+ * own JOIN of `chptr` has succeeded.  If the user is, right now, a member
+ * of a live tombstone that redirects to `chptr`, it is given in `chptr`
+ * the status it holds there and is parted from the tombstone (a real
+ * PART).  ircd/m_rename.c, "Following: live status, then part". */
+extern void relocate_follow(struct Client *cptr, struct Client *sptr,
+                            struct Channel *chptr);
+
+/* Is `chptr` a live relocation tombstone?  do_join() forwards every JOIN
+ * of one to its target, whatever the channel's limit: a tombstone admits
+ * nobody (ircd/m_rename.c, "Who can be in a tombstone"). */
+extern int relocate_is_tombstone(struct Channel *chptr);
+
+/* What do_join() does with a local JOIN of `chptr`, asked before any
+ * admission check: the ordinary rules, forward it to the redirect
+ * whatever the limit (a live tombstone), or refuse it (a tombstone that
+ * is detached from its target -- or is found, at this moment, to point at
+ * a name another channel has taken). */
+#define RELOCATE_JOIN_ORDINARY 0
+#define RELOCATE_JOIN_FORWARD  1
+#define RELOCATE_JOIN_REFUSE   2
+extern int relocate_join_verdict(struct Channel *chptr);
+
+/* Called wherever a MODE has just changed a channel's redirect
+ * (mode.redir) or its persist flag (EXMODE_PERSIST): mode_parse_redir(),
+ * mode_parse()'s exmode flush, CLEARMODE.  A tombstone that lost a mark
+ * is ended there and then.  Not for a BURST's mode merge
+ * (relocate_tombstone_burst_done() settles that). */
+extern void relocate_tombstone_marks_changed(struct Channel *chptr);
 
 extern struct Membership* find_member_link(struct Channel * chptr,
                                            const struct Client* cptr);
@@ -529,6 +596,47 @@ extern int sub1_from_channel(struct Channel* chptr);
 extern int destruct_channel(struct Channel* chptr);
 extern void add_user_to_channel(struct Channel* chptr, struct Client* who,
                                 unsigned int flags, int oplevel);
+/** Does @a chptr have a member this server is relayed the channel's
+ * messages for: non-zombie, MyConnect (a local user, a local alias, a
+ * local held ghost), not deaf (+d) and with no positive SILENCE mask?
+ * What decides whether this server receives the channel's traffic (W5
+ * Task 9): a remote alias membership (a BX V receiver's CHFL_ALIAS
+ * member) never counts.  channel_has_local_interest() (the storage gate)
+ * must never be narrower than this. */
+extern int channel_has_local_member(const struct Channel *chptr);
+/** Does @a chptr have a non-zombie member with MyConnect: a user, a local
+ * bouncer device, a local held ghost -- deaf, silencing and +D members
+ * included?  The local-interest half of the storage gate (W5 Task 13).
+ * Never narrower than channel_has_local_member().  Storage covers what a
+ * receive window claims because the window is channel_has_local_member()
+ * AND channel_store_open(), and the gate is (ours OR
+ * channel_has_local_interest()) AND the same channel_store_open() (R43). */
+extern int channel_has_local_interest(const struct Channel *chptr);
+/** The channel half of the storage rule (W5 Task 13, R43): not +P, and
+ * with CHATHISTORY_REQUIRE_AUTH on an authenticated member or +H
+ * (rcv_store_open).  Read by the storage gate and by the receive window,
+ * which is open only while it holds: every input change re-decides the
+ * window (channel_authusers_add, the ±H/±P mode writes, the feature). */
+extern int channel_store_open(const struct Channel *chptr);
+/** The storage gate for a channel row on a store (W5 Task 13): (@a ours
+ * || channel_has_local_interest()) AND channel_store_open().  @a ours =
+ * the event was made here: a local client's command, this server's own
+ * act.  Per-user exclusions (+Y) stay at their sites.  Not used by CH W
+ * (process_write_forward), REDACT rows, PM stores or any write-forward. */
+extern int channel_store_wanted(const struct Channel *chptr, int ours);
+/** Add @a delta (+1 or -1; a decrement never goes below 0) to @a chptr's
+ * authenticated-member count, and re-decide the receive window when the
+ * count crosses 0 (it is an input of channel_store_open()).  Every change
+ * of authusers goes through here. */
+extern void channel_authusers_add(struct Channel *chptr, int delta);
+/** @a chptr's extended modes were @a old_exmode before a write: re-decide
+ * its receive window when +H or +P changed (R43). */
+extern void channel_store_modes_changed(struct Channel *chptr,
+                                        unsigned int old_exmode);
+/** A local member's own relay state changed (+d, its first or last
+ * positive SILENCE mask): re-decide the receive window of each of its
+ * channels (history_recv_update). */
+extern void channel_recv_member_changed(struct Client *cptr);
 extern void make_zombie(struct Membership* member, struct Client* who,
                         struct Client* cptr, struct Client* sptr,
                         struct Channel* chptr);
@@ -539,9 +647,20 @@ int number_of_zombies(struct Channel *chptr);
 extern const char* find_no_nickchange_channel(struct Client* cptr);
 extern struct Membership* find_channel_member(struct Client* cptr, struct Channel* chptr);
 extern int member_can_send_to_channel(struct Membership* member, int reveal);
+extern void member_ban_cache_clear(struct Client *cptr);
 extern int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr, int reveal);
 
 extern void remove_user_from_channel(struct Client *sptr, struct Channel *chptr);
+#ifdef USE_ROCKSDB
+/* m_kick.c: one KICK row, "victim :comment", from src (&his for a server),
+ * under the event's msgid and time (NULL / 0: minted here), when the
+ * caller's storage gate said so (@a wanted: channel_store_wanted, judged
+ * while the victim was still a member); +P at store time skips too. */
+extern void channel_store_kick(struct Client *src, struct Channel *chptr,
+                               const char *victim, const char *comment,
+                               const char *msgid, uint64_t event_ms,
+                               int wanted);
+#endif
 extern void remove_user_from_all_channels(struct Client* cptr);
 extern void channel_account_adjust(struct Client *cptr, int delta);
 
@@ -555,6 +674,8 @@ extern int has_voice(struct Client *cptr, struct Channel *chptr);
    this function can't make any assumptions that it has a channel
 */
 extern int IsInvited(struct Client* cptr, const void* chptr);
+/** A channel that lost on TS drops its metadata (channel.c). */
+extern void channel_metadata_ts_lost(struct Channel *chptr);
 extern void send_channel_modes(struct Client *cptr, struct Channel *chptr);
 extern char *pretty_mask(char *mask);
 extern char *pretty_extmask(char *mask);
@@ -562,13 +683,17 @@ extern void del_invite(struct Client *cptr, struct Channel *chptr);
 extern void list_set_default(void); /* this belongs elsewhere! */
 
 extern void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr);
-extern void RevealDelayedJoin(struct Membership *member);
+/* @a event_msgid: the msgid of the event that shows the member, when the
+ * caller has minted it already; NULL for the line's own or the one the
+ * event is about to mint (see channel.c). */
+extern void RevealDelayedJoin(struct Membership *member, const char *event_msgid);
 extern void CheckDelayedJoins(struct Channel *chan);
 
 extern void modebuf_init(struct ModeBuf *mbuf, struct Client *source,
 			 struct Client *connect, struct Channel *chan,
 			 unsigned int dest);
 extern void modebuf_mode(struct ModeBuf *mbuf, unsigned int mode);
+extern void modebuf_exmode(struct ModeBuf *mbuf, unsigned int mode);
 extern void modebuf_mode_uint(struct ModeBuf *mbuf, unsigned int mode,
 			      unsigned int uint);
 extern void modebuf_mode_string(struct ModeBuf *mbuf, unsigned int mode,

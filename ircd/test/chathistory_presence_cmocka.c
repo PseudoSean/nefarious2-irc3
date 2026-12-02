@@ -65,6 +65,10 @@
 #include "history.h"
 #include "chathistory_presence.h"
 #include "crdt_hlc.h"
+#include "ircd_events.h"
+#include "channel.h"
+#include "client.h"
+#include "struct.h"
 
 /* ------------------------------------------------------------------ */
 /* Link-time stubs for chathistory_presence.c's other dependencies.   */
@@ -94,10 +98,13 @@ int feature_int(enum Feature feat)
   return test_max_intervals;
 }
 
+/** FEAT_CHATHISTORY_STRICT_PRESENCE, which gates the account-state
+ * transfers (presence_anchor_move()); off unless a case turns it on. */
+static int strict_on;
+
 int feature_bool(enum Feature feat)
 {
-  (void)feat;
-  return 0;
+  return feat == FEAT_CHATHISTORY_STRICT_PRESENCE ? strict_on : 0;
 }
 
 struct db_env *history_get_env(void)
@@ -293,6 +300,43 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
                    struct Client *to, const char *pattern, ...)
 {
   (void)from; (void)cmd; (void)tok; (void)to; (void)pattern;
+}
+
+/* The paced link-time sync (presence_burst_sync, W5 Task 7): it returns
+ * before any of these while presence_persistence_ready stays 0, and
+ * presence_shutdown's cancel-all finds no sync to cancel, but the
+ * standalone link needs the symbols. */
+int db_iter_seek(struct db_iter *it, const void *key, size_t klen)
+{
+  (void)it; (void)key; (void)klen;
+  return DB_NOTFOUND;
+}
+struct Client *FindNServer(const char *numeric)
+{
+  (void)numeric;
+  return NULL;
+}
+unsigned int get_sendq(struct Client *cptr)
+{
+  (void)cptr;
+  return 0;
+}
+struct Timer *timer_init(struct Timer *timer)
+{
+  return timer;
+}
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value)
+{
+  (void)timer; (void)call; (void)data; (void)type; (void)value;
+}
+void timer_del(struct Timer *timer)
+{
+  (void)timer;
+}
+void timer_chg(struct Timer *timer, enum TimerType type, time_t value)
+{
+  (void)timer; (void)type; (void)value;
 }
 
 /* ------------------------------------------------------------------ */
@@ -687,6 +731,170 @@ static void test_presence_millisecond_edges(void **state)
   presence_purge_session(anchor);
 }
 
+/** A connection's open presence moves to another anchor at an account
+ * transition (presence_anchor_move()).  A RENAME of the account (services:
+ * same owner) carries the open interval's start, so the member's
+ * continuous presence stays one window; a SWITCH to a different account
+ * (a re-authentication) does not: the new anchor is present from the
+ * switch on, never before it -- else the new account reads history from
+ * before it was there.  Either way the old anchor's interval closes at the
+ * switch.  Session anchors (in memory) stand in for the account anchors:
+ * the carry rule is the same code for both. */
+static void test_presence_move_carries_only_a_rename(void **state)
+{
+  const char *chan = "#move-test";
+  int carry;
+
+  (void)state;
+  strict_on = 1;
+  for (carry = 0; carry < 2; carry++) {
+    const char *old_a = carry ? "mv-old-rename" : "mv-old-switch";
+    const char *new_a = carry ? "mv-new-rename" : "mv-new-switch";
+    int64_t t0 = BASE_MS + SEC(5000000), t1 = t0 + SEC(600);
+    struct Client cli;
+    struct User user;
+    struct Membership m;
+    struct Channel *ch = calloc(1, sizeof(struct Channel) + strlen(chan) + 1);
+
+    assert_non_null(ch);
+    memset(&cli, 0, sizeof(cli));
+    memset(&user, 0, sizeof(user));
+    memset(&m, 0, sizeof(m));
+    strcpy(ch->chname, chan);
+    cli_user(&cli) = &user;
+    user.channel = &m;
+    m.user = &cli;
+    m.channel = ch;
+    ch->members = &m;
+
+    presence_purge_session(old_a);
+    presence_purge_session(new_a);
+    presence_record_join(old_a, 1, chan, t0);
+
+    presence_set_event_time(t1);                 /* the account change */
+    presence_anchor_move(&cli, old_a, 1, new_a, 1, carry);
+    presence_set_event_time(0);
+
+    /* The old anchor: [t0, t1], closed. */
+    assert_true(presence_was_present(old_a, 1, chan, t0));
+    assert_true(presence_was_present(old_a, 1, chan, t1));
+    assert_false(presence_was_present(old_a, 1, chan, t1 + SEC(1)));
+    /* The new anchor: open from t1 on -- and from t0 only for a rename. */
+    assert_true(presence_was_present(new_a, 1, chan, t1));
+    assert_true(presence_was_present(new_a, 1, chan, t1 + SEC(60)));
+    assert_int_equal(presence_was_present(new_a, 1, chan, t0) ? 1 : 0, carry);
+    assert_int_equal(presence_was_present(new_a, 1, chan, t1 - MS(1)) ? 1 : 0,
+                     carry);
+
+    presence_purge_session(old_a);
+    presence_purge_session(new_a);
+    free(ch);
+  }
+
+  /* presence_anchor_transfer() is the carrying move (logins, renames,
+   * logouts: unchanged). */
+  {
+    struct Client cli;
+    struct User user;
+    struct Membership m;
+    struct Channel *ch = calloc(1, sizeof(struct Channel) + strlen(chan) + 1);
+    int64_t t0 = BASE_MS + SEC(6000000), t1 = t0 + SEC(600);
+
+    assert_non_null(ch);
+    memset(&cli, 0, sizeof(cli));
+    memset(&user, 0, sizeof(user));
+    memset(&m, 0, sizeof(m));
+    strcpy(ch->chname, chan);
+    cli_user(&cli) = &user;
+    user.channel = &m;
+    m.user = &cli;
+    m.channel = ch;
+    ch->members = &m;
+    presence_record_join("tr-old", 1, chan, t0);
+    presence_set_event_time(t1);
+    presence_anchor_transfer(&cli, "tr-old", 1, "tr-new", 1);
+    presence_set_event_time(0);
+    assert_true(presence_was_present("tr-new", 1, chan, t0));
+    presence_purge_session("tr-old");
+    presence_purge_session("tr-new");
+    free(ch);
+  }
+  strict_on = 0;
+}
+
+#define RT_MS   ((int64_t)1700000000 * 1000 + 9000000)
+#define RT      PRESENCE_TIME_FROM_MS(RT_MS)
+
+/* A RENAME moves every member's open presence to the new name: closed
+ * under the old one at the rename, open under the new one from it. */
+static void test_presence_rename_moves_open_intervals(void **state)
+{
+  struct Client mem, kicked, alias;
+  struct Membership m1, m2, m3;
+  struct Channel *ch = calloc(1, sizeof(struct Channel) + 16);
+  int64_t t0 = RT - SEC(600);
+  (void)state;
+
+  assert_non_null(ch);
+  memset(&mem, 0, sizeof(mem));
+  memset(&kicked, 0, sizeof(kicked));
+  memset(&alias, 0, sizeof(alias));
+  memset(&m1, 0, sizeof(m1));
+  memset(&m2, 0, sizeof(m2));
+  memset(&m3, 0, sizeof(m3));
+  strcpy(cli_session_id(&mem), "rn-member");
+  strcpy(cli_session_id(&kicked), "rn-kicked");
+  strcpy(cli_session_id(&alias), "rn-alias");
+  m1.user = &mem;    m1.channel = ch; m1.next_member = &m2;
+  m2.user = &kicked; m2.channel = ch; m2.next_member = &m3;
+  m2.status = CHFL_ZOMBIE;
+  m3.user = &alias;  m3.channel = ch; m3.status = CHFL_ALIAS;
+  ch->members = &m1;
+  strcpy(ch->chname, "#new");            /* rename_channel has renamed it */
+
+  presence_record_join("rn-member", 1, "#old", t0);
+  presence_record_join("rn-kicked", 1, "#old", t0);
+
+  /* off: nothing moves */
+  presence_set_event_time(RT);
+  presence_on_channel_rename(ch, "#old");
+  assert_true(presence_was_present("rn-member", 1, "#old", RT + SEC(5)));
+  assert_false(presence_was_present("rn-member", 1, "#new", RT + SEC(5)));
+
+  strict_on = 1;
+  presence_on_channel_rename(ch, "#old");
+  presence_set_event_time(0);
+
+  /* the member: [t0, RT] under #old, open from RT under #new */
+  assert_true(presence_was_present("rn-member", 1, "#old", t0));
+  assert_true(presence_was_present("rn-member", 1, "#old", RT));
+  assert_false(presence_was_present("rn-member", 1, "#old", RT + 1));
+  assert_false(presence_was_present("rn-member", 1, "#new", RT - 1));
+  assert_true(presence_was_present("rn-member", 1, "#new", RT));
+  assert_true(presence_was_present("rn-member", 1, "#new", RT + SEC(3600)));
+  /* a kicked member whose PART has not come: closed under the old name
+   * (the removal will look under the new one and find nothing to
+   * close), never opened under the new one */
+  assert_true(presence_was_present("rn-kicked", 1, "#old", RT - SEC(1)));
+  assert_false(presence_was_present("rn-kicked", 1, "#old", RT + 1));
+  assert_false(presence_was_present("rn-kicked", 1, "#new", RT + SEC(1)));
+  /* an alias membership opens nothing, as at a JOIN */
+  assert_false(presence_was_present("rn-alias", 1, "#new", RT + SEC(1)));
+
+  /* two spellings of one name: nothing to move */
+  strcpy(ch->chname, "#NEW");
+  presence_set_event_time(RT + SEC(100));
+  presence_on_channel_rename(ch, "#new");
+  presence_set_event_time(0);
+  assert_true(presence_was_present("rn-member", 1, "#new", RT + SEC(3600)));
+  assert_true(presence_was_present("rn-member", 1, "#new", RT + SEC(50)));
+
+  strict_on = 0;
+  presence_purge_session("rn-member");
+  presence_purge_session("rn-kicked");
+  free(ch);
+}
+
 /* The msgid's embedded HLC is the row's presence time when it agrees
  * with the row's millisecond stamp; a foreign/legacy msgid, or one that
  * disagrees, falls back to (row ms, logical 0). */
@@ -756,9 +964,11 @@ int main(void)
     cmocka_unit_test(test_presence_part_coalesce_keeps_earlier_open),
     cmocka_unit_test(test_presence_next_visible_boundaries),
     cmocka_unit_test(test_presence_millisecond_edges),
+    cmocka_unit_test(test_presence_rename_moves_open_intervals),
     cmocka_unit_test(test_presence_event_time_from_msgid),
     cmocka_unit_test(test_presence_coalesce_window_ms),
     cmocka_unit_test(test_presence_norm_ms),
+    cmocka_unit_test(test_presence_move_carries_only_a_rename),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -249,6 +249,12 @@ static void test_classify_table(void **state)
   assert_int_equal(MD_T_CHANNEL, md_target_classify("&c"));
   assert_int_equal(MD_T_ACCOUNT, md_target_classify("*acct"));
   assert_int_equal(MD_T_ACCOUNT_STAMPED, md_target_classify("=acct"));
+  /* A channel, LWW-stamped: "%" and a channel's name. */
+  assert_int_equal(MD_T_CHANNEL_STAMPED, md_target_classify("%#c"));
+  assert_int_equal(MD_T_CHANNEL_STAMPED, md_target_classify("%&c"));
+  assert_int_equal(MD_T_INVALID, md_target_classify("%"));
+  assert_int_equal(MD_T_INVALID, md_target_classify("%#"));
+  assert_int_equal(MD_T_INVALID, md_target_classify("%acct"));
   assert_int_equal(MD_T_SESSION, md_target_classify("!Ab+/9"));
   assert_int_equal(MD_T_PULL, md_target_classify("?"));
   assert_int_equal(MD_T_PULL_END, md_target_classify("."));
@@ -588,26 +594,34 @@ static void test_chunk_abandon_final_piece_no_poison(void **state)
   assert_string_equal(c.value, "w");
 }
 
-/* M2: an identity field that does not fit its buffer (an account over
- * ACCOUNTLEN, a stamp text over MD_STAMP_BUFSIZE - 1) is refused, never
- * truncated into a name that could match another row's, and the
- * pending row is left alone. */
+/* M2: an identity field that does not fit its buffer (a target -- an
+ * account, or a channel's name -- over CHANNELLEN, a stamp text over
+ * MD_STAMP_BUFSIZE - 1) is refused, never truncated into a name that
+ * could match another row's, and the pending row is left alone.  An
+ * account's own bound (ACCOUNTLEN) is ms_metadata_stamped's. */
 static void test_chunk_rejects_oversize_identity(void **state)
 {
   struct md_chunk c;
   char longkey[200];
+  char chan200[202], chan201[203];
 
   (void)state;
   memset(&c, 0, sizeof(c));
   memset(longkey, 'k', sizeof(longkey));
   longkey[sizeof(longkey) - 1] = '\0';
+  chan200[0] = '#';
+  memset(chan200 + 1, 'c', 199);
+  chan200[200] = '\0';
+  chan201[0] = '#';
+  memset(chan201 + 1, 'c', 200);
+  chan201[201] = '\0';
 
   assert_int_equal(MD_CHUNK_PENDING,
                    md_chunk_feed(&c, "acct", "7.0.1", "k1", 0, 1, "aaa"));
-  /* 16 chars: one over ACCOUNTLEN; would truncate to "acct567890123456"'s
-   * first 15 and could pass for that account's row. */
+  /* 201 chars: one over CHANNELLEN; would truncate to chan200 and could
+   * pass for that channel's row. */
   assert_int_equal(MD_CHUNK_ERROR,
-                   md_chunk_feed(&c, "acct567890123456", "7.0.1", "k1", 0, 0, "x"));
+                   md_chunk_feed(&c, chan201, "7.0.1", "k1", 0, 0, "x"));
   assert_int_equal(MD_CHUNK_ERROR,
                    md_chunk_feed(&c, "acct", "12345678901234567890.65535.65535", "k1", 0, 0, "x"));
   assert_int_equal(MD_CHUNK_ERROR,
@@ -616,9 +630,14 @@ static void test_chunk_rejects_oversize_identity(void **state)
   assert_int_equal(MD_CHUNK_DONE,
                    md_chunk_feed(&c, "acct", "7.0.1", "k1", 0, 0, "b"));
   assert_string_equal(c.value, "aaab");
-  /* Exactly 15 is a valid account. */
+  /* Exactly 15 is a valid account; exactly CHANNELLEN a valid channel. */
   assert_int_equal(MD_CHUNK_DONE,
                    md_chunk_feed(&c, "acct56789012345", "7.0.1", "k1", 0, 0, "y"));
+  assert_int_equal(MD_CHUNK_PENDING,
+                   md_chunk_feed(&c, chan200, "7.0.1", "k1", 0, 1, "p1"));
+  assert_int_equal(MD_CHUNK_DONE,
+                   md_chunk_feed(&c, chan200, "7.0.1", "k1", 0, 0, "p2"));
+  assert_string_equal(c.value, "p1p2");
 }
 
 /* M2: a stamp text of MD_STAMP_BUFSIZE (32) characters or more -- a
@@ -1072,10 +1091,194 @@ static void test_key_replicable(void **state)
   assert_int_equal(0, md_key_replicable(longkey));
 }
 
+/* A taken row that says what the replaced one said (owner 2026-11-13:
+ * fork peers skip the announcement for an unchanged row): same value and
+ * visibility, or tombstone over tombstone, stamps aside. */
+static void test_same_content(void **state)
+{
+  struct md_version a, b;
+
+  (void)state;
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  a.st.ms = 1; b.st.ms = 2;
+  a.value = "same"; a.vlen = 4;
+  b.value = "same"; b.vlen = 4;
+  assert_int_equal(1, md_version_same_content(&a, &b));
+  b.vis = 1;                                   /* another visibility */
+  assert_int_equal(0, md_version_same_content(&a, &b));
+  b.vis = 0;
+  b.value = "samf";                            /* another value */
+  assert_int_equal(0, md_version_same_content(&a, &b));
+  b.value = "same!"; b.vlen = 5;               /* a longer one */
+  assert_int_equal(0, md_version_same_content(&a, &b));
+  a.value = ""; a.vlen = 0; b.value = ""; b.vlen = 0;   /* both empty */
+  assert_int_equal(1, md_version_same_content(&a, &b));
+  b.tombstone = 1; b.value = NULL;             /* live vs tombstone */
+  assert_int_equal(0, md_version_same_content(&a, &b));
+  a.tombstone = 1; a.value = NULL;             /* two tombstones */
+  assert_int_equal(1, md_version_same_content(&a, &b));
+  assert_int_equal(0, md_version_same_content(NULL, &b));
+}
+
+/* For the notification only (third review): a row taken over no row
+ * changes nothing a subscriber saw when it is a tombstone, and is news
+ * when it is live; over a row, the same content is no news. */
+static void test_row_unchanged(void **state)
+{
+  struct md_version live, live2, tomb;
+
+  (void)state;
+  memset(&live, 0, sizeof(live));
+  memset(&tomb, 0, sizeof(tomb));
+  live.value = "v"; live.vlen = 1; live.st.ms = 1;
+  live2 = live; live2.st.ms = 2;
+  tomb.tombstone = 1; tomb.st.ms = 3;
+  assert_int_equal(1, md_row_unchanged(NULL, &tomb));    /* absent -> tombstone */
+  assert_int_equal(0, md_row_unchanged(NULL, &live));    /* absent -> live: news */
+  assert_int_equal(0, md_row_unchanged(&live, &tomb));   /* live -> tombstone: news */
+  assert_int_equal(1, md_row_unchanged(&live, &live2));  /* same content */
+  assert_int_equal(1, md_row_unchanged(&tomb, &tomb));   /* tombstone over tombstone */
+  assert_int_equal(0, md_row_unchanged(&tomb, &live));   /* tombstone -> live: news */
+  assert_int_equal(0, md_row_unchanged(&live, NULL));
+}
+
+/* The owner's rule for a local write (2026-11-13: "it should be silent,
+ * nothing changed"): md_row_unchanged() of the row before and the write. */
+static void test_local_write_unchanged(void **state)
+{
+  struct md_version stored, set_same, set_other, set_private, unset;
+
+  (void)state;
+  memset(&stored, 0, sizeof(stored));
+  stored.value = "v"; stored.vlen = 1; stored.st.ms = 100;
+  set_same = stored; set_same.st.ms = 200;
+  set_other = set_same; set_other.value = "w";
+  set_private = set_same; set_private.vis = 1;
+  memset(&unset, 0, sizeof(unset));
+  unset.tombstone = 1; unset.st.ms = 200;
+  assert_int_equal(1, md_row_unchanged(&stored, &set_same));     /* same value: silent */
+  assert_int_equal(0, md_row_unchanged(&stored, &set_other));    /* another value: told */
+  assert_int_equal(0, md_row_unchanged(&stored, &set_private));  /* visibility only: told */
+  assert_int_equal(1, md_row_unchanged(NULL, &unset));           /* unset of no row: silent */
+  stored.tombstone = 1; stored.value = NULL; stored.vlen = 0;
+  assert_int_equal(1, md_row_unchanged(&stored, &unset));        /* unset of a deleted key */
+  assert_int_equal(0, md_row_unchanged(NULL, &set_same));        /* a first value: told */
+}
+
+/* The CLEAR floor (owner, 2026-11-13). */
+static void test_clear_floor(void **state)
+{
+  struct md_stamp floor = { 1000000, 0, 1 };   /* 1000 s */
+  struct md_stamp later = { 2000000, 0, 1 };
+  struct md_version older, newer, tomb, equal;
+
+  (void)state;
+  memset(&older, 0, sizeof(older));
+  older.value = "v"; older.vlen = 1; older.st.ms = 900000;   /* 100 s before */
+  newer = older; newer.st.ms = 1001000;
+  equal = older; equal.st = floor;
+  tomb = older; tomb.tombstone = 1; tomb.value = NULL; tomb.vlen = 0;
+
+  /* older live -> converted; newer, equal and tombstones untouched */
+  assert_int_equal(1, md_floor_converts(&floor, &older, 1, 1500, 0));
+  assert_int_equal(0, md_floor_converts(&floor, &newer, 1, 1500, 0));
+  assert_int_equal(0, md_floor_converts(&floor, &equal, 1, 1500, 0));
+  assert_int_equal(0, md_floor_converts(&floor, &tomb, 1, 1500, 0));
+  /* a server-managed or internal key is not the CLEAR's */
+  assert_int_equal(0, md_floor_converts(&floor, &older, 0, 1500, 0));
+  /* no floor */
+  assert_int_equal(0, md_floor_converts(NULL, &older, 1, 1500, 0));
+  /* expiry with the tombstones: in force through 1000 + ttl, not after */
+  assert_int_equal(1, md_floor_in_force(&floor, 1100, 100));
+  assert_int_equal(0, md_floor_in_force(&floor, 1101, 100));
+  assert_int_equal(0, md_floor_converts(&floor, &older, 1, 1101, 100));
+  assert_int_equal(1, md_floor_in_force(&floor, 999999, 0));   /* ttl 0: never */
+  /* raised by a later CLEAR, never lowered */
+  assert_int_equal(1, md_floor_raises(NULL, &floor));
+  assert_int_equal(1, md_floor_raises(&floor, &later));
+  assert_int_equal(0, md_floor_raises(&later, &floor));
+  assert_int_equal(0, md_floor_raises(&floor, &floor));
+}
+
+/* Review c1: the margin.  A row older than the floor by more than
+ * MD_FLOOR_MARGIN_MS is converted; one within it (a write just after the
+ * CLEAR on a server whose clock lags, or one just before it) is not; a
+ * floor nearer the epoch than the margin converts nothing. */
+static void test_floor_margin(void **state)
+{
+  struct md_stamp floor = { 1000000, 0, 1 };
+  struct md_stamp tiny = { 30000, 0, 1 };
+  struct md_version row;
+
+  (void)state;
+  memset(&row, 0, sizeof(row));
+  row.value = "v"; row.vlen = 1;
+  row.st.ms = 1000000 - MD_FLOOR_MARGIN_MS - 1;       /* just past the margin */
+  assert_int_equal(1, md_floor_converts(&floor, &row, 1, 1500, 0));
+  row.st.ms = 1000000 - MD_FLOOR_MARGIN_MS;           /* on the edge: kept */
+  assert_int_equal(0, md_floor_converts(&floor, &row, 1, 1500, 0));
+  row.st.ms = 1000000 - 5000;                          /* a lagging clock's "after" */
+  assert_int_equal(0, md_floor_converts(&floor, &row, 1, 1500, 0));
+  row.st.ms = 0;
+  assert_int_equal(0, md_floor_converts(&tiny, &row, 1, 100, 0));
+}
+
+/* No loop: a floor tombstone arriving over an equal-stamp tombstone (its
+ * own echo, or another server's conversion of the same CLEAR) is kept,
+ * not taken -- so not relayed; between two floors the later one wins.
+ * Stamps order by ms, then the logical counter, then the node
+ * (md_stamp_cmp()); only a stamp equal in all three is a tie, and an equal
+ * pair of tombstones keeps the one held (md_lww_take()). */
+static void test_floor_no_loop(void **state)
+{
+  struct md_version a, b, row;
+
+  (void)state;
+  memset(&a, 0, sizeof(a));
+  a.tombstone = 1; a.st.ms = 1000; a.st.node = 1;
+  b = a;
+  assert_int_equal(0, md_lww_take(&a, &b));          /* equal tombstones: kept */
+  b.st.node = 2;                                       /* same ms and logical, a higher node */
+  assert_int_equal(1, md_lww_take(&a, &b));           /* ordered by the node: taken, then equal */
+  assert_int_equal(0, md_lww_take(&b, &b));
+  memset(&row, 0, sizeof(row));
+  row.value = "v"; row.vlen = 1; row.st.ms = 1500;   /* between floors 1000 and 2000 */
+  a.st.ms = 2000;
+  assert_int_equal(1, md_lww_take(&row, &a));         /* the later floor's tombstone wins */
+}
+
+/* A delete is announced as the row it replaces was visible: a tombstone
+ * carries none ("D"), and an unset need not name it. */
+static void test_notify_vis(void **state)
+{
+  struct md_version priv, pub, tomb, set;
+
+  (void)state;
+  memset(&priv, 0, sizeof(priv));
+  priv.value = "v"; priv.vlen = 1; priv.vis = 1;
+  pub = priv; pub.vis = 0;
+  memset(&tomb, 0, sizeof(tomb));
+  tomb.tombstone = 1;
+  set = pub; set.vis = 0;
+  assert_int_equal(1, md_notify_vis(&priv, &tomb, 0));   /* private row deleted: private */
+  assert_int_equal(0, md_notify_vis(&pub, &tomb, 1));    /* public row deleted: public */
+  assert_int_equal(0, md_notify_vis(NULL, &tomb, 0));    /* no row: the write's */
+  assert_int_equal(0, md_notify_vis(&tomb, &tomb, 0));   /* already deleted: the write's */
+  assert_int_equal(0, md_notify_vis(&priv, &set, 0));    /* a live write: its own */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_stamp_roundtrip),
+    cmocka_unit_test(test_same_content),
+    cmocka_unit_test(test_row_unchanged),
+    cmocka_unit_test(test_local_write_unchanged),
+    cmocka_unit_test(test_clear_floor),
+    cmocka_unit_test(test_notify_vis),
+    cmocka_unit_test(test_floor_margin),
+    cmocka_unit_test(test_floor_no_loop),
     cmocka_unit_test(test_stamp_parse_rejects),
     cmocka_unit_test(test_stamp_parse_ms_overflow_rejected),
     cmocka_unit_test(test_stamp_cmp_order),

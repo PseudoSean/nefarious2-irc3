@@ -9,19 +9,109 @@ to refer to any IRC server implementing this protocol, "ircu" to refer
 to Undernet ircd, and "ircd" to refer to IRCnet ircd.
 
 Certain messages are relayed to interested operators.  ircu implements
-this by using the 131072 (SNO_AUTH) server notice mask.  ircd
+this by using the 262144 (SNO_AUTH) server notice mask.  ircd
 implements this by using the &AUTH local channel.
 
 STARTING IAUTH
 ==============
 
-The path to the iauth program is specified in the server configuration
-file.  The server spawns that program when reading the configuration
-file or when the previous iauth instance terminates.  To protect
-against a series of crashes, the server will refuse to restart an
-iauth instance that it spawned in the last five seconds.  A rehash
-operation will clear this behavior.  The server and iauth instance
-communicate over the iauth instance's stdin and stdout.
+The path to the iauth program and its arguments are given by an IAuth
+block in the server configuration file.  Only one iauth instance runs.
+If more than one IAuth block is read, a block in the main configuration
+file wins over one from an included file, wherever it stands; among
+blocks from the same kind of file, the last one read is used.
+
+The server starts the program at the end of each configuration pass:
+at startup and on every rehash.  A rehash keeps the running instance
+when the program and its arguments are unchanged, replaces it when they
+changed, and stops it when the IAuth block was removed.  A pass that
+reports any configuration error changes nothing: the running instance,
+or none, is kept until the configuration reads cleanly again, and the
+server logs a CONFIG warning saying so (an error can swallow the IAuth
+block, and without an iauth instance clients are admitted unchecked).
+A configuration check (ircd -k) reads the IAuth block but starts
+nothing.  "REHASH a" stops the running instance and starts the program
+again.
+
+The server and iauth instance communicate over the iauth instance's
+stdin and stdout; lines it writes to stderr are logged and relayed to
+interested operators.  The server stops an instance by closing those
+sockets and then sending its process SIGTERM, so an instance should
+exit when it reads end of file, and must exit on SIGTERM.  The signal
+goes to the process the server started: a program run through a
+wrapper (a shell), or one that puts itself in the background, has to
+pass the signal on or exit at end of file by itself.
+
+An instance that exits on its own is started again: at once if it had
+run for at least five seconds, otherwise after 5 seconds, a delay that
+doubles with each further failure up to 300 seconds (5, 10, 20, 40, 80,
+160, 300, 300, ...).  An instance that has run for 60 seconds ends the
+series.  A program that cannot be started at all is retried on the same
+schedule.  Interested operators are told of each failure and of the
+recovery.  A rehash that starts the program afresh, or "REHASH a",
+cancels a pending retry.
+
+While no iauth instance is running, clients that connect register
+without iauth, whatever policy the last instance set.
+
+The lines a policy option asks for (H, n and u with U; U with U, or
+its short form with A; P with A; F with F; R with r; w with w) wait for an
+instance's policy: until a newly started instance has sent its O line,
+such a line about a client it is checking is kept, not sent, and when
+the O line arrives each client's kept lines are sent in the order
+kept if the policy asks for them, and forgotten if it does not.  The
+U line is always kept in its full form; a policy with A but not U is
+sent the short form, "U <username>" with the USER argument as the
+client gave it, whenever it is told.  A client that reached the hurry
+point (H) before the O line gets the extra time of the W policy when
+the O line asks for it.  C, N and d are sent at once.  A WEBIRC
+command in that time is handled by the server itself, as when the
+instance does not ask for WEBIRC: one a WebIRC block accepts is
+applied, and its w line kept like the lines above (so that an instance
+asking for w judges the client's real address, not the gateway's), and
+one no block accepts is refused.  A W line kept from an earlier
+instance is told at a hand-over (below).  A program
+restarted after a crash keeps the policy of its predecessor until it
+sends a new one; a program that never sends an O line is never sent
+these lines.
+
+Clients still waiting for an instance when it exits, is replaced, is
+restarted or is removed are held: they do not register while the
+server decides what becomes of them, which it does as soon as it
+returns to its event loop.  If an instance is running by then -- one
+started in the same step ("REHASH a", a changed program) or a program
+restarted at once after a good run -- each held client is handed to
+it: the new instance is told about the client again, with the latest
+line of each kind the departed instance was told about it, or the
+client said while it was held, in the order they were last told (never
+a SASL exchange, T, or an E answering the departed instance).  C goes
+first, at once, with the other lines that are not policy lines (N or
+d, W, w); the policy lines (u, U, n, H, P, R, F) go once the new
+instance's policy asks for them, as above, so an instance is told only
+what its own policy asks for.  The client waits for the new instance
+as for any other,
+until it answers or the registration timeout ends the wait.  If no
+instance is running (the program is missing, failed too soon and waits
+out its retry delay, or its block was removed), a client whose check
+was required is refused, with the exit reason "Authorization
+Unavailable".  Required means the departed instance had announced the
+R policy, had not tentatively accepted the client (d), and had not
+been bypassed by the server's circuit breaker (see the R policy); a
+client handed to an instance that went away before announcing a
+policy keeps what it had, and so does its registration timeout until
+the new instance announces one.  A handed-over client whose wait then
+times out counts toward the circuit breaker like any other client of
+the new instance.  Any other held client is released
+and registers without iauth.  Interested operators are told how many
+clients were held, and how many of them were handed over, refused and
+released.
+
+A SASL exchange a client is making through the iauth instance (the S
+policy) cannot be resumed on another instance: it fails when the
+instance goes away (904, and the client may start a new exchange),
+and so does one whose AUTHENTICATE cannot be passed to an instance;
+registration then goes on, held as above if the client was waiting
+for the instance.
 
 Every message from the server to the iauth instance is a single line.
 The line starts with an integer client identifier.  This may be -1 to
@@ -305,9 +395,14 @@ States: REGISTER
 Next State: -
 Comments: Used to forward a WEBIRC request from the client to iauthd
   for validation and application. This message is enabled by requesting
-  the 'w' policy. The options argument is always forwarded in this
-  context if supplied by the client as there is no WebIRC confguration
-  available to decide whether or not to allow options at this stage.
+  the 'w' policy, and is sent only for a WEBIRC request that no WebIRC
+  block of the server accepts: none matches the client's host, or the
+  password is wrong. The client keeps the address it connected from
+  unless iauthd changes it. A request a block accepts is applied by the
+  server and sent as w (below). The options argument is always
+  forwarded in this context if supplied by the client as there is no
+  WebIRC confguration available to decide whether or not to allow
+  options at this stage.
 Compatibility: This is a Nefarious extension, ircd and Undernet ircu do
   not send it.
 
@@ -372,7 +467,16 @@ Comments: Sets policy options for the iauth conversation.  Old policy
    R - Require clients to be approved before registering them.
        When this policy is in effect, it affects the behavior
        of a registration timeout; for details, see the documentation
-       for the T server message.
+       for the T server message.  Clients that connect while no
+       iauth instance is running register without iauth; clients
+       an instance was checking when it went away are handed to
+       the next instance or, with none, refused (see STARTING
+       IAUTH).  After 10 registration timeouts in a row under this
+       policy, the server's circuit breaker lets clients whose
+       wait ends without an answer register instead of refusing
+       them, until the instance approves a client again (D or R);
+       an instance started afresh ("REHASH a", a changed program)
+       starts with it closed.
    T - When the R policy is in effect and the iauth service does not
        respond for a client, this causes the server to count the number
        of clients refused, to send a warning message to interested

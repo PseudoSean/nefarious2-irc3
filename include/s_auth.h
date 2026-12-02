@@ -47,7 +47,12 @@ extern int auth_set_webirc(struct AuthRequest *auth, const char *password, const
 extern int auth_set_webirc_trusted(struct AuthRequest *auth, const char *password, const char *username, const char *hostname, const char *ip, const char *opts);
 extern void auth_send_event(const char *event, const char *paramstring);
 extern int auth_set_account(struct AuthRequest *auth, const char *account);
+extern void auth_set_account_later(struct AuthRequest *auth, const char *account);
+extern void auth_recheck_later(struct AuthRequest *auth);
+extern void auth_webirc_hold(struct AuthRequest *auth);
+extern void auth_webirc_release_later(struct AuthRequest *auth);
 extern void auth_set_originalip(struct AuthRequest *auth, const struct irc_in_addr addr);
+extern void auth_dnsbl_restart(struct AuthRequest *auth);
 extern int auth_cap_start(struct AuthRequest *auth);
 extern int auth_cap_done(struct AuthRequest *auth);
 extern void auth_sasl_start(struct AuthRequest *auth);
@@ -64,16 +69,22 @@ extern void auth_send_exit(struct Client *cptr);
 extern void auth_send_xreply(struct Client *sptr, const char *routing, const char *reply);
 extern void auth_mark_closing(void);
 extern void auth_close_unused(void);
+extern void auth_conf_check_only(void);
+extern void auth_conf_begin(void);
+extern void auth_conf_iauth(int argc, char *argv[]);
+extern void auth_conf_apply(void);
 extern void report_iauth_conf(struct Client *cptr, const struct StatDesc *sd, char *param);
 extern void report_iauth_stats(struct Client *cptr, const struct StatDesc *sd, char *param);
 
 /* SASL via IAuth */
+extern int auth_iauth_policy_pending(void);
 extern int auth_iauth_handles_sasl(void);
 extern const char *auth_iauth_sasl_mechs(void);
 extern int auth_send_sasl_start(struct Client *cptr, const char *mechanism, const char *certfp);
 extern int auth_send_sasl_host(struct Client *cptr, const char *username, const char *host, const char *ip);
 extern int auth_send_sasl_data(struct Client *cptr, const char *data);
 extern int auth_send_sasl_abort(struct Client *cptr);
+extern int auth_iauth_sasl_fail(struct Client *cptr);
 
 #endif /* INCLUDED_s_auth_h */
 

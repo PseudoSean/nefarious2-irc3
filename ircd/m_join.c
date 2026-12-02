@@ -38,6 +38,7 @@
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
+#include "history.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -157,8 +158,27 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     int exceptkli = 0;
     struct Ban *ban = NULL;
 
+    int relocated = relocate_join_verdict(chptr);
+
+    /* A relocation tombstone admits nobody (a member who follows out of
+     * it takes its current status along, so nobody may get in after the
+     * relocation -- m_rename.c, "Who can be in a tombstone").  Asked
+     * before every admission check below (+i, +k, bans, invites, X-tra
+     * ops), so none of those opens it.
+     *
+     * One that is detached from its target -- the target's name is
+     * another channel's on this server -- has nowhere to forward to. */
+    if (relocated == RELOCATE_JOIN_REFUSE) {
+      send_reply(sptr, ERR_CHANNELISFULL, chptr->chname);
+      return;
+    }
+
     if (*chptr->mode.redir && (*chptr->mode.redir != '\0')) {
-      if (chptr->users >= chptr->mode.limit) {
+      /* The ordinary +L forwards only when the channel is full.  A live
+       * tombstone forwards ALWAYS, whatever limit a remaining chanop
+       * gives it. */
+      if (chptr->users >= chptr->mode.limit
+          || relocated == RELOCATE_JOIN_FORWARD) {
         if (IsNoLink(sptr))
           send_reply(sptr, ERR_LINKCHAN, chptr->chname, chptr->mode.redir);
         else if (!IsChannelName(chptr->mode.redir) || !strIsIrcCh(chptr->mode.redir))
@@ -282,93 +302,21 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     }
   }
 
-  /* evilnet/channel-relocate, "Status preservation": a former member who
-   * follows to the new channel within the grace period gets back the
-   * op/halfop/voice (and oplevel) they held in the old channel at rename
-   * time.  Applies to BOTH branches above (an existing #new, or one this
-   * join just (re)created) -- relocate_snap_lookup() matches on chptr's
-   * name regardless of which branch got us here, and a member who just
-   * created the channel already has full CHFL_CHANOP status from that, so
-   * the "no status yet" gate below is a no-op for them.
+  /* evilnet.github.io/channel-relocate, "Status preservation": a member of the old
+   * channel's tombstone who follows -- this JOIN, of the channel the
+   * tombstone redirects to -- takes the status it holds in the tombstone
+   * right now into this channel and is parted from the tombstone
+   * (relocate_follow(), m_rename.c; no snapshots).  Both branches above
+   * come here; a channel this JOIN (re)created under the name is not the
+   * relocation's channel and nothing follows into it.
    *
-   * Only the joining user's OWN server performs this.  Every server that
-   * sees this JOIN reconstructs its own tombstone/snapshot list from its
-   * own local membership walk at relocate_execute() time (Task 2/3's
-   * per-server contract), so if every server tried to grant the restore
-   * independently off its own copy, each would broadcast its own MODE for
-   * what is really one event.  Gating on MyUser(sptr) makes this run
-   * exactly once, on the server the follow-join actually landed on; the
-   * MODE it broadcasts below is a perfectly ordinary network mode change,
-   * and every OTHER server applies it through the normal MODE path when it
-   * arrives, exactly as it would for a services-issued grant -- no special
-   * handling is needed anywhere else.  A remote sptr here (a bouncer alias
-   * whose primary lives elsewhere -- see the alias rewrite in m_join())
-   * simply does not get this treatment; that is a known gap, not a bug: the
-   * primary's own server never runs do_join() for this join at all (it
-   * sees ms_join() instead), so there is no second chance to apply it. */
-  if (MyUser(sptr)) {
-    struct Membership *rmember = find_member_link(chptr, sptr);
-    unsigned int rflags = 0;
-    int roplevel = 0;
-
-    /* "no status in the new channel" is CHFL_VOICED_OR_OPPED being clear --
-     * a member who already has any of op/halfop/voice from the join itself
-     * (channel creator, apass/upass match, etc.) keeps what the join gave
-     * them; this never downgrades, and consuming the snapshot here would
-     * otherwise burn it on a join that had no need for it.  rflags != 0 is
-     * checked too (review round 1, M1): a plain member's own snapshot
-     * carries flags == 0 (every member is snapshotted at relocate_execute()
-     * time, not just former op/halfop/voice holders), and there is nothing
-     * to grant or broadcast for that -- the lookup above still consumes it
-     * (it was that member's one shot at a restore either way), this just
-     * skips doing work for an empty grant. */
-    if (rmember && !(rmember->status & CHFL_VOICED_OR_OPPED)
-        && relocate_snap_lookup(chptr->chname, sptr, &rflags, &roplevel)
-        && rflags != 0) {
-      struct ModeBuf mbuf;
-
-      /* Reveal a +D (delayed-join) member BEFORE writing status, mirroring
-       * mode_process_clients() (channel.c:4678-4679) exactly.  This is the
-       * COMMON case for a channel that carries MODE_DELJOINS, not an edge
-       * case: joinbuf_join() (channel.c:5431-5433) always adds a follow-
-       * joiner to a +D channel with CHFL_DELAYED set (the entry flags here
-       * are CHFL_DEOPPED, which is not in CHFL_VOICED_OR_OPPED), so
-       * relocate_snap_lookup() runs -- and can hit -- before this member has
-       * ever been revealed.  Without this, a granted CHFL_CHANOP would sit
-       * on a membership nobody's client has been told exists: a MODE for a
-       * nick absent from every local NAMES/JOIN view, and CHFL_DELAYED
-       * sitting alongside CHFL_CHANOP on the same Membership. */
-      if (IsDelayedJoin(rmember) && !IsZombie(rmember))
-        RevealDelayedJoin(rmember);
-
-      /* Clear CHFL_DEOPPED alongside granting status, mirroring the
-       * equivalent burst-revealed-chanop transition in m_burst.c (~494,
-       * ~519, ~563): a member who just joined deopped-by-server and is now
-       * being handed op/halfop/voice back is no longer "deopped". */
-      rmember->status = (rmember->status & ~CHFL_DEOPPED) | rflags;
-      SetOpLevel(rmember, roplevel);
-
-      /* Every OTHER client-mode grant in this codebase (channel.c:4692,
-       * m_clearmode.c:271) syncs the primary's bouncer aliases and marks
-       * the session dirty in the same breath; this grant is otherwise
-       * indistinguishable from those to a bouncer user's secondary
-       * connections, and skipping it would leave them with no @#chan
-       * delivery and no op perms until an unrelated mode change happened
-       * to resync. */
-      bounce_sync_alias_chanmodes(chptr, sptr);
-      bounce_mark_dirty(sptr);
-
-      modebuf_init(&mbuf, &me, cptr, chptr,
-                  MODEBUF_DEST_CHANNEL | MODEBUF_DEST_SERVER);
-      if (rflags & CHFL_CHANOP)
-        modebuf_mode_client(&mbuf, MODE_ADD | MODE_CHANOP, sptr, roplevel);
-      if (rflags & CHFL_HALFOP)
-        modebuf_mode_client(&mbuf, MODE_ADD | MODE_HALFOP, sptr, roplevel);
-      if (rflags & CHFL_VOICE)
-        modebuf_mode_client(&mbuf, MODE_ADD | MODE_VOICE, sptr, roplevel);
-      modebuf_flush(&mbuf);
-    }
-  }
+   * Only the user's OWN server does this, for its own JOIN, and what it
+   * does goes out as an ordinary MODE and an ordinary PART behind the
+   * JOIN; every other server just applies them.  A remote sptr here (a
+   * bouncer device whose primary is on another server -- see the alias
+   * rewrite in m_join()) is not a local user and gets none of it. */
+  if (MyUser(sptr))
+    relocate_follow(cptr, sptr, chptr);
 
   del_invite(sptr, chptr);
 
@@ -426,7 +374,7 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   {
-    int lb = labeled_batch_start(sptr);
+    int lb = labeled_batch_start(cptr);   /* the connection whose JOIN it is: a device of a session, not its primary */
 
     joinbuf_init(&join, sptr, cptr, JOINBUF_TYPE_JOIN, 0, 0);
     joinbuf_init(&create, sptr, cptr, JOINBUF_TYPE_CREATE, 0, TStime());
@@ -533,6 +481,7 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                          chptr2->chname, chptr2->topic_nick,
                          chptr2->topic_time);
             }
+            send_markread_on_join(alias_source, chptr2->chname);
             if (!CapRecipientHas(alias_source, CAP_NOIMPLICITNAMES)
                 && !CapRecipientHas(alias_source, CAP_NOIMPLICITNAMES_LEGACY))
               do_names(alias_source, chptr2, NAMES_ALL|NAMES_EON);
@@ -544,7 +493,7 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     joinbuf_flush(&join); /* must be first, if there's a JOIN 0 */
     joinbuf_flush(&create);
 
-    if (lb) labeled_batch_end(sptr);
+    if (lb) labeled_batch_end(cptr);
   }
 
   return 0;
@@ -633,6 +582,10 @@ int ms_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       flags |= HasFlag(sptr, FLAG_TS8) ? CHFL_SERVOPOK : 0;
 
       chptr->creationtime = creation;
+      /* New here with a remote TS: a record left by an earlier incarnation
+       * of the name says nothing about this one (receive windows, W5 Task
+       * 9; as a channel new in a BURST). */
+      history_recv_reset(chptr);
     }
     else { /* We have a valid channel? */
       if ((member = find_member_link(chptr, sptr)))
@@ -672,16 +625,41 @@ int ms_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 		        !chptr->mode.apass[0] && chptr->users == 0))) {
         struct Membership *member;
         struct ModeBuf mbuf;
+        time_t old_ts = chptr->creationtime;
+
+        /* The channel is wiped below for another timestamp: a relocation
+         * tombstone held for it is over -- its record, its +z and the
+         * redirect, which this wipe-out does not take. */
+        if (old_ts && old_ts != creation)
+          relocate_tombstone_ts_lost(chptr);
+        /* Lost on TS: its metadata goes with its modes (owner,
+         * 2026-11-24).  An empty channel taking a younger TS has lost
+         * nothing. */
+        if (old_ts && creation < old_ts)
+          channel_metadata_ts_lost(chptr);
 
 	chptr->creationtime = creation;
+        /* Another incarnation's TS: what this server received was not its
+         * traffic (receive windows, W5 Task 9 fix round 1, M6). */
+        if (old_ts && old_ts != creation)
+          history_recv_reset(chptr);
         /* Wipe out the current modes on the channel. */
         modebuf_init(&mbuf, sptr, cptr, chptr, MODEBUF_DEST_CHANNEL | MODEBUF_DEST_HACK3);
 
         modebuf_mode(&mbuf, MODE_DEL | chptr->mode.mode);
         chptr->mode.mode &= MODE_BURSTADDED | MODE_WASDELJOINS;
-        /* mode.exmode (+H/+P and friends) is deliberately NOT wiped here:
-         * a pre-#114 legacy winner has no letters for the fork-only
-         * extended modes and could not have meant to clear them. */
+        /* The extended modes go too (#168), as the classic ones do: every
+         * server the JOIN reaches does this wipe-out on its own, and no
+         * server is told.  All but +z: nothing in a JOIN can set it again
+         * (a BURST's mode string can, so ms_burst() takes it), and it is
+         * services' to set and to take. */
+        if (chptr->mode.exmode & ~EXMODE_PERSIST) {
+          unsigned int old_exmode = chptr->mode.exmode & ~EXMODE_PERSIST;
+
+          modebuf_exmode(&mbuf, MODE_DEL | old_exmode);
+          chptr->mode.exmode &= EXMODE_PERSIST;
+          channel_store_modes_changed(chptr, old_exmode);   /* ±H/±P: R43 */
+        }
 
         if (chptr->mode.limit) {
           modebuf_mode_uint(&mbuf, MODE_DEL | MODE_LIMIT, chptr->mode.limit);

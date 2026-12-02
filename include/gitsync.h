@@ -45,7 +45,8 @@ enum GitsyncStatus {
   GITSYNC_CHECKOUT_ERROR,  /**< Git checkout failed */
   GITSYNC_SSH_ERROR,       /**< SSH authentication error */
   GITSYNC_VALIDATION_ERROR,/**< Content validation failed */
-  GITSYNC_APPLY_ERROR      /**< Failed to apply config */
+  GITSYNC_APPLY_ERROR,     /**< Failed to apply config */
+  GITSYNC_REFUSED          /**< Content refused before, unchanged: skipped */
 };
 
 /** GitSync statistics */
@@ -57,7 +58,31 @@ struct GitsyncStats {
   enum GitsyncStatus last_status; /**< Status of last sync */
   char last_error[256];     /**< Last error message */
   char last_commit[64];     /**< Last synced commit hash */
+  unsigned long stash_entries; /**< Entries in the checkout's git stash */
 };
+
+/** The file GitSync writes its configuration to (GITSYNC_CONF_FILE, or
+ * "gitsync.conf"). */
+extern const char *gitsync_conf_file(void);
+
+/** Forget the hash of the content applied last: the next sync writes. */
+extern void gitsync_forget_applied(void);
+
+/** Non-zero while a sync runs. */
+extern int gitsync_busy(void);
+
+/** GitSync's file was replaced by a placeholder: sync soon. */
+extern void gitsync_conf_file_lost(void);
+
+/** ssh-keygen as found on PATH (before a fork), or NULL. */
+extern const char *gitsync_ssh_keygen_path(void);
+
+/** Before fork(): the descriptor limit gitsync_child_close_fds() needs. */
+extern int gitsync_fd_limit(void);
+
+/** In a child, between fork() and exec(): close every descriptor above
+ * stderr.  Async-signal-safe. */
+extern void gitsync_child_close_fds(int limit);
 
 /** Initialize gitsync subsystem */
 extern void gitsync_init(void);
@@ -76,11 +101,16 @@ extern void gitsync_stop_timer(void);
 extern void gitsync_restart_timer(void);
 
 /** Trigger a gitsync
+ * @param cptr Connection whose line asked for the sync (&me for the
+ *   timer); the sync's rehash can K-line it, as m_rehash's can
  * @param sptr Client triggering the sync (NULL for timer)
  * @param force Force sync even if interval not elapsed
- * @return GITSYNC_OK on success, error code otherwise
+ * @return CPTR_KILLED when the sync's rehash exited \a cptr (a handler
+ *   returns it to its parser and touches nothing more), else 0; the sync's
+ *   own status is gitsync_get_stats()->last_status
  */
-extern enum GitsyncStatus gitsync_trigger(struct Client *sptr, int force);
+extern int gitsync_trigger(struct Client *cptr, struct Client *sptr,
+                           int force);
 
 /** Get gitsync status as string
  * @param status Status code

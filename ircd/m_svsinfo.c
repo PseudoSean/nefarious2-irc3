@@ -24,6 +24,7 @@
  */
 #include "config.h"
 
+#include "channel.h"
 #include "client.h"
 #include "handlers.h"
 #include "ircd.h"
@@ -35,6 +36,8 @@
 #include "bouncer_session.h"
 #include "s_conf.h"
 #include "s_user.h"
+
+#include <string.h>
 
 
 /*
@@ -56,12 +59,15 @@ int ms_svsinfo(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (!(acptr = findNUser(parv[1])))
     return 0; /* Ignore SVSINFO for a user that has quit */
 
-  if (ircd_strcmp(acptr->cli_info, parv[parc-1]) == 0)
+  /* Only an identical line is no change: a case-only one is applied and
+   * relayed (strcmp, as SETNAME does). */
+  if (strcmp(acptr->cli_info, parv[parc-1]) == 0)
     return 0; /* New info already the same as current one */
 
   /* Set the info line, if the length is over REALLEN then it will
      be truncated */
   ircd_strncpy(acptr->cli_info, parv[2], REALLEN + 1);
+  member_ban_cache_clear(acptr);        /* ~r bans match it afresh */
 
   bounce_emit_alias_update(acptr, "realname", acptr->cli_info);
 

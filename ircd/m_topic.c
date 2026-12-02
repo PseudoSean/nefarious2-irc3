@@ -43,6 +43,7 @@
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <stdlib.h> /* for atoi() */
+#include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -70,12 +71,19 @@ static void store_topic_event(struct Client *sptr, struct Channel *chptr,
   if (!feature_bool(FEAT_CHATHISTORY_STORE))
     return;
 
-  /* Receiver-side storage (see store_kick_event): every server with
-   * the channel stores its own copy; the msgid is unified via the S2S
-   * tag, so federated merges dedup cleanly. */
+  /* Receiver-side storage (see channel_store_kick): every server with a
+   * member in the channel stores its own copy; the msgid is unified via
+   * the S2S tag, so federated merges dedup cleanly. */
 
   /* Check if channel has +P (no storage) mode */
   if (chptr->mode.exmode & EXMODE_NOSTORAGE)
+    return;
+
+  /* The storage gate every channel row passes (channel_store_wanted, W5
+   * Task 13): a local user's TOPIC is ours; a remote one (or a server's)
+   * is stored only while a member of ours is in the channel; and the
+   * CHATHISTORY_REQUIRE_AUTH rule. */
+  if (!channel_store_wanted(chptr, MyUser(sptr)))
     return;
 
   /* Check if sender has +Y (no storage) user mode */
@@ -134,6 +142,11 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
        from = &his;
    else
        from = sptr;
+   /* A setter field with no nick in it (nothing but '!') is no setter
+    * field: the topic names its source, as one sent without the field
+    * does.  nick[] would otherwise be shown to the members unset. */
+   if (setter != NULL && setter[strspn(setter, "!")] == '\0')
+     setter = NULL;
    /* Note if this is just a refresh of an old topic, and don't
     * send it to all the clients to save bandwidth.  We still send
     * it to other servers as they may have split and lost the topic.
@@ -159,6 +172,16 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
      ircd_strncpy((char *)&nick, cli_name(from), NICKLEN + 1);
    }
    chptr->topic_time = ts ? ts : TStime();
+
+   /* A hidden setter is shown before the TOPIC's msgid is minted: the
+    * TOPIC's time is read right after its mint, and the reveal names its
+    * JOIN after the id that mint gets (RevealDelayedJoin). */
+   if (newtopic)
+   {
+     struct Membership *member = find_channel_member(sptr, chptr);
+     if (member && IsDelayedJoin(member))
+       RevealDelayedJoin(member, NULL);
+   }
 
    /* Generate or reuse msgid before S2S relay so all servers use the same one */
    {
@@ -192,21 +215,17 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
    }
    if (newtopic)
    {
-     struct Membership *member;
-
-     /* If the member is delayed-join, show them. */
-     member = find_channel_member(sptr, chptr);
-     if (member && IsDelayedJoin(member))
-       RevealDelayedJoin(member);
-
      /* Use the same msgid for broadcast and chathistory storage */
      {
        if (topic_msgid[0])
          sendcmdto_set_client_event(topic_msgid, topic_time_ms);
 
-       sendcmdto_channel_butserv_butone(from, CMD_TOPIC, chptr, NULL, 0,
-                                        (setter ? "%H :%s (%s)" : "%H :%s%s"),
-                                        chptr, chptr->topic, (setter ? nick : ""));
+       /* The setter's own copy answers its TOPIC (its label, or the
+        * labeled batch m_topic opened). */
+       sendcmdto_channel_butserv_respond(from, CMD_TOPIC, chptr,
+                                         MyUser(cptr) ? cptr : NULL, 0,
+                                         (setter ? "%H :%s (%s)" : "%H :%s%s"),
+                                         chptr, chptr->topic, (setter ? nick : ""));
 
        sendcmdto_set_client_msgid(NULL);
 
@@ -222,7 +241,7 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
        * it to everyone else on the channel to save bandwidth
        */
     else if (MyUser(sptr))
-      sendcmdto_one(sptr, CMD_TOPIC, sptr, "%H :%s", chptr, chptr->topic);
+      sendcmdto_one_event(sptr, CMD_TOPIC, sptr, 1, "%H :%s", chptr, chptr->topic);
    } /* end topic_msgid scope */
 }
 
@@ -244,6 +263,7 @@ int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   char *topic = 0, *name, *p = 0;
   const char *topicnocolor = 0;
   int hascolor = 0;
+  int lb = 0;
 
   if (parc < 2)
     return need_more_params(sptr, "TOPIC");
@@ -273,6 +293,10 @@ int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       topicnocolor = StripColor(topic);
   }
 
+  /* A TOPIC of two or more channels answers with a line (or two) per
+   * channel: a labeled one gets them in a labeled-response batch. */
+  lb = labeled_batch_start_list(cptr, parv[1]);
+
   for (; (name = ircd_strtok(&p, parv[1], ",")); parv[1] = 0)
   {
     chptr = 0;
@@ -296,6 +320,9 @@ int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 	send_reply(sptr, RPL_NOTOPIC, chptr->chname);
       else
       {
+	/* Two lines (332, 333): a labeled query gets them in a batch. */
+	if (!lb)
+	  lb = labeled_batch_start(cptr);
 	send_reply(sptr, RPL_TOPIC, chptr->chname, chptr->topic);
 	send_reply(sptr, RPL_TOPICWHOTIME, chptr->chname, chptr->topic_nick,
 		   chptr->topic_time);
@@ -328,6 +355,8 @@ int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
     do_settopic(sptr,cptr,chptr,topic,0,NULL);
   }
+  if (lb)
+    labeled_batch_end(cptr);
   return 0;
 }
 

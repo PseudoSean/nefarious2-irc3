@@ -185,7 +185,9 @@ void chathistory_ephemeral_store_pair(struct Client *sender,
       else   MyFree(e);
     }
   }
-  if (MyConnect(recipient)) {
+  /* A DM to yourself: one ring, one copy (it was appended twice, and
+   * replayed twice). */
+  if (MyConnect(recipient) && recipient != sender) {
     struct EphemeralPmEntry *e =
         make_entry(sender, recipient, text, type, msgid, timestamp, client_tags);
     if (e) {
@@ -218,10 +220,9 @@ static struct HistoryMessage *entry_to_history(const struct EphemeralPmEntry *e)
   return m;
 }
 
-int chathistory_ephemeral_query(struct Client *cli,
-                                 const char *canonical_target,
-                                 int limit,
-                                 struct HistoryMessage **result_head)
+int chathistory_ephemeral_rows(struct Client *cli,
+                                const char *canonical_target,
+                                struct HistoryMessage **result_head)
 {
   struct EphemeralPmRing *r;
   struct EphemeralPmEntry *e;
@@ -229,8 +230,6 @@ int chathistory_ephemeral_query(struct Client *cli,
   int produced = 0;
 
   if (!cli || !canonical_target || !result_head)
-    return 0;
-  if (limit <= 0)
     return 0;
   r = cli_ephemeral_pm(cli);
   if (!r || !r->head)
@@ -243,7 +242,7 @@ int chathistory_ephemeral_query(struct Client *cli,
       tail = tail->next;
   }
 
-  for (e = r->head; e && produced < limit; e = e->next) {
+  for (e = r->head; e; e = e->next) {
     struct HistoryMessage *m;
     if (0 != ircd_strcmp(e->target, canonical_target))
       continue;
@@ -276,6 +275,54 @@ int chathistory_ephemeral_has_target(struct Client *cli,
       return 1;
   }
   return 0;
+}
+
+int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
+                                  struct HistoryTarget **out)
+{
+  struct EphemeralPmRing *r;
+  struct EphemeralPmEntry *e;
+  struct HistoryTarget *list = NULL, *t;
+  int n = 0;
+
+  if (out)
+    *out = NULL;
+  if (!cli || !out)
+    return 0;
+  r = cli_ephemeral_pm(cli);
+  if (!r)
+    return 0;
+
+  /* One row per pair key, at its newest entry.  The ring is small (a byte
+   * cap per client) and its pairs fewer, so a list walk per entry is
+   * fine. */
+  for (e = r->head; e; e = e->next) {
+    for (t = list; t; t = t->next)
+      if (0 == ircd_strcmp(t->target, e->target))
+        break;
+    if (!t) {
+      t = (struct HistoryTarget *)MyCalloc(1, sizeof(*t));
+      ircd_strncpy(t->target, e->target, sizeof(t->target));
+      t->next = list;
+      list = t;
+    }
+    if (!t->last_timestamp[0]
+        || history_parse_ms(e->timestamp) > history_parse_ms(t->last_timestamp))
+      ircd_strncpy(t->last_timestamp, e->timestamp, sizeof(t->last_timestamp));
+  }
+
+  /* Keep the pairs whose newest entry is above @a lo_ms. */
+  while (list) {
+    t = list;
+    list = list->next;
+    if (history_parse_ms(t->last_timestamp) > lo_ms) {
+      t->next = *out;
+      *out = t;
+      n++;
+    } else
+      MyFree(t);
+  }
+  return n;
 }
 
 void chathistory_ephemeral_purge(struct Client *cli)

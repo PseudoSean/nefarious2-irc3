@@ -50,6 +50,7 @@
 #include "ircd_string.h"
 #include "metadata.h"
 #include "metadata_lww.h"
+#include "metadata_prereg.h"
 #include "metadata_sync.h"
 #include "msg.h"
 #include "numeric.h"
@@ -57,8 +58,10 @@
 #include "s_stats.h"
 #include "s_user.h"
 #include "send.h"
+#include "stale.h"
 #include "struct.h"
 
+#include <limits.h>
 #include <string.h>
 
 #include "ircd_compress.h"
@@ -276,6 +279,12 @@ int metadata_lmdb_init(const char *dbpath)
     env_opts.size_floor = METADATA_MAP_SIZE;
     env_opts.size_max   = METADATA_MAP_SIZE;
   }
+  /* Four CFs share this env's WAL; bouncer_sessions and metadata_clock
+   * are written rarely and, uncapped, pinned every log file behind them
+   * (prod held ~4.6 GB of WAL over 436 KB of data).  A small memtable too:
+   * the store is tiny, and each WAL file is preallocated to ~1.1x it. */
+  env_opts.max_total_wal_bytes = 128UL * 1024 * 1024;
+  env_opts.write_buffer_bytes  = 8UL * 1024 * 1024;
   if (feature_bool(FEAT_METADATA_DB_NORDAHEAD)) {
     env_opts.random_access = 1;
     log_write(LS_SYSTEM, L_INFO, 0,
@@ -651,6 +660,117 @@ static int metadata_write_versioned(const char *account, const char *key,
   return (rc == DB_OK) ? 0 : -1;
 }
 
+/** See include/metadata.h. */
+int metadata_account_forget(const char *name)
+{
+  struct db_cf *cfs[2];
+  struct db_writebatch *wb;
+  char prefix[CHANNELLEN + 2];
+  int prefixlen, i, rc = DB_OK;
+
+  if (!metadata_lmdb_available || !name)
+    return -1;
+  prefixlen = strlen(name);
+  if (prefixlen > CHANNELLEN)
+    return -1;
+  db_casefold_bytes(prefix, name, prefixlen);
+  prefix[prefixlen++] = KEY_SEP;
+
+  wb = db_writebatch_new(metadata_db_env);
+  if (!wb)
+    return -1;
+  /* Value rows and clock rows alike: no tombstone is left, so nothing
+   * here can beat a row that arrives afterwards. */
+  cfs[0] = metadata_cf;
+  cfs[1] = metadata_clock_cf;
+  for (i = 0; i < 2; i++) {
+    struct db_iter *it = db_iter_open(metadata_db_env, cfs[i], /*snap=*/NULL);
+
+    if (!it) {
+      db_writebatch_destroy(wb);
+      return -1;
+    }
+    for (rc = db_iter_seek(it, prefix, (size_t)prefixlen);
+         rc == DB_OK && db_iter_valid(it);
+         rc = db_iter_next(it)) {
+      size_t klen;
+      const void *kbuf = db_iter_key(it, &klen);
+
+      if (klen < (size_t)prefixlen ||
+          memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
+        break;
+      db_writebatch_del(wb, cfs[i], kbuf, klen);
+    }
+    db_iter_close(it);
+  }
+  rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  return (rc == DB_OK) ? 0 : -1;
+}
+
+int metadata_clock_seed(void)
+{
+  struct db_iter *it;
+  struct md_stamp newest = { 0, 0, 0 };
+  struct HLC seed;
+  uint64_t now, bound;
+  int found = 0;
+  int rc;
+
+  if (!metadata_lmdb_available)
+    return -1;
+
+  /* Every stamped row, account or channel, live or tombstone, has its
+   * stamp in the clock column family.  The clock starts from the wall
+   * time only (hlc_init), and a stamp this server took in before it
+   * stopped -- a peer's clock it adopted, up to HLC_MAX_FORWARD_MS ahead,
+   * or its own before a wall clock step back -- can sit ahead of that.  A
+   * write stamped below the row it replaces is kept here and lost at
+   * every peer (their row wins), and the next pull undoes it here too. */
+  it = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
+  if (!it)
+    return -1;
+  for (rc = db_iter_seek_first(it);
+       rc == DB_OK && db_iter_valid(it);
+       rc = db_iter_next(it)) {
+    size_t vlen;
+    const void *vbuf = db_iter_value(it, &vlen);
+    struct md_stamp st;
+    int tombstone = 0;
+
+    if (md_clock_decode((const char *)vbuf, vlen, &st, &tombstone) != 0)
+      continue;
+    if (!found || md_stamp_cmp(&st, &newest) > 0) {
+      newest = st;
+      found = 1;
+    }
+  }
+  db_iter_close(it);
+  if (!found)
+    return 0;
+
+  /* No further than a peer's reading may move it: a store written under
+   * a wrong clock (days ahead) must not pin every stamp and message time
+   * of this server there. */
+  now = hlc_wall_clock_ms();
+  bound = hlc_max_forward_ms();
+  if (bound > 0 && newest.ms > now && newest.ms - now > bound) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the store holds a stamp %llu ms ahead of the "
+              "clock; the clock is moved only HLC_MAX_FORWARD_MS (%llu ms) "
+              "ahead, and writes to rows stamped beyond that lose to them",
+              (unsigned long long)(newest.ms - now),
+              (unsigned long long)bound);
+    newest.ms = now + bound;
+    newest.logical = 0;
+  }
+  seed.physical_ms = newest.ms;
+  seed.logical = newest.logical;
+  seed.node_id = newest.node;
+  hlc_global_receive(&seed, bound, NULL);
+  return 0;
+}
+
 /** Internal helper for metadata_account_set with explicit timestamp.
  * Pass timestamp=0 for permanent values (no TTL expiry).  Stamp-now
  * plus metadata_write_versioned: every existing writer (SET and
@@ -792,6 +912,7 @@ int metadata_account_merge(const char *account, const char *key,
   int local_rc;
   struct HLC remote_hlc;
   int put_rc;
+  int same;
 
   if (!account || !key || !in)
     return -1;
@@ -802,6 +923,7 @@ int metadata_account_merge(const char *account, const char *key,
 
   if (!md_lww_take(local_rc == 1 ? NULL : &local, in))
     return 0;
+  same = md_row_unchanged(local_rc == 1 ? NULL : &local, in);
 
   remote_hlc.physical_ms = in->st.ms;
   remote_hlc.logical = in->st.logical;
@@ -811,7 +933,9 @@ int metadata_account_merge(const char *account, const char *key,
   put_rc = metadata_account_put_versioned(account, key,
                                           in->tombstone ? NULL : in->value,
                                           in->vis, &in->st);
-  return (put_rc == 0) ? 1 : -1;
+  if (put_rc != 0)
+    return -1;
+  return same ? 2 : 1;
 }
 
 /** Visit every live row and every tombstone stored for @a account.
@@ -1142,6 +1266,111 @@ int metadata_readmarker_foreach(const char *account,
   return visited;
 }
 
+/** Is the row @a vbuf / @a vlen, whose key's part after the account
+ * prefix is @a keylen bytes, one metadata_account_list() returns?  Not a
+ * key too long for METADATA_KEY_LEN, a value that does not decompress or
+ * decode, or an expired cache row (METADATA_CACHE_TTL).
+ * @param[out] decoded The value, TTL wrapper stripped (the visibility
+ *   prefix still on), when the row is listed; METADATA_VALUE_LEN bytes.
+ * @return 1 listed, 0 not. */
+static int account_row_listed(size_t keylen, const void *vbuf, size_t vlen,
+                              char *decoded)
+{
+  const unsigned char *raw = (const unsigned char *)vbuf;
+  size_t rawlen = vlen;
+  time_t timestamp;
+#ifdef USE_ZSTD
+  unsigned char decompressed[METADATA_VALUE_LEN];
+  size_t decompressed_len;
+#endif
+
+  /* A 64+ byte key (draft/persistence/... profile keys run up to 127
+   * bytes on the wire, metadata_lww.h's md_wire_key_valid) cannot fit
+   * the fixed METADATA_KEY_LEN entry buffer: skipped, not an end -- the
+   * walk is ordered by key bytes, not by length, so a long key can sort
+   * before a short one (W4 review focus #2).  Callers needing every row
+   * regardless of key length use metadata_account_foreach_version. */
+  if (keylen >= METADATA_KEY_LEN)
+    return 0;
+#ifdef USE_ZSTD
+  if (is_compressed((const unsigned char *)vbuf, vlen)) {
+    if (decompress_data((const unsigned char *)vbuf, vlen,
+                        decompressed, sizeof(decompressed), &decompressed_len) < 0)
+      return 0;
+    raw = decompressed;
+    rawlen = decompressed_len;
+  }
+#endif
+  /* Strip the TTL wrapper (T<ts>|value) exactly like metadata_account_get,
+   * and skip an expired cache row rather than loading a stale value into
+   * memory.  The listing backs metadata_load_account (the eager auth-time
+   * memory fill); before it stripped the wrapper it returned the raw
+   * "T0|..." store form undecoded, so a reconnecting user saw the wrapper
+   * prefix -- the s5c_restore regression caught exactly that. */
+  if (decode_ttl_value(raw, rawlen, decoded, METADATA_VALUE_LEN, &timestamp) < 0)
+    return 0;
+  if (is_value_expired(timestamp, feature_int(FEAT_METADATA_CACHE_TTL)))
+    return 0;
+  return 1;
+}
+
+/** Build the store prefix of @a account's rows ("account\0", folded).
+ * @return Its length, or -1 when the name is longer than any target. */
+static int account_prefix(char prefix[CHANNELLEN + 2], const char *account)
+{
+  int prefixlen = strlen(account);
+
+  /* '>' not '>=': a name of EXACTLY CHANNELLEN bytes is valid (buffer is
+   * CHANNELLEN + 2, room for the name + KEY_SEP).  The old '>=' silently
+   * rejected a full-length (200-char) +R channel -- this backs
+   * metadata_channel_load, so it must accept a full channel name. */
+  if (prefixlen > CHANNELLEN)
+    return -1;
+  db_casefold_bytes(prefix, account, prefixlen);   /* folded, like the keys */
+  prefix[prefixlen++] = KEY_SEP;
+  return prefixlen;
+}
+
+/** See include/metadata.h.  The listing's rule (account_row_listed), up
+ * to its first listed row: one seek, where METADATA GET used to walk and
+ * decode every row of the account only to see whether there was one. */
+int metadata_account_has_rows(const char *account)
+{
+  struct db_iter *it;
+  char prefix[CHANNELLEN + 2];
+  char decoded[METADATA_VALUE_LEN];
+  int prefixlen;
+  int found = 0;
+  int rc;
+
+  if (!metadata_lmdb_available || !account)
+    return 0;
+  prefixlen = account_prefix(prefix, account);
+  if (prefixlen < 0)
+    return 0;
+
+  it = db_iter_open(metadata_db_env, metadata_cf, /*snap=*/NULL);
+  if (!it)
+    return 0;
+  for (rc = db_iter_seek(it, prefix, (size_t)prefixlen);
+       rc == DB_OK && db_iter_valid(it);
+       rc = db_iter_next(it)) {
+    size_t klen, vlen;
+    const void *kbuf = db_iter_key(it, &klen);
+    const void *vbuf = db_iter_value(it, &vlen);
+
+    if (klen < (size_t)prefixlen ||
+        memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
+      break;
+    if (account_row_listed(klen - prefixlen, vbuf, vlen, decoded)) {
+      found = 1;
+      break;
+    }
+  }
+  db_iter_close(it);
+  return found;
+}
+
 /** List all metadata for an account from LMDB.
  * Caller must free the returned list with metadata entries.
  * @param[in] account Account name.
@@ -1159,23 +1388,12 @@ struct MetadataEntry *metadata_account_list(const char *account)
   int prefixlen;
   struct MetadataEntry *head = NULL, *tail = NULL, *entry;
   int rc;
-#ifdef USE_ZSTD
-  unsigned char decompressed[METADATA_VALUE_LEN];
-  size_t decompressed_len;
-#endif
 
   if (!metadata_lmdb_available || !account)
     return NULL;
-
-  prefixlen = strlen(account);
-  /* '>' not '>=': a name of EXACTLY CHANNELLEN bytes is valid (buffer is
-   * CHANNELLEN + 2, room for the name + KEY_SEP).  The old '>=' silently
-   * rejected a full-length (200-char) +R channel — this backs
-   * metadata_channel_load, so it must accept a full channel name. */
-  if (prefixlen > CHANNELLEN)
+  prefixlen = account_prefix(prefix, account);
+  if (prefixlen < 0)
     return NULL;
-  db_casefold_bytes(prefix, account, prefixlen);   /* folded, like the keys */
-  prefix[prefixlen++] = KEY_SEP;
 
   it = db_iter_open(metadata_db_env, metadata_cf, /*snap=*/NULL);
   if (!it)
@@ -1187,64 +1405,25 @@ struct MetadataEntry *metadata_account_list(const char *account)
     size_t klen, vlen;
     const void *kbuf = db_iter_key(it, &klen);
     const void *vbuf = db_iter_value(it, &vlen);
+    char decoded[METADATA_VALUE_LEN];
 
     if (klen < (size_t)prefixlen ||
         memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
       break;
 
+    /* Skipped with `continue`, never `break` (account_row_listed). */
+    if (!account_row_listed(klen - prefixlen, vbuf, vlen, decoded))
+      continue;
+
     entry = (struct MetadataEntry *)MyMalloc(sizeof(struct MetadataEntry));
     if (!entry)
       break;
-
-    /* A 64+ byte key (draft/persistence/... profile keys run up to 127
-     * bytes on the wire, metadata_lww.h's md_wire_key_valid) cannot fit
-     * this fixed METADATA_KEY_LEN buffer.  Skip it with `continue`, not
-     * `break`: this walk is ordered by key bytes, not by length, so a
-     * long key can sort before a short one and a `break` here would
-     * silently hide every row after it (W4 review focus #2). Callers
-     * needing every row regardless of key length use
-     * metadata_account_foreach_version instead. */
-    if (klen - prefixlen >= METADATA_KEY_LEN) {
-      MyFree(entry);
-      continue;
-    }
     memcpy(entry->key, (const char *)kbuf + prefixlen, klen - prefixlen);
     entry->key[klen - prefixlen] = '\0';
 
     {
-      const unsigned char *raw = (const unsigned char *)vbuf;
-      size_t rawlen = vlen;
-      char decoded[METADATA_VALUE_LEN];
       const char *stripped;
-      time_t timestamp;
-      int ttl;
-#ifdef USE_ZSTD
-      if (is_compressed((const unsigned char *)vbuf, vlen)) {
-        if (decompress_data((const unsigned char *)vbuf, vlen,
-                            decompressed, sizeof(decompressed), &decompressed_len) < 0) {
-          MyFree(entry);
-          continue;
-        }
-        raw = decompressed;
-        rawlen = decompressed_len;
-      }
-#endif
-      /* Strip the TTL wrapper (T<ts>|value) exactly like metadata_account_get,
-       * and skip an expired cache row rather than loading a stale value into
-       * memory. This function backs metadata_load_account (the eager auth-time
-       * memory fill); before this fix it returned the raw "T0|..." store form
-       * undecoded, so a reconnecting user saw the wrapper prefix — the
-       * s5c_restore regression caught exactly that. Pre-existing gap,
-       * independent of the M8 CLEAR fix. */
-      if (decode_ttl_value(raw, rawlen, decoded, sizeof(decoded), &timestamp) < 0) {
-        MyFree(entry);
-        continue;
-      }
-      ttl = feature_int(FEAT_METADATA_CACHE_TTL);
-      if (is_value_expired(timestamp, ttl)) {
-        MyFree(entry);
-        continue;
-      }
+
       /* Decode the vis prefix (same class rule as metadata_account_get_vis)
        * and store the STRIPPED value — entry->value is never prefixed. */
       entry->visibility = metadata_decode_visibility(entry->key, decoded, &stripped);
@@ -1332,18 +1511,21 @@ int metadata_account_clear(const char *account)
   return (rc == DB_OK) ? 0 : -1;
 }
 
-/** Count persisted metadata keys for an account, excluding
- * server-managed keys.  Bounded: stops counting at
- * FEAT_METADATA_MAX_KEYS + 1 so a pathological account cannot make the
- * scan unbounded.  Counts TTL-cached rows too (cheap approximation —
+/** Count persisted metadata keys for an account (or a +R channel), only
+ * those that count toward the cap (metadata_key_counts()).  Bounded: stops
+ * counting at @a limit + 1 so a pathological account cannot make the scan
+ * unbounded.  @a limit is the caller's: METADATA_MAX_KEYS for a write made
+ * here, the key ceiling for a peer's row (a count stopped at the cap could
+ * never reach the ceiling).  Counts TTL-cached rows too (cheap approximation —
  * decoding every value to check expiry is not worth it; after the
  * commit that stops TTL-downgrading user rows, user rows are
  * effectively all permanent).
  * @param[in] account Account name.
- * @return number of keys (possibly capped at max_keys + 1), or 0 on
+ * @param[in] limit The most keys the caller compares against (negative: 0).
+ * @return number of keys (possibly capped at @a limit + 1), or 0 on
  *         storage unavailable/error.
  */
-int metadata_account_count_keys(const char *account)
+int metadata_account_count_keys(const char *account, int limit)
 {
   struct db_iter *it;
   /* CHANNELLEN, not ACCOUNTLEN: the account slot now also carries channel
@@ -1353,11 +1535,15 @@ int metadata_account_count_keys(const char *account)
   int max_keys;
   int count = 0;
   int rc;
+  int is_channel;
 
   if (!metadata_lmdb_available || !account)
     return 0;
+  /* The slot holds a +R channel's name too: its keys count by the
+   * channel list. */
+  is_channel = IsChannelName(account);
 
-  max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
+  max_keys = limit;
   if (max_keys < 0)
     max_keys = 0;
 
@@ -1393,7 +1579,7 @@ int metadata_account_count_keys(const char *account)
     memcpy(kbuf, (const char *)rawkey + prefixlen, kpartlen);
     kbuf[kpartlen] = '\0';
 
-    if (metadata_key_is_server_managed(kbuf))
+    if (!metadata_key_counts(kbuf, is_channel))
       continue;
 
     if (++count > max_keys)
@@ -1423,40 +1609,37 @@ int metadata_account_count_keys(const char *account)
  * caller-frees contract.
  * @param[in] chptr Channel to hydrate.
  */
-void metadata_channel_load(struct Channel *chptr)
+
+/** How long a tombstone (the CLEAR floor included) lives, in seconds:
+ * METADATA_TOMBSTONE_TTL, never less than the stale-data limit
+ * (STALE_AFTER), so a server back within the limit can still be told of
+ * every deletion it missed.  0: for ever (METADATA_TOMBSTONE_TTL 0 or
+ * less). */
+static time_t tombstone_lifetime(void)
 {
-  struct MetadataEntry *list, *entry;
-
-  if (!chptr)
-    return;
-
-  list = metadata_account_list(chptr->chname);
-  for (entry = list; entry; entry = entry->next) {
-    if (!metadata_get_channel(chptr, entry->key))
-      metadata_channel_memory_put(chptr, entry->key, entry->value,
-                                  entry->visibility);
-  }
-  free_entry_list(list);
+  return stale_lifetime((time_t)feature_int(FEAT_METADATA_TOMBSTONE_TTL),
+                        stale_limit());
 }
 
-/** Delete metadata_clock_cf tombstones ("D" rows) older than
- * FEAT_METADATA_TOMBSTONE_TTL: a tombstone's job is to beat a stale
+/** Delete metadata_clock_cf tombstones ("D" rows) older than their
+ * lifetime (tombstone_lifetime()): a tombstone's job is to beat a stale
  * re-sync of the value it replaced, and that job is done once no peer
- * can plausibly still be offering the old value.  A tombstone's value
- * row is already gone (metadata_write_versioned / metadata_account_clear
- * never leave one behind), so this only ever deletes from
- * metadata_clock_cf.
+ * can plausibly still be offering the old value -- a peer away longer
+ * than the stale-data limit treats what it stored as stale.  A
+ * tombstone's value row is already gone (metadata_write_versioned /
+ * metadata_account_clear never leave one behind), so this only ever
+ * deletes from metadata_clock_cf.
  * @return Number of tombstones purged, or -1 on error.
  */
 static int metadata_account_purge_old_tombstones(void)
 {
   struct db_iter *it;
   struct db_writebatch *wb;
-  int tombstone_ttl;
+  time_t tombstone_ttl;
   int purged = 0;
   int rc;
 
-  tombstone_ttl = feature_int(FEAT_METADATA_TOMBSTONE_TTL);
+  tombstone_ttl = tombstone_lifetime();
   if (tombstone_ttl <= 0)
     return 0; /* disabled: tombstones live forever */
 
@@ -1504,7 +1687,7 @@ static int metadata_account_purge_old_tombstones(void)
 
 /** Purge expired metadata entries from LMDB.
  * Called periodically to enforce METADATA_CACHE_TTL (and, since W4,
- * METADATA_TOMBSTONE_TTL).
+ * METADATA_TOMBSTONE_TTL, never less than STALE_AFTER).
  * LEGACY-AGER ONLY as of era-2 (P0-P2; writer survey 2026-07-25): no live
  * code path mints new TTL-stamped rows — every reachable non-NULL write is
  * metadata_account_set_permanent (ts=0). This sweep exists solely to
@@ -1606,15 +1789,16 @@ int metadata_account_get_vis(const char *account, const char *key, char *value, 
 int metadata_account_set(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }
 int metadata_account_set_permanent(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }
 struct MetadataEntry *metadata_account_list(const char *account) { return NULL; }
+int metadata_account_has_rows(const char *account) { (void)account; return 0; }
 int metadata_account_clear(const char *account) { return -1; }
-int metadata_account_count_keys(const char *account) { return 0; }
+int metadata_account_forget(const char *name) { (void)name; return -1; }
+int metadata_account_count_keys(const char *account, int limit) { return 0; }
 int metadata_account_purge_expired(void) { return -1; }
 int metadata_account_foreach_key(void (*cb)(const void *key, size_t klen, void *arg), void *arg) { (void)cb; (void)arg; return -1; }
 int metadata_account_put_versioned(const char *account, const char *key, const char *value, int vis, const struct md_stamp *st) { (void)account; (void)key; (void)value; (void)vis; (void)st; return -1; }
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
 int metadata_account_foreach_version(const char *account, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
-void metadata_channel_load(struct Channel *chptr) { (void)chptr; }
 int metadata_readmarker_get(const char *account, const char *target, char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_foreach(const char *account, int (*cb)(const char *target, const char *ts, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
@@ -1654,6 +1838,7 @@ static struct MetadataEntry *create_entry(const char *key, const char *value)
   }
 
   entry->visibility = METADATA_VIS_PUBLIC;
+  memset(&entry->st, 0, sizeof(entry->st));
   entry->next = NULL;
 
   return entry;
@@ -1968,6 +2153,73 @@ static int metadata_mode_sync_index(const char *key)
   return -1;
 }
 
+/** The IRCv3 metadata key registry (https://ircv3.net/registry, as of
+ * 2026-11-24): its user keys and its channel keys.  Keys outside
+ * METADATA_MAX_KEYS (owner, 2026-11-24).  A key registered later counts
+ * toward the cap until it is added here. */
+static const char *const metadata_registry_user_keys[] = {
+  "avatar", "bot", "color", "display-name", "homepage", "pronouns", "status",
+  NULL
+};
+static const char *const metadata_registry_channel_keys[] = {
+  "avatar", "display-name",
+  NULL
+};
+
+/** Whether @a key is in the registry list @a list. */
+static int metadata_key_in(const char *const *list, const char *key)
+{
+  for (; *list; list++)
+    if (ircd_strcmp(key, *list) == 0)
+      return 1;
+  return 0;
+}
+
+/** See include/metadata.h. */
+int metadata_key_counts(const char *key, int is_channel)
+{
+  if (!key || metadata_key_is_server_managed(key))
+    return 0;
+  if (is_channel)
+    return !metadata_key_in(metadata_registry_channel_keys, key);
+  if (metadata_mode_sync_index(key) >= 0)
+    return 0;
+  return !metadata_key_in(metadata_registry_user_keys, key);
+}
+
+/** See include/metadata.h. */
+int metadata_key_ceiling(void)
+{
+  int max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
+
+  if (max_keys < 20)
+    max_keys = 20;
+  return max_keys * 4;
+}
+
+/** See include/metadata.h. */
+int metadata_max_keys_total(void)
+{
+  int total = feature_int(FEAT_METADATA_MAX_KEYS);
+  int i;
+
+  if (total < 0)
+    total = 0;
+  for (i = 0; metadata_registry_user_keys[i]; i++)
+    total++;
+  /* draft/persistence/hold is mode-synced but the server's: a client
+   * cannot set it (metadata_key_is_server_managed). */
+  for (i = 0; metadata_mode_sync[i].key; i++)
+    if (!metadata_key_is_server_managed(metadata_mode_sync[i].key))
+      total++;
+  return total;
+}
+
+int metadata_key_mode_synced(const char *key)
+{
+  return key && metadata_mode_sync_index(key) >= 0;
+}
+
 /** Whether mode-sync row @a i's flag is on for @a value. */
 static int metadata_mode_sync_want(int i, const char *value)
 {
@@ -2120,6 +2372,41 @@ void metadata_mode_sync_restore(struct Client *cptr, int live)
   }
 }
 
+void metadata_mode_sync_rederive(struct Client *cptr)
+{
+  const char *account;
+  int i;
+
+  /* Our own registered connection with an account; never a device. */
+  if (!cptr || !MyConnect(cptr) || !IsUser(cptr) || !cli_user(cptr)
+      || IsBouncerAlias(cptr) || !cli_user(cptr)->account[0])
+    return;
+  account = cli_user(cptr)->account;
+
+  for (i = 0; metadata_mode_sync[i].key; i++) {
+    struct md_version v;
+    char valbuf[METADATA_VALUE_LEN];
+    int want;
+
+    /* The account's row decides, as at a login; a key it has no row for
+     * is what a connection that registered without an account has: its
+     * class default -- never a flag the previous account's rows left
+     * (its +b above all: a later -b would write hold=0 into this
+     * account's row). */
+    if (metadata_lmdb_is_available()
+        && metadata_account_get_version(account, metadata_mode_sync[i].key,
+                                        &v, valbuf, sizeof(valbuf)) == 0)
+      want = metadata_mode_sync_want(i, v.tombstone ? NULL : v.value);
+    else
+      want = umode_class_default(cptr, metadata_mode_sync[i].flag) ? 1 : 0;
+    /* As a self MODE looks, only where it differs (umode_sync_apply():
+     * echo, counts, M line, the +p rule).  No row is written, and no
+     * hold-on planner runs: the account change joins and creates no
+     * session (owner's ruling). */
+    umode_sync_apply(cptr, metadata_mode_sync[i].flag, want);
+  }
+}
+
 /** Set metadata for a client.
  * For logged-in users, also persists to LMDB.
  * @param[in] cptr Client to set metadata on.
@@ -2186,6 +2473,14 @@ int metadata_set_client(struct Client *cptr, const char *key, const char *value,
 void metadata_account_apply_memory(const char *account, const char *key,
                                    const char *value, int vis)
 {
+  metadata_account_apply_memory_ex(account, key, value, vis, NULL, NULL, 1);
+}
+
+void metadata_account_apply_memory_ex(const char *account, const char *key,
+                                      const char *value, int vis,
+                                      struct Client *quiet,
+                                      struct Client *butone, int tell)
+{
   struct Client *cptr, *next;
   int private_notified = 0;
   const char *notified_nicks[64];
@@ -2206,6 +2501,16 @@ void metadata_account_apply_memory(const char *account, const char *key,
     if (ircd_strcmp(cli_user(cptr)->account, account) != 0)
       continue;
 
+    if (cptr == quiet) {
+      /* A client of ours whose N has not gone out yet (its before-connect
+       * write merged at registration): its list entry only, and nothing
+       * said to or about it -- it shares no channel yet and its burst
+       * carries the key.  A mode-synced key's flag is the caller's
+       * (metadata_mode_sync_restore(), before the N). */
+      metadata_apply_entry_list(cptr, key, value, vis);
+      continue;
+    }
+
     if (ms >= 0) {
       /* A mode-synced key (W4 Task 8 fix round 2, user decision
        * 2026-11-01: account-wide and echoed).  Our own connections only:
@@ -2223,7 +2528,11 @@ void metadata_account_apply_memory(const char *account, const char *key,
 
         metadata_apply_entry_list(cptr, key, value, vis);
         if (!IsBouncerAlias(cptr))
-          umode_sync_apply(cptr, metadata_mode_sync[ms].flag, want);
+          /* butone: a connection whose registration burst carries the
+           * change (a revive, a device attach) hears its mode from its
+           * sign-on mode line, not from here. */
+          umode_sync_apply_butone(cptr, metadata_mode_sync[ms].flag, want,
+                                  butone);
         else if (!bounce_umode_flag_synced(metadata_mode_sync[ms].flag)) {
           /* A flag the session mirror does not carry (+y
            * FLAG_PM_OPTOUT, +b FLAG_BNC_HOLDPREF -- umode_sync_flags[]):
@@ -2245,12 +2554,13 @@ void metadata_account_apply_memory(const char *account, const char *key,
     } else
       metadata_apply_client_memory(cptr, key, value, vis);
 
-    if (IsBouncerAlias(cptr))
+    if (IsBouncerAlias(cptr) || !tell)
       continue;
 
     if (vis == METADATA_VIS_PRIVATE) {
       if (!private_notified) {
-        metadata_notify_subscribers(cli_name(cptr), key, value, vis);
+        metadata_notify_subscribers_butone(cli_name(cptr), key, value, vis,
+                                           butone);
         private_notified = 1;
       }
     } else {
@@ -2262,7 +2572,8 @@ void metadata_account_apply_memory(const char *account, const char *key,
         }
       }
       if (!already) {
-        metadata_notify_subscribers(cli_name(cptr), key, value, vis);
+        metadata_notify_subscribers_butone(cli_name(cptr), key, value, vis,
+                                           butone);
         if (notified_count < (int)(sizeof(notified_nicks) / sizeof(notified_nicks[0])))
           notified_nicks[notified_count++] = cli_name(cptr);
       }
@@ -2281,37 +2592,627 @@ struct MetadataEntry *metadata_list_client(struct Client *cptr)
   return cli_metadata(cptr);
 }
 
-void metadata_burst_self_to_client(struct Client *to)
+/** A user key that counts toward the cap (md_prereg_fits()'s test). */
+static int prereg_key_counts(const char *key)
+{
+  return metadata_key_counts(key, 0);
+}
+
+/** See include/metadata.h. */
+int metadata_prereg_record(struct Client *cptr, const char *key,
+                           const char *value, int visibility,
+                           const struct md_stamp *st)
+{
+  struct MetadataPrereg *w, *prev = NULL, *found = NULL, *found_prev = NULL;
+  char *copy = NULL;
+
+  if (!cptr || !key || !st)
+    return -1;
+
+  /* The bound on what a registering client can make us keep, of its own
+   * (not the in-memory key count's): METADATA_MAX_KEYS sets and as many
+   * deletes -- an account holds no more user keys than that. */
+  if (!md_prereg_fits(cli_metadata_prereg(cptr), key, value == NULL,
+                      feature_int(FEAT_METADATA_MAX_KEYS), prereg_key_counts))
+    return -2;
+
+  for (w = cli_metadata_prereg(cptr); w; prev = w, w = w->next) {
+    if (ircd_strcmp(w->key, key) == 0) {
+      found = w;
+      found_prev = prev;
+      break;
+    }
+  }
+
+  if (value) {
+    copy = (char *)MyMalloc(strlen(value) + 1);
+    if (!copy)
+      return -1;
+    strcpy(copy, value);
+  }
+  if (found) {
+    /* The last write per key, in the order of the last writes. */
+    if (found_prev)
+      found_prev->next = found->next;
+    else
+      cli_metadata_prereg(cptr) = found->next;
+    MyFree(found->value);
+  } else {
+    found = (struct MetadataPrereg *)MyMalloc(sizeof(struct MetadataPrereg));
+    if (!found) {
+      MyFree(copy);
+      return -1;
+    }
+    memset(found, 0, sizeof(*found));
+    ircd_strncpy(found->key, key, sizeof(found->key));
+  }
+  found->value = copy;
+  found->visibility = visibility;
+  found->st = *st;
+  found->next = NULL;
+
+  if (!cli_metadata_prereg(cptr))
+    cli_metadata_prereg(cptr) = found;
+  else {
+    for (w = cli_metadata_prereg(cptr); w->next; w = w->next)
+      ;
+    w->next = found;
+  }
+  return 0;
+}
+
+/** Free one before-connect note. */
+static void prereg_note_free(struct MetadataPrereg *w)
+{
+  MyFree(w->value);
+  MyFree(w);
+}
+
+/** Free a before-connect write list. */
+static void prereg_list_free(struct MetadataPrereg *w)
+{
+  struct MetadataPrereg *next;
+
+  for (; w; w = next) {
+    next = w->next;
+    prereg_note_free(w);
+  }
+}
+
+/** See include/metadata.h. */
+int metadata_prereg_record_clear(struct Client *cptr, const struct md_stamp *st)
+{
+  struct MetadataPrereg *marker;
+
+  if (!cptr || !st)
+    return -1;
+  marker = (struct MetadataPrereg *)MyMalloc(sizeof(struct MetadataPrereg));
+  if (!marker)
+    return -1;
+  memset(marker, 0, sizeof(*marker));
+  marker->st = *st;
+  md_prereg_note_clear(&cli_metadata_prereg(cptr), marker, prereg_note_free);
+  return 0;
+}
+
+/** A key metadata_account_clear_keys() collected. */
+struct clear_key {
+  struct clear_key *next;
+  int vis;
+  char key[1];   /* allocated to fit */
+};
+
+/** See include/metadata.h. */
+int metadata_key_clearable(const char *key)
+{
+  return key && !metadata_key_is_server_managed(key) && md_key_replicable(key);
+}
+
+/** The account's CLEAR floor: an internal key, never on the wire
+ * (md_key_replicable() refuses '$'), never listed or lazily loaded (its
+ * row is a clock-CF tombstone, no value row), purged with the tombstones
+ * (metadata_account_purge_old_tombstones()). */
+#define MD_KEY_CLEAR_FLOOR "$cleared"
+
+/** See include/metadata.h. */
+int metadata_account_floor_get(const char *account, struct md_stamp *out)
+{
+  struct md_version v;
+  char valbuf[8];
+
+  if (!account || !out || !metadata_lmdb_is_available())
+    return 0;
+  if (metadata_account_get_version(account, MD_KEY_CLEAR_FLOOR, &v, valbuf,
+                                   sizeof(valbuf)) != 0 || !v.tombstone)
+    return 0;
+  *out = v.st;
+  return 1;
+}
+
+/** See include/metadata.h. */
+void metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+{
+  struct md_stamp floor;
+  int have;
+
+  if (!account || !tc || !metadata_lmdb_is_available())
+    return;
+  have = metadata_account_floor_get(account, &floor);
+  if (!md_floor_raises(have ? &floor : NULL, tc))
+    return;
+  if (metadata_account_put_versioned(account, MD_KEY_CLEAR_FLOOR, NULL,
+                                     METADATA_VIS_PUBLIC, tc) < 0)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: could not record the CLEAR floor of %s", account);
+}
+
+/** The floor's life: the tombstones' (tombstone_lifetime(); 0: forever,
+ * as the purge reads it). */
+static uint64_t floor_ttl(void)
+{
+  time_t ttl = tombstone_lifetime();
+
+  return ttl > 0 ? (uint64_t)ttl : 0;
+}
+
+/** See include/metadata.h. */
+int metadata_account_floor_in_force(const char *account)
+{
+  struct md_stamp floor;
+
+  return metadata_account_floor_get(account, &floor)
+         && md_floor_in_force(&floor, (uint64_t)CurrentTime, floor_ttl());
+}
+
+/** See include/metadata.h. */
+int metadata_floor_converts(const char *account, const char *key,
+                            const struct md_version *in, struct md_stamp *floor)
+{
+  if (!in || in->tombstone || !metadata_key_clearable(key)
+      || !metadata_account_floor_get(account, floor))
+    return 0;
+  return md_floor_converts(floor, in, 1, (uint64_t)CurrentTime, floor_ttl());
+}
+
+/** metadata_account_foreach_version() callback: a live user key. */
+static int clear_key_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct clear_key **head = arg, *k;
+
+  if (v->tombstone || !metadata_key_clearable(key))
+    return 0;
+  k = (struct clear_key *)MyMalloc(sizeof(*k) + strlen(key));
+  if (!k)
+    return 0;
+  strcpy(k->key, key);
+  k->vis = v->vis;
+  k->next = *head;
+  *head = k;
+  return 0;
+}
+
+/** See include/metadata.h. */
+void metadata_account_clear_keys(const char *account,
+                                 void (*each)(void *arg, const char *key, int vis),
+                                 void *arg)
+{
+  struct clear_key *keys = NULL, *k, *next;
+
+  if (!account || !each || !metadata_lmdb_is_available())
+    return;
+  /* Collected first: the walk's iterator must not see each's writes. */
+  metadata_account_foreach_version(account, clear_key_cb, &keys);
+  for (k = keys; k; k = k->next)
+    each(arg, k->key, k->vis);
+  for (k = keys; k; k = next) {
+    next = k->next;
+    MyFree(k);
+  }
+}
+
+/** See include/metadata.h. */
+void metadata_prereg_free(struct Client *cptr)
+{
+  if (!cptr)
+    return;
+  prereg_list_free(cli_metadata_prereg(cptr));
+  cli_metadata_prereg(cptr) = NULL;
+}
+
+/** See include/metadata.h. */
+void metadata_prereg_move(struct Client *to, struct Client *from)
+{
+  if (!to || !from || to == from)
+    return;
+  metadata_prereg_free(to);
+  cli_metadata_prereg(to) = cli_metadata_prereg(from);
+  cli_metadata_prereg(from) = NULL;
+}
+
+/** metadata_prereg_merge()'s context for md_prereg_merge()'s calls. */
+struct prereg_merge_ctx {
+  struct Client *cptr;        /**< The client registering */
+  const char *account;        /**< Its account */
+  int on_network;             /**< Known to the network already */
+  int revive;                 /**< A held session's client, revived */
+  int memory_rows;            /**< Read a key with no store row from memory
+                               *   (a revive CLEAR's walk of the ghost's
+                               *   memory only) */
+  int mode_keys;              /**< A mode-synced key was applied */
+};
+
+/** @a cptr's own in-memory entry for @a key, no store lookup (unlike
+ * metadata_get_client()'s lazy fill). */
+static struct MetadataEntry *memory_entry(struct Client *cptr, const char *key)
+{
+  struct MetadataEntry *e;
+
+  for (e = cli_metadata(cptr); e; e = e->next)
+    if (ircd_strcmp(e->key, key) == 0)
+      return e;
+  return NULL;
+}
+
+/** A key the merging client holds in memory with no row in the store (a
+ * revived session's ghost can: a value it was given that never became the
+ * account's row) reads as a live row never stamped (0.0.0): it is what
+ * the client and those who see it hold, so a delete of it -- a CLEAR's --
+ * removes it and is told, and any write beats it. */
+static int memory_row(struct Client *cptr, const char *key,
+                      struct md_version *out, char *valbuf, size_t vlen)
+{
+  struct MetadataEntry *e = memory_entry(cptr, key);
+
+  if (!e || !e->value)
+    return 1;
+  memset(out, 0, sizeof(*out));
+  ircd_strncpy(valbuf, e->value, vlen);
+  out->vis = e->visibility;
+  out->value = valbuf;
+  out->vlen = strlen(valbuf);
+  return 0;
+}
+
+static int prereg_row(void *arg, const char *key, struct md_version *out,
+                      char *valbuf, size_t vlen)
+{
+  struct prereg_merge_ctx *c = arg;
+  int rc = metadata_account_get_version(c->account, key, out, valbuf, vlen);
+
+  /* Memory stands in for the store only inside a revive CLEAR's walk of
+   * the ghost's memory (review a1): elsewhere a key with no store row can
+   * be in memory without being the account's -- register_user()'s class
+   * default modes are noted in memory (umode_md_note()) and written
+   * nowhere -- and a note must decide against the store, as a SET after
+   * login does (metadata_account_write()). */
+  return (rc == 1 && c->memory_rows)
+         ? memory_row(c->cptr, key, out, valbuf, vlen) : rc;
+}
+
+static int prereg_store(void *arg, const char *key, const struct md_version *w)
+{
+  struct prereg_merge_ctx *c = arg;
+  int rc = metadata_account_merge(c->account, key, w);
+
+  /* Taken saying the same (2: a STAMP's re-stamped row) is taken. */
+  return rc == 2 ? 1 : rc;
+}
+
+static void prereg_apply(void *arg, const char *key, const struct md_version *w)
+{
+  struct prereg_merge_ctx *c = arg;
+
+  /* On the path that introduces the client by N after the burst nobody
+   * knows it yet: its own entry silently (quiet).  It is told nothing
+   * either way (butone): its burst carries the key, its sign-on mode line
+   * a mode. */
+  metadata_account_apply_memory_ex(c->account, key,
+                                   w->tombstone ? NULL : w->value, w->vis,
+                                   c->on_network ? NULL : c->cptr, c->cptr, 1);
+  if (metadata_mode_sync_index(key) >= 0)
+    c->mode_keys = 1;
+}
+
+static void prereg_send(void *arg, const char *key, const struct md_version *w)
+{
+  struct prereg_merge_ctx *c = arg;
+
+  /* From this server: on the N path the client has no numeric on the
+   * network yet; a receiver merges an account row whoever sends it. */
+  metadata_emit_versioned(&me, NULL, NULL, c->account, key, w);
+}
+
+static void prereg_refuse(void *arg, const char *key, enum md_prereg_verdict why)
+{
+  struct prereg_merge_ctx *c = arg;
+  char text[METADATA_KEY_LEN + 64];
+
+  switch (why) {
+  case MD_PREREG_LIMIT_KEYS:
+    /* The reply a SET over the cap gets. */
+    send_fail(c->cptr, "METADATA", "LIMIT_REACHED", key,
+              "Maximum number of metadata keys reached");
+    break;
+  case MD_PREREG_LIMIT_VALUE:
+    /* VALUE_INVALID carries no key: the text names it. */
+    ircd_snprintf(0, text, sizeof(text), "value of %s is too long", key);
+    send_fail(c->cptr, "METADATA", "VALUE_INVALID", NULL, text);
+    break;
+  default:
+    send_fail(c->cptr, "METADATA", "INTERNAL_ERROR", key, "Failed to set metadata");
+    break;
+  }
+}
+
+/** Call @a each for every key a CLEAR deletes that @a cptr holds in
+ * memory with no row in @a account's store (@a account NULL: no store,
+ * every key in memory), the keys copied out first: @a each edits the
+ * list. */
+static void prereg_clear_memory(struct Client *cptr, const char *account,
+                                void (*each)(void *each_arg, const char *key,
+                                             int vis),
+                                void *each_arg)
+{
+  struct clear_key *keys = NULL, *k, *next;
+  struct MetadataEntry *e;
+
+  for (e = cli_metadata(cptr); e; e = e->next) {
+    struct md_version v;
+    char valbuf[METADATA_VALUE_LEN];
+
+    if (!e->value || !metadata_key_clearable(e->key))
+      continue;
+    if (account && metadata_account_get_version(account, e->key, &v, valbuf,
+                                                sizeof(valbuf)) != 1)
+      continue;   /* a row: the store's walk had it, or it is newer */
+    k = (struct clear_key *)MyMalloc(sizeof(*k) + strlen(e->key));
+    if (!k)
+      continue;
+    strcpy(k->key, e->key);
+    k->vis = e->visibility;
+    k->next = keys;
+    keys = k;
+  }
+  for (k = keys; k; k = k->next)
+    each(each_arg, k->key, k->vis);
+  for (k = keys; k; k = next) {
+    next = k->next;
+    MyFree(k);
+  }
+}
+
+static void prereg_clear_keys(void *arg, const struct md_stamp *st,
+                              void (*each)(void *each_arg, const char *key,
+                                           int vis),
+                              void *each_arg)
+{
+  struct prereg_merge_ctx *c = arg;
+
+  /* The floor first: a row older than the CLEAR that a peer answers the
+   * login's pull with (or bursts later) is taken as a tombstone at it. */
+  metadata_account_floor_raise(c->account, st);
+  metadata_account_clear_keys(c->account, each, each_arg);
+  /* Then, on a revive only, what the ghost holds in memory with no row in
+   * the store: its memory is the session's, as a CLEAR after registration
+   * deletes its memory's keys too (prereg_row() reads them as unstamped
+   * live rows during this walk).  A fresh registration's or a device's
+   * memory is the store's rows plus register_user()'s class default modes,
+   * which are not the account's (review a1). */
+  if (c->revive) {
+    c->memory_rows = 1;
+    prereg_clear_memory(c->cptr, c->account, each, each_arg);
+    c->memory_rows = 0;
+  }
+}
+
+/** No store (b2): the session's keys are what its OTHER connections hold
+ * in memory -- a revived ghost's (its memory is the session's), a device's
+ * primary.  Never the registering client's own memory (review a2): with no
+ * store metadata_load_account() does not replace it, so it holds the
+ * client's own before-connect values, and every note would compare equal
+ * to itself.  A fresh registration has no other holder: every key reads
+ * as no row. */
+static struct Client *nostore_holder(struct prereg_merge_ctx *c)
+{
+  if (c->revive)
+    return c->cptr;
+  if (IsBouncerAlias(c->cptr) && cli_alias_primary(c->cptr)
+      && cli_alias_primary(c->cptr) != c->cptr)
+    return cli_alias_primary(c->cptr);
+  return NULL;
+}
+
+static int nostore_row(void *arg, const char *key, struct md_version *out,
+                       char *valbuf, size_t vlen)
+{
+  struct prereg_merge_ctx *c = arg;
+  struct Client *h = nostore_holder(c);
+
+  return h ? memory_row(h, key, out, valbuf, vlen) : 1;
+}
+
+static void nostore_clear_keys(void *arg, const struct md_stamp *st,
+                               void (*each)(void *each_arg, const char *key,
+                                            int vis),
+                               void *each_arg)
+{
+  struct prereg_merge_ctx *c = arg;
+  struct Client *h = nostore_holder(c);
+
+  (void)st;   /* no store: no floor */
+  /* The other holder's memory only: the registering client's own holds
+   * what it set after the CLEAR, which the notes after it apply. */
+  if (h)
+    prereg_clear_memory(h, NULL, each, each_arg);
+}
+
+static int prereg_no_row_is_state(void *arg, const char *key)
+{
+  (void)arg;
+  /* A mode-synced key: no row leaves a connection's default mode, a
+   * tombstone turns the mode off (metadata_mode_sync_restore()). */
+  return metadata_mode_sync_index(key) >= 0;
+}
+
+/** Merge a metadata-aware client's before-connect writes into the account
+ * it is logged in to as registration ends (owner, 2026-11-13; the rule and
+ * the loop are metadata_prereg.h's, md_prereg_merge()): each write, in the
+ * order the client sent them, as if it had sent the same METADATA SET
+ * right after logging in -- the account's row (stamped with the time the
+ * SET was accepted, merged by the cross-server LWW rule), every client of
+ * the account here and the subscribers who may see the key, every fork
+ * peer (MD =account) -- unless a write made after the SET stands.  What
+ * the account here already reads (the same value, a delete of a key it
+ * lacks) is still stored and sent under the SET's stamp when that is the
+ * newer, telling nobody on this server (a fork peer announces it only
+ * where it changes what that peer held): the login's pull of the account's rows from the
+ * peers (mdsync_on_attach()) must not bring back an older write this
+ * server missed.  A write that no longer fits the account (its key cap, a
+ * value limit lowered since) is refused with the standard reply SET would
+ * have given, before the registration burst that shows what stands.  A
+ * CLEAR noted before registration (metadata_prereg_record_clear()) voids
+ * the notes before it and deletes every live user key of the account
+ * (metadata_account_clear_keys()) under its own stamp, each told and sent
+ * as a CLEAR right after login would, before the notes after it apply.
+ * Otherwise keys the client did not write stay as the account has them
+ * (register_user()'s metadata_load_account() loaded them).
+ *
+ * On the path that introduces the client by N after the burst
+ * (@a path MD_REG_FRESH) its own entry and mode flag are set silently (the N
+ * carries the flag).  Revived and attached clients are known: they change
+ * as a SET would change them, except that the registering connection is
+ * told nothing beyond its burst and its sign-on mode line.
+ */
+/** md_prereg_ops.counts: a user's key, by metadata_key_counts(). */
+static int prereg_counts(void *ctx, const char *key)
+{
+  (void)ctx;
+  return metadata_key_counts(key, 0);
+}
+
+static void metadata_prereg_merge(struct Client *cptr, int path)
+{
+  static const struct md_prereg_ops store_ops = {
+    prereg_row, prereg_store, prereg_apply, prereg_send, prereg_refuse,
+    prereg_no_row_is_state, prereg_clear_keys, prereg_counts
+  };
+  /* No store (b2): rows read from the session's memory, nothing stored,
+   * a CLEAR deletes what that memory holds -- as a CLEAR after
+   * registration deletes the requester's memory's keys there. */
+  static const struct md_prereg_ops nostore_ops = {
+    nostore_row, NULL, prereg_apply, prereg_send, prereg_refuse,
+    prereg_no_row_is_state, nostore_clear_keys, prereg_counts
+  };
+  struct MetadataPrereg *list = cli_metadata_prereg(cptr);
+  struct prereg_merge_ctx c;
+  int store = metadata_lmdb_is_available();
+  int max_value = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
+
+  cli_metadata_prereg(cptr) = NULL;
+  if (!list)
+    return;
+  if (!md_prereg_should_merge(IsAccount(cptr) && cli_user(cptr)
+                              && cli_user(cptr)->account[0],
+                              MetadataAware(cptr))) {
+    prereg_list_free(list);
+    return;
+  }
+  c.cptr = cptr;
+  c.account = cli_user(cptr)->account;
+  c.on_network = (path != MD_REG_FRESH);
+  c.revive = (path == MD_REG_REVIVE);
+  c.memory_rows = 0;
+  c.mode_keys = 0;
+  if (max_value < 0)
+    max_value = 0;
+
+  /* The account's key budget as a SET after login would meet it: the
+   * client's list is the account's rows here.  With no store the list
+   * still holds what the client set (metadata_load_account() loads
+   * nothing), already within the cap: no cap to apply again. */
+  md_prereg_merge(list, metadata_count_client(cptr),
+                  store ? feature_int(FEAT_METADATA_MAX_KEYS) : INT_MAX,
+                  (size_t)max_value, store ? &store_ops : &nostore_ops, &c);
+  prereg_list_free(list);
+
+  /* Before the N: a merged mode-synced key sets the flag silently, with
+   * the rules registration applies to the account's other modes. */
+  if (c.mode_keys && !c.on_network)
+    metadata_mode_sync_restore(cptr, 0);
+}
+
+/** See include/metadata.h. */
+int metadata_registration_check(struct Client *cptr, int path)
+{
+  if (!cptr || !MyConnect(cptr))
+    return 0;
+  if (MetadataAware(cptr)) {
+    /* Logged in: its before-connect writes go to the account.  Not: they
+     * are its own keys, already in its list (announced after its N,
+     * metadata_announce_registered()), and the notes go. */
+    metadata_prereg_merge(cptr, path);
+    return 1;
+  }
+  /* It never became metadata-aware: what it set before registration goes
+   * -- it was kept in this client's memory only (metadata_client_write()),
+   * never stored, announced or sent to a peer.  A client with an account
+   * holds the account's rows instead (register_user()'s
+   * metadata_load_account() replaced whatever it set before registration),
+   * and those stay. */
+  metadata_prereg_free(cptr);
+  if (!cli_user(cptr) || !cli_user(cptr)->account[0]) {
+    free_entry_list(cli_metadata(cptr));
+    cli_metadata(cptr) = NULL;
+  }
+  /* ... and so do its subscriptions. */
+  metadata_sub_free(cptr);
+  return 0;
+}
+
+void metadata_burst_self_to_client(struct Client *to, int path)
 {
   struct MetadataEntry *md;
-  unsigned int seq;
+  char type[NICKLEN + 16];
 
   if (!to || !MyConnect(to))
     return;
-  if (!CapActive(to, CAP_DRAFT_METADATA2))
+  /* The registration check: only a metadata-aware client gets the burst
+   * (and keeps what it set before registration, merged into its account
+   * when it is logged in). */
+  if (!metadata_registration_check(to, path))
     return;
 
+  /* "If none exists, the server MUST send an empty batch instead."  The
+   * batch carries the target, so a client can tell "nothing set" from
+   * "not sent". */
   md = metadata_list_client(to);
-  if (!md)
-    return;
 
-  /* Manual batch open with target parameter (send_batch_start doesn't
-   * support the per-batch-type target arg the metadata spec requires). */
-  seq = con_batch_seq(cli_connect(to))++;
-  ircd_snprintf(NULL, cli_batch_id(to),
-                sizeof(con_batch_id(cli_connect(to))),
-                "%s%u", cli_yxx(to), seq);
-
-  sendrawto_one(to, ":%s BATCH +%s metadata %s",
-                cli_name(&me), cli_batch_id(to), cli_name(to));
+  /* The batch type carries the target ("metadata <nick>"), as the spec
+   * asks.  It nests in whatever batch is open on the answer (the labeled
+   * registration batch): send.c's nesting model. */
+  ircd_snprintf(0, type, sizeof(type), "metadata %s", cli_name(to));
+  send_batch_start(to, type);
   while (md) {
-    sendrawto_one(to, "@batch=%s :%s METADATA %s %s %s :%s",
-                  cli_batch_id(to), cli_name(&me),
-                  cli_name(to), md->key,
-                  get_visibility_str(md), md->value);
+    if (cli_batch_id(to)[0])
+      sendrawto_one(to, "@batch=%s :%s METADATA %s %s %s :%s",
+                    cli_batch_id(to), cli_name(&me),
+                    cli_name(to), md->key,
+                    get_visibility_str(md), md->value);
+    else
+      sendrawto_one(to, ":%s METADATA %s %s %s :%s", cli_name(&me),
+                    cli_name(to), md->key, get_visibility_str(md), md->value);
     md = md->next;
   }
   send_batch_end(to);
+}
+
+/** See include/metadata.h. */
+void metadata_clear_client_memory(struct Client *cptr)
+{
+  if (!cptr)
+    return;
+  free_entry_list(cli_metadata(cptr));
+  cli_metadata(cptr) = NULL;
 }
 
 /** Clear all metadata for a client.
@@ -2328,8 +3229,7 @@ void metadata_clear_client(struct Client *cptr)
   if (cli_user(cptr) && cli_user(cptr)->account[0])
     account = cli_user(cptr)->account;
 
-  free_entry_list(cli_metadata(cptr));
-  cli_metadata(cptr) = NULL;
+  metadata_clear_client_memory(cptr);
 
   /* Clear from LMDB for logged-in users */
   if (account && metadata_lmdb_is_available()) {
@@ -2364,8 +3264,8 @@ int metadata_key_is_server_managed(const char *key)
   return 0;
 }
 
-/** Count user-managed metadata entries for a client.
- * Server-managed entries (see metadata_key_is_server_managed) are skipped.
+/** Count a client's metadata entries that count toward the cap
+ * (metadata_key_counts(): not server-managed, mode-synced or registry keys).
  * @param[in] cptr Client to count.
  * @return Number of user-managed metadata entries.
  */
@@ -2378,7 +3278,7 @@ int metadata_count_client(struct Client *cptr)
     return 0;
 
   for (entry = cli_metadata(cptr); entry; entry = entry->next) {
-    if (metadata_key_is_server_managed(entry->key))
+    if (!metadata_key_counts(entry->key, 0))
       continue;
     count++;
   }
@@ -2444,6 +3344,7 @@ void metadata_free_client(struct Client *cptr)
   free_entry_list(cli_metadata(cptr));
   cli_metadata(cptr) = NULL;
   metadata_sub_free(cptr);
+  metadata_prereg_free(cptr);
 }
 
 /** Get metadata for a channel.
@@ -2493,23 +3394,364 @@ struct MetadataEntry *metadata_get_channel(struct Channel *chptr, const char *ke
  * @param[in] visibility Visibility level (METADATA_VIS_PUBLIC or METADATA_VIS_PRIVATE).
  * @return 0 on success, -1 on error.
  */
-int metadata_set_channel(struct Channel *chptr, const char *key, const char *value, int visibility)
-{
-  if (!chptr || !key)
-    return -1;
+/* ========== Channel metadata, LWW-stamped ========== */
+/* Metadata audit 2026-11-23 item 1; owner's rulings 2026-11-24.  See
+ * include/metadata.h. */
 
-  if (value) {
-    if (!metadata_channel_memory_put(chptr, key, value, visibility))
+/** Whether @a chptr keeps its rows in the store too. */
+static int chan_stored(const struct Channel *chptr)
+{
+  return (chptr->mode.mode & MODE_REGISTERED) && metadata_lmdb_is_available();
+}
+
+/** Whether a tombstone (or the floor) stamped @a st is past its life
+ * (floor_ttl(): the tombstones' lifetime, 0 for ever). */
+static int chan_dead_expired(const struct md_stamp *st)
+{
+  uint64_t ttl = floor_ttl();
+
+  return ttl && !md_floor_in_force(st, (uint64_t)CurrentTime, ttl);
+}
+
+/** @a chptr's tombstone for @a key, or NULL.  One past its life is
+ * dropped on the way. */
+static struct MetadataEntry *chan_dead_find(struct Channel *chptr, const char *key)
+{
+  struct MetadataEntry *e, *prev = NULL;
+
+  for (e = chptr->metadata_dead; e; prev = e, e = e->next) {
+    if (ircd_strcmp(e->key, key) != 0)
+      continue;
+    if (chan_dead_expired(&e->st)) {
+      if (prev)
+        prev->next = e->next;
+      else
+        chptr->metadata_dead = e->next;
+      metadata_free_entry(e);
+      return NULL;
+    }
+    return e;
+  }
+  return NULL;
+}
+
+static void chan_dead_del(struct Channel *chptr, const char *key)
+{
+  struct MetadataEntry *e, *prev = NULL;
+
+  for (e = chptr->metadata_dead; e; prev = e, e = e->next)
+    if (ircd_strcmp(e->key, key) == 0) {
+      if (prev)
+        prev->next = e->next;
+      else
+        chptr->metadata_dead = e->next;
+      metadata_free_entry(e);
+      return;
+    }
+}
+
+static int chan_dead_put(struct Channel *chptr, const char *key,
+                         const struct md_stamp *st)
+{
+  struct MetadataEntry *e = chan_dead_find(chptr, key);
+  int n = 0;
+
+  if (!e) {
+    e = create_entry(key, NULL);
+    if (!e)
       return -1;
-  } else {
+    e->next = chptr->metadata_dead;
+    chptr->metadata_dead = e;
+  }
+  e->st = *st;
+
+  /* Bounded (review, 2026-11-24): a chanop could set and delete key after
+   * key, each delete a tombstone for its whole life (for ever with the
+   * lifetime 0), every one of them in every burst.  Past the key ceiling
+   * the oldest goes; at worst a value deleted that long ago comes back
+   * from a peer that still holds it (best effort, nothing indefinite). */
+  for (e = chptr->metadata_dead; e; e = e->next)
+    if (md_key_replicable(e->key))
+      n++;
+  while (n > metadata_key_ceiling()) {
+    struct MetadataEntry *old = NULL, *p;
+
+    for (p = chptr->metadata_dead; p; p = p->next)
+      if (md_key_replicable(p->key)
+          && (!old || md_stamp_cmp(&p->st, &old->st) < 0))
+        old = p;
+    if (!old)
+      break;
+    chan_dead_del(chptr, old->key);
+    n--;
+  }
+  return 0;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_get_version(struct Channel *chptr, const char *key,
+                                 struct md_version *out, char *valbuf,
+                                 size_t vlen)
+{
+  struct MetadataEntry *e;
+
+  if (!chptr || !key || !out)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  for (e = chptr->metadata; e; e = e->next)
+    if (ircd_strcmp(e->key, key) == 0) {
+      out->st = e->st;
+      out->vis = e->visibility;
+      out->value = e->value;
+      out->vlen = e->value ? strlen(e->value) : 0;
+      return 0;
+    }
+  if ((e = chan_dead_find(chptr, key))) {
+    out->st = e->st;
+    out->tombstone = 1;
+    return 0;
+  }
+  if (chan_stored(chptr))
+    return metadata_account_get_version(chptr->chname, key, out, valbuf, vlen);
+  return 1;
+}
+
+/** Take the version @a in of @a key into @a chptr's memory. */
+static int chan_memory_take(struct Channel *chptr, const char *key,
+                            const struct md_version *in, const char *value)
+{
+  struct MetadataEntry *e;
+
+  if (in->tombstone) {
     metadata_channel_memory_del(chptr, key);
+    return chan_dead_put(chptr, key, &in->st);
+  }
+  e = metadata_channel_memory_put(chptr, key, value, in->vis);
+  if (!e)
+    return -1;
+  e->st = in->st;
+  chan_dead_del(chptr, key);
+  return 0;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_merge(struct Channel *chptr, const char *key,
+                           const struct md_version *in, int *old_vis)
+{
+  struct md_version cur;
+  char curbuf[METADATA_VALUE_LEN];
+  char value[METADATA_VALUE_LEN];
+  struct HLC remote;
+  int rc, same;
+
+  if (!chptr || !key || !in || strlen(key) >= METADATA_KEY_LEN)
+    return -1;
+  if (!in->tombstone) {
+    if (in->vlen >= sizeof(value) || (in->vlen && !in->value))
+      return -1;
+    if (in->vlen)
+      memcpy(value, in->value, in->vlen);
+    value[in->vlen] = '\0';
   }
 
-  /* +R persist leg — see function header. */
-  if ((chptr->mode.mode & MODE_REGISTERED) && metadata_lmdb_is_available())
-    metadata_account_set_permanent(chptr->chname, key, value, visibility);
+  rc = metadata_channel_get_version(chptr, key, &cur, curbuf, sizeof(curbuf));
+  if (rc < 0)
+    return -1;
+  if (!md_lww_take(rc == 1 ? NULL : &cur, in))
+    return 0;
+  same = md_row_unchanged(rc == 1 ? NULL : &cur, in);
+  if (old_vis)
+    *old_vis = (rc == 0 && !cur.tombstone) ? cur.vis : in->vis;
 
+  remote.physical_ms = in->st.ms;
+  remote.logical = in->st.logical;
+  remote.node_id = in->st.node;
+  hlc_global_receive(&remote, hlc_max_forward_ms(), NULL);
+
+  if (chan_stored(chptr)
+      && metadata_account_put_versioned(chptr->chname, key,
+                                        in->tombstone ? NULL : value,
+                                        in->vis, &in->st) != 0)
+    return -1;
+  if (chan_memory_take(chptr, key, in, value) < 0)
+    return -1;
+  return same ? 2 : 1;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_write(struct Channel *chptr, const char *key,
+                           const char *value, int vis, struct md_version *out)
+{
+  struct md_version v;
+
+  memset(&v, 0, sizeof(v));
+  v.st = metadata_stamp_now();
+  v.tombstone = (value == NULL);
+  v.vis = vis;
+  v.value = value;
+  v.vlen = value ? strlen(value) : 0;
+  if (out)
+    *out = v;
+  return metadata_channel_merge(chptr, key, &v, NULL);
+}
+
+/** See include/metadata.h. */
+void metadata_channel_forget(struct Channel *chptr)
+{
+  if (!chptr)
+    return;
+  free_entry_list(chptr->metadata);
+  chptr->metadata = NULL;
+  free_entry_list(chptr->metadata_dead);
+  chptr->metadata_dead = NULL;
+  if (metadata_lmdb_is_available())
+    metadata_account_forget(chptr->chname);
+}
+
+/** See include/metadata.h. */
+void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+{
+  struct MetadataEntry *e;
+
+  if (!chptr || !st)
+    return;
+  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
+  if (md_floor_raises(e ? &e->st : NULL, st))
+    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
+  if (chan_stored(chptr))
+    metadata_account_floor_raise(chptr->chname, st);
+}
+
+/** See include/metadata.h. */
+int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
+                                    const struct md_version *in,
+                                    struct md_stamp *floor)
+{
+  struct MetadataEntry *e;
+
+  if (!chptr || !in || in->tombstone || !floor || !metadata_key_clearable(key))
+    return 0;
+  if ((e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
+    *floor = e->st;
+  else if (!chan_stored(chptr) || !metadata_account_floor_get(chptr->chname, floor))
+    return 0;
+  return md_floor_converts(floor, in, 1, (uint64_t)CurrentTime, floor_ttl());
+}
+
+/** See include/metadata.h. */
+void metadata_channel_foreach_version(struct Channel *chptr,
+                                      int (*cb)(const char *key,
+                                                const struct md_version *v,
+                                                void *arg),
+                                      void *arg)
+{
+  struct MetadataEntry *e, *next;
+  struct md_version v;
+
+  if (!chptr || !cb)
+    return;
+  for (e = chptr->metadata; e; e = e->next) {
+    memset(&v, 0, sizeof(v));
+    v.st = e->st;
+    v.vis = e->visibility;
+    v.value = e->value;
+    v.vlen = e->value ? strlen(e->value) : 0;
+    if (cb(e->key, &v, arg))
+      return;
+  }
+  for (e = chptr->metadata_dead; e; e = next) {
+    next = e->next;
+    if (!md_key_replicable(e->key))
+      continue;                        /* the CLEAR floor stays here */
+    if (!chan_dead_find(chptr, e->key))
+      continue;                        /* past its life: dropped */
+    memset(&v, 0, sizeof(v));
+    v.st = e->st;
+    v.tombstone = 1;
+    if (cb(e->key, &v, arg))
+      return;
+  }
+}
+
+/** metadata_channel_load()'s memory -> store leg: each memory row and
+ * tombstone into the store by the LWW rule, under its own stamp. */
+static int chan_store_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct Channel *chptr = arg;
+
+  metadata_account_merge(chptr->chname, key, v);
   return 0;
+}
+
+/** metadata_channel_load()'s store -> memory leg: a stored row or
+ * tombstone newer than memory's goes into memory. */
+static int chan_hydrate_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct Channel *chptr = arg;
+  struct MetadataEntry *e;
+  struct md_version cur;
+  int have = 0;
+  char value[METADATA_VALUE_LEN];
+
+  if (!md_key_replicable(key) || strlen(key) >= METADATA_KEY_LEN)
+    return 0;
+  if (!v->tombstone && v->vlen >= sizeof(value))
+    return 0;
+  memset(&cur, 0, sizeof(cur));
+  for (e = chptr->metadata; e; e = e->next)
+    if (ircd_strcmp(e->key, key) == 0) {
+      cur.st = e->st;
+      cur.vis = e->visibility;
+      cur.value = e->value;
+      cur.vlen = strlen(e->value);
+      have = 1;
+      break;
+    }
+  if (!have && (e = chan_dead_find(chptr, key))) {
+    cur.st = e->st;
+    cur.tombstone = 1;
+    have = 1;
+  }
+  if (!md_lww_take(have ? &cur : NULL, v))
+    return 0;
+  if (!v->tombstone) {
+    if (v->vlen)
+      memcpy(value, v->value, v->vlen);
+    value[v->vlen] = '\0';
+  }
+  chan_memory_take(chptr, key, v, value);
+  return 0;
+}
+
+void metadata_channel_load(struct Channel *chptr)
+{
+  struct MetadataEntry *e;
+  struct md_stamp floor;
+
+  if (!chptr || !metadata_lmdb_is_available())
+    return;
+
+  /* Memory -> store: every row keeps its own stamp (a fresh one would
+   * beat a peer's newer write). */
+  metadata_channel_foreach_version(chptr, chan_store_cb, chptr);
+  if ((e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
+    metadata_account_floor_raise(chptr->chname, &e->st);
+
+  /* Store -> memory, stamps and tombstones included. */
+  metadata_account_foreach_version(chptr->chname, chan_hydrate_cb, chptr);
+  if (metadata_account_floor_get(chptr->chname, &floor)) {
+    e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
+    if (md_floor_raises(e ? &e->st : NULL, &floor))
+      chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, &floor);
+  }
+}
+
+int metadata_set_channel(struct Channel *chptr, const char *key, const char *value, int visibility)
+{
+  /* A write made here, stamped now (metadata_channel_write(): memory, and
+   * a +R channel's store under the same stamp).  Sends nothing: a caller
+   * that must tell peers uses metadata_channel_write() for the row. */
+  return metadata_channel_write(chptr, key, value, visibility, NULL) < 0 ? -1 : 0;
 }
 
 /** List all metadata for a channel.
@@ -2535,7 +3777,8 @@ void metadata_clear_channel(struct Channel *chptr)
   chptr->metadata = NULL;
 }
 
-/** Count metadata entries for a channel.
+/** Count a channel's metadata entries that count toward the cap
+ * (metadata_key_counts(): not server-managed or channel registry keys).
  * @param[in] chptr Channel to count.
  * @return Number of metadata entries.
  */
@@ -2548,7 +3791,7 @@ int metadata_count_channel(struct Channel *chptr)
     return 0;
 
   for (entry = chptr->metadata; entry; entry = entry->next) {
-    if (metadata_key_is_server_managed(entry->key))
+    if (!metadata_key_counts(entry->key, 1))
       continue;
     count++;
   }
@@ -2562,6 +3805,10 @@ int metadata_count_channel(struct Channel *chptr)
 void metadata_free_channel(struct Channel *chptr)
 {
   metadata_clear_channel(chptr);
+  if (chptr) {
+    free_entry_list(chptr->metadata_dead);
+    chptr->metadata_dead = NULL;
+  }
 }
 
 /* ========== Subscription functions ========== */

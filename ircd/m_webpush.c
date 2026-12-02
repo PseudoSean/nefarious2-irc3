@@ -64,6 +64,7 @@
 #include "webpush_keyring.h"
 #include "webpush_attention.h"
 #include "webpush_mute.h"
+#include "webpush_endpoint.h"
 #include "webpush_expiry.h"
 #include "webpush_store.h"
 #include "bouncer_session.h"
@@ -112,43 +113,20 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 static void send_webpush_fail(struct Client *sptr, const char *code,
                               const char *context, const char *message)
 {
-  sendrawto_one(sptr, "FAIL WEBPUSH %s %s :%s",
+  sendrawto_one(sptr, ":%s FAIL WEBPUSH %s %s :%s", cli_name(&me),
                 code, context ? context : "*", message);
 }
 
-/** Check if an endpoint URL is valid (HTTPS only, no internal IPs).
+/** Check if an endpoint URL is valid (HTTPS only, no internal IPs:
+ * webpush_endpoint_url_ok()).
  * @param[in] endpoint The endpoint URL to validate.
  * @return 1 if valid, 0 otherwise.
  */
 static int is_valid_endpoint(const char *endpoint)
 {
-  /* Must start with https:// */
-  if (strncmp(endpoint, "https://", 8) != 0)
-    return 0;
-
-  /* Check length */
   if (strlen(endpoint) > WEBPUSH_MAX_ENDPOINT_LEN)
     return 0;
-
-  /* Block localhost and private IPs */
-  if (strstr(endpoint, "://localhost") ||
-      strstr(endpoint, "://127.") ||
-      strstr(endpoint, "://10.") ||
-      strstr(endpoint, "://192.168.") ||
-      strstr(endpoint, "://172.16.") ||
-      strstr(endpoint, "://172.17.") ||
-      strstr(endpoint, "://172.18.") ||
-      strstr(endpoint, "://172.19.") ||
-      strstr(endpoint, "://172.2") ||
-      strstr(endpoint, "://172.30.") ||
-      strstr(endpoint, "://172.31.") ||
-      strstr(endpoint, "://[::1]") ||
-      strstr(endpoint, "://[fe80:") ||
-      strstr(endpoint, "://[fc") ||
-      strstr(endpoint, "://[fd"))
-    return 0;
-
-  return 1;
+  return webpush_endpoint_url_ok(endpoint);
 }
 
 /** Parse keys parameter in format "p256dh=...;auth=..."
@@ -277,9 +255,9 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
         && webpush_store_get(cli_user(sptr)->account, endpoint,
                              existing, sizeof(existing)) != 0
         && webpush_store_count(cli_user(sptr)->account) >= max) {
-      sendrawto_one(sptr, "FAIL WEBPUSH MAX_REGISTRATIONS REGISTER %s "
+      sendrawto_one(sptr, ":%s FAIL WEBPUSH MAX_REGISTRATIONS REGISTER %s "
                     ":This account already has %d push registrations",
-                    endpoint, max);
+                    cli_name(&me), endpoint, max);
       return 0;
     }
   }
@@ -317,7 +295,7 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
                         (long long)CurrentTime, keyid[0] ? keyid : "-");
 
   /* Echo success to client per spec */
-  sendrawto_one(sptr, "WEBPUSH REGISTER %s", endpoint);
+  sendrawto_one(sptr, ":%s WEBPUSH REGISTER %s", cli_name(&me), endpoint);
 
   log_write(LS_SYSTEM, L_INFO, 0,
             "WEBPUSH: %s!%s@%s registered endpoint for account %s",
@@ -365,7 +343,7 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
                         cli_user(sptr)->account, endpoint);
 
   /* Echo success to client per spec (silently succeeds even if not registered) */
-  sendrawto_one(sptr, "WEBPUSH UNREGISTER %s", endpoint);
+  sendrawto_one(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
 
   log_write(LS_SYSTEM, L_INFO, 0,
             "WEBPUSH: %s!%s@%s unregistered endpoint for account %s",
@@ -833,8 +811,10 @@ long long webpush_idle_window(const char *account)
 }
 
 static void wp_conn_state(struct Client *c, int held, long long replicated,
-                          int replicated_away, struct webpush_conn_state *out)
+                          struct webpush_conn_state *out)
 {
+  int own;
+
   out->held = held;
   out->away = 0;
   out->last_msg = replicated;
@@ -842,10 +822,13 @@ static void wp_conn_state(struct Client *c, int held, long long replicated,
     out->held = 1;
     return;
   }
-  if (MyConnect(c) && cli_connect(c))
-    out->away = con_pre_away(cli_connect(c)) != 0;
-  else if (replicated_away >= 0)
-    out->away = replicated_away != 0;     /* its own state (BX U aw=) */
+  /* Its own state: a local connection's own, another server's as that
+   * server replicated it (BX U aw=); never the session's aggregate, which
+   * a present sibling hides.  Unknown (an older server never said): the
+   * away the session shows on it. */
+  own = bounce_member_own_away(c, NULL, NULL, NULL);
+  if (own >= 0)
+    out->away = own != 0;
   else
     out->away = (cli_user(c) && cli_user(c)->away) ? 1 : 0;
   if (cli_user(c) && (long long)cli_user(c)->last > out->last_msg)
@@ -857,7 +840,15 @@ static void wp_conn_state(struct Client *c, int held, long long replicated,
  * plain client); aliases are read from the session, local ones through
  * their own idle clock and away state, remote ones through the activity
  * the bouncer replicates (BX U la=) and their AWAY.  See
- * webpush-attention-trigger.md. */
+ * webpush-attention-trigger.md.
+ *
+ * A split: a far-side alias usually leaves the roster as it goes
+ * (bounce_alias_untrack, s_misc.c), so the loop below never reaches it;
+ * one still listed an instant longer finds its numeric no longer
+ * resolves (wp_conn_state(al, al ? 0 : 1, ...) below) and reads held all
+ * the same.  Either way the primary's own server decides alone from
+ * whatever is left, and a push from it is that message's only delivery
+ * to the far side -- D-W (user, 2026-11-07): keep today's behaviour. */
 static int webpush_account_unattended(struct Client *acptr, const char *account)
 {
   struct webpush_conn_state st[BOUNCER_MAX_ALIASES + 1];
@@ -866,16 +857,14 @@ static int webpush_account_unattended(struct Client *acptr, const char *account)
   int n = 0, i;
 
   if (!sess) {
-    wp_conn_state(acptr, 0, 0, -1, &st[n++]);
+    wp_conn_state(acptr, 0, 0, &st[n++]);
     return webpush_unattended(st, n, (long long)CurrentTime, idle);
   }
   wp_conn_state(sess->hs_client, sess->hs_state == BOUNCE_HOLDING,
-                (long long)sess->hs_last_active,
-                sess->hs_primary_away_known ? sess->hs_primary_away : -1, &st[n++]);
+                (long long)sess->hs_last_active, &st[n++]);
   for (i = 0; i < sess->hs_alias_count && n < (int)(sizeof(st) / sizeof(st[0])); i++) {
     struct Client *al = findNUser(sess->hs_aliases[i].ba_numeric);
     wp_conn_state(al, al ? 0 : 1, (long long)sess->hs_aliases[i].ba_last_active,
-                  sess->hs_aliases[i].ba_away_known ? sess->hs_aliases[i].ba_away : -1,
                   &st[n++]);
   }
   return webpush_unattended(st, n, (long long)CurrentTime, idle);

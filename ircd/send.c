@@ -25,24 +25,30 @@
 
 #include "send.h"
 #include "bouncer_session.h"
+#include "bouncer_wire.h"
 #include "capab.h"
 #include "channel.h"
 #include "class.h"
 #include "crdt_hlc.h"
+#include "forwarded_label.h"
 #include "client.h"
 #include "hash.h"
+#include "ircd_alloc.h"
 #include "ircd.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
+#include "m_batch.h"
 #include "match.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
 #include "parse.h"
 #include "persistence_profile.h"
+#include "replay.h"
+#include "querycmds.h"
 #include "s_bsd.h"
 #include "s_conf.h"
 #include "s_debug.h"
@@ -181,12 +187,42 @@ int sendcmdto_stash_is_current(struct Client *cptr)
   return cptr && s2s_inbound_link && cli_from(cptr) == s2s_inbound_link;
 }
 
+/** The msgid of the event this line is about to cause, minted before
+ * the event itself asks for it: the next generate_msgid() returns it.
+ * Taken by generate_msgid_ahead() for what is shown before an event but
+ * named after it (a delayed-join reveal, channel.c).  Dropped when no
+ * event took it by the end of the line (sendcmdto_reset_s2s_overrides),
+ * or when the clock has moved on since (msgid_ahead_hlc: an event reads
+ * its time from the HLC right after its mint, and that must still be
+ * this id's). */
+static char msgid_ahead[16] = "";
+static struct HLC msgid_ahead_hlc;
+
 /** Multiline framing (compact-tag ,M segment: flag + batch reference)
  * for the next S2S emit that builds the tag region.  Armed by the ML
  * senders in m_batch.c (audit 0.1), consumed by
  * format_s2s_tags_with_client and cleared by
  * sendcmdto_one_tags_with_client whether or not it was used. */
 static char s2s_ml_override[S2S_ML_BUFSIZE] = "";
+
+/** Multiline fallback mark (compact-tag ,F<msgid> segment) for the next
+ * S2S emit that builds the tag region: the line is one of the
+ * single-line fallback lines of multiline message <msgid>.  Armed by
+ * the originating server's DM fallback (m_batch.c) and by a relay
+ * passing such a line on (server_relay_private_message); consumed by
+ * format_s2s_tags_with_client and cleared by
+ * sendcmdto_one_tags_with_client whether or not it was used. */
+static char s2s_fallback_override[S2S_MSGID_BUFSIZE] = "";
+
+/** Status message (#226), armed by sendcmdto_set_statusmsg() for the
+ * next channel send through sendcmdto_channel_butone_with_client_tags()
+ * of a WALLCHOPS / WALLHOPS / WALLVOICES line, which consumes it as it
+ * starts: the text without the "<status> " lead the wall line carries,
+ * and whether it is a NOTICE.  Cleared too by sendcmdto_channel_butone(),
+ * by sendcmdto_one_tags_with_client() and by the end-of-line reset, so it
+ * never outlives its message. */
+static const char *statusmsg_user_text = NULL;
+static int statusmsg_is_notice = 0;
 
 /** Client-only tags (compact-tag ,C segment) for the next S2S emit
  * through sendcmdto_serv_butone_v3() (audit 0.1): a channel TAGMSG
@@ -243,6 +279,29 @@ static void client_tag_tv(struct timeval *tv)
   gettimeofday(tv, NULL);
 }
 
+/** Append "time=..." for a client tag: the batch's time when one is set
+ * (sendcmdto_set_client_time), else the armed event's, else the clock.
+ * Every client-tag composer goes through here, so the lines of one
+ * multiline batch carry the batch's time whichever composer they take. */
+static int append_client_time(char *buf, size_t buflen, int pos)
+{
+  struct timeval tv;
+  struct tm tm;
+
+  if (pos < 0 || (size_t)pos >= buflen)
+    return pos;
+  if (client_time_override[0])
+    return pos + snprintf(buf + pos, buflen - pos, "time=%s",
+                          client_time_override);
+  client_tag_tv(&tv);
+  gmtime_r(&tv.tv_sec, &tm);
+  return pos + snprintf(buf + pos, buflen - pos,
+                        "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+                        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                        tm.tm_hour, tm.tm_min, tm.tm_sec,
+                        (long)(tv.tv_usec / 1000));
+}
+
 void sendcmdto_set_client_time(const char *timestr)
 {
   if (timestr)
@@ -251,14 +310,24 @@ void sendcmdto_set_client_time(const char *timestr)
     client_time_override[0] = '\0';
 }
 
+const char *sendcmdto_get_client_time(void)
+{
+  return client_time_override;
+}
+
+/** Arm (or with NULL disarm) the client msgid of the lines sent next.
+ * A msgid armed here carries no event time: the lines take the clock
+ * (or a sendcmdto_set_client_time() override).  An event with a time
+ * arms both with sendcmdto_set_client_event() -- never this after
+ * something else armed a time, which would stamp the msgid with that
+ * other event's time. */
 void sendcmdto_set_client_msgid(const char *msgid)
 {
   if (msgid)
     ircd_strncpy(client_msgid_override, msgid, sizeof(client_msgid_override));
-  else {
+  else
     client_msgid_override[0] = '\0';
-    client_event_ms = 0;
-  }
+  client_event_ms = 0;
 }
 
 void sendcmdto_set_client_event(const char *msgid, uint64_t event_ms)
@@ -325,6 +394,61 @@ void sendcmdto_set_s2s_ml(char flag, const char *batch_ref)
     ircd_strncpy(s2s_ml_override + 1, batch_ref, sizeof(s2s_ml_override) - 1);
   } else
     s2s_ml_override[0] = '\0';
+}
+
+/** Arm the multiline fallback mark ,F<msgid> for the next S2S emit
+ * (see s2s_fallback_override).  NULL or empty disarms. */
+void sendcmdto_set_s2s_fallback(const char *msgid)
+{
+  if (msgid && *msgid)
+    ircd_strncpy(s2s_fallback_override, msgid, sizeof(s2s_fallback_override));
+  else
+    s2s_fallback_override[0] = '\0';
+}
+
+/** Arm a status message (#226) for the next
+ * sendcmdto_channel_butone_with_client_tags() of a wall command: local
+ * members that pass the wall's status filter get ":<from> PRIVMSG|NOTICE
+ * <status><chan> :<text>" (the status from the SKIP_NON* flag), links
+ * that announced 'S' a P or O line marked ,P<status>, other IRCv3-aware
+ * links the wall line, marked ,P for a PRIVMSG, and legacy links the
+ * bare wall line.  Stores @a text itself, not a copy: the caller's
+ * buffer must outlive that send, which follows at once.  NULL or ""
+ * disarms.
+ * @param[in] text The text without the wall line's "<status> " lead.
+ * @param[in] notice Non-zero for a NOTICE. */
+void sendcmdto_set_statusmsg(const char *text, int notice)
+{
+  statusmsg_user_text = (text && *text) ? text : NULL;
+  statusmsg_is_notice = statusmsg_user_text && notice;
+}
+
+/** Copy the compact tag region @a tags ("@A...[,C...] ") to @a out with
+ * the segment @a seg (",P" or ",P@") placed where it belongs: before the
+ * terminal ,C segment, else before the trailing space.  The time and
+ * msgid are base64 and no segment before ,C holds a comma or a "C" after
+ * one, so the first ",C" past the head starts the client tags (as
+ * sendcmdto_channel_butone_with_client_tags cuts the plain prefix).
+ * @return 0, or -1 when the result does not fit (@a out is then ""). */
+static int s2s_tags_insert_seg(char *out, size_t outlen, const char *tags,
+                               const char *seg)
+{
+  const char *head = tags + 2;   /* past "@A" */
+  const char *at = strstr(head + strcspn(head, ", "), ",C");
+  size_t tlen = strlen(tags), slen = strlen(seg), pos;
+
+  if (!at)
+    at = tags + tlen - 1;        /* the trailing space */
+  pos = (size_t)(at - tags);
+  if (tlen + slen + 1 > outlen) {
+    if (outlen)
+      out[0] = '\0';
+    return -1;
+  }
+  memcpy(out, tags, pos);
+  memcpy(out + pos, seg, slen);
+  memcpy(out + pos + slen, tags + pos, tlen - pos + 1);
+  return 0;
 }
 
 /** Arm client-only tags (,C<client_tags>) for the next
@@ -436,9 +560,17 @@ void sendcmdto_reset_s2s_overrides(void)
   s2s_sessid_override[0] = '\0';
   s2s_held_override = '\0';
   s2s_ml_override[0] = '\0';
+  s2s_fallback_override[0] = '\0';
+  statusmsg_user_text = NULL;
+  statusmsg_is_notice = 0;
   s2s_client_tags_override = NULL;
   s2s_raw_tags[0] = '\0';
   s2s_want_tags = 0;
+  msgid_ahead[0] = '\0';
+  /* sendcmdto_set_s2s_tags() also armed the client-facing time; with no
+   * client msgid armed it would wait for the next event that arms one. */
+  if (!client_msgid_override[0])
+    client_event_ms = 0;
 }
 
 /** Mint a fresh msgid into \a link's S2S stash for an event that
@@ -512,8 +644,8 @@ static int wants_message_tags(struct Client *to)
   /* Fallback: any capability that implies message tag support */
   return (feature_bool(FEAT_CAP_server_time) && CapActive(to, CAP_SERVERTIME)) ||
          (feature_bool(FEAT_CAP_account_tag) && CapActive(to, CAP_ACCOUNTTAG)) ||
-         (feature_bool(FEAT_CAP_labeled_response) && CapActive(to, CAP_LABELEDRESP) &&
-          MyConnect(to) && cli_label(to)[0]);
+         (feature_bool(FEAT_CAP_labeled_response) && MyConnect(to) &&
+          LabeledResponseInUse(to) && cli_label(to)[0]);
 }
 
 /* draft/oper-tag (#494): a server-attached tag on every command sent
@@ -527,16 +659,47 @@ static int oper_tag_eligible(struct Client *from)
       && HasPriv(from, PRIV_DISPLAY) && !IsHideOper(from);
 }
 
+/** Append one tag to a tag region being built in @a buf: a ';' first
+ * unless it is the region's first tag (@a pos 1, just past the '@'), then
+ * the tag -- whole, or not at all.  Room is always left for the region's
+ * trailing space and NUL, so a region built only with this stays inside
+ * @a buf whatever its tags' lengths.
+ * @param[in,out] buf The region ("@" and the tags so far).
+ * @param[in] buflen Size of @a buf.
+ * @param[in,out] pos Length of the region so far; advanced past the tag.
+ * @param[in] fmt Format of the tag.
+ * @return Non-zero if the tag went in. */
+static int tag_put(char *buf, size_t buflen, int *pos, const char *fmt, ...)
+{
+  va_list vl;
+  int sep = *pos > 1;
+  int n;
+
+  /* pos, a separator, the tag, then a space and the NUL */
+  if (*pos < 1 || (size_t)*pos + sep + 2 >= buflen)
+    return 0;
+  if (sep)
+    buf[*pos] = ';';
+  va_start(vl, fmt);
+  n = vsnprintf(buf + *pos + sep, buflen - *pos - sep - 1, fmt, vl);
+  va_end(vl);
+  if (n <= 0 || (size_t)(*pos + sep + n) >= buflen - 1) {
+    buf[*pos] = '\0';   /* it did not fit: leave the region as it was */
+    return 0;
+  }
+  *pos += sep + n;
+  return 1;
+}
+
 static int append_oper_tag(char *buf, size_t buflen, int pos, struct Client *from)
 {
   const char *name = feature_bool(FEAT_OPERTAG_VALUE)
       ? cli_user(from)->opername : NULL;
-  if (pos > 1 && pos < (int)buflen - 1)
-    buf[pos++] = ';';
-  if (name && *name && !strpbrk(name, "; "))
-    pos += snprintf(buf + pos, buflen - pos, "draft/oper=%s", name);
-  else
-    pos += snprintf(buf + pos, buflen - pos, "draft/oper");
+  /* The name as its value when it fits; the bare tag otherwise (a long
+   * Operator block name), which still says the line is an oper's. */
+  if (!(name && *name && !strpbrk(name, "; ")
+        && tag_put(buf, buflen, &pos, "draft/oper=%s", name)))
+    tag_put(buf, buflen, &pos, "draft/oper");
   return pos;
 }
 
@@ -561,7 +724,7 @@ static int append_oper_tag(char *buf, size_t buflen, int pos, struct Client *fro
  */
 static char *format_message_tags_ex(char *buf, size_t buflen, struct Client *from, int flags)
 {
-  int pos = 0;
+  int pos;
   int use_time = flags & TAGS_TIME;
   int use_account = flags & TAGS_ACCOUNT;
   int use_batch = (flags & TAGS_BATCH) && active_network_batch_id[0];
@@ -571,56 +734,52 @@ static char *format_message_tags_ex(char *buf, size_t buflen, struct Client *fro
 
   if (!use_time && !use_account && !use_batch && !use_bot && !use_msgid && !use_oper)
     return NULL;
+  if (buflen < 4)
+    return NULL;
 
+  /* Each tag goes in whole or not at all (tag_put()), in this order, so
+   * the region never outgrows buf: the fan-outs build it into 128 bytes,
+   * and the draft/oper value is an Operator block name of any length. */
   buf[0] = '@';
+  buf[1] = '\0';
   pos = 1;
 
   /* @batch tag first (most important for batched messages) */
-  if (use_batch) {
-    pos += snprintf(buf + pos, buflen - pos, "batch=%s", active_network_batch_id);
-  }
+  if (use_batch)
+    tag_put(buf, buflen, &pos, "batch=%s", active_network_batch_id);
 
   if (use_time) {
     struct timeval tv;
     struct tm tm;
-    if (pos > 1 && pos < (int)buflen - 1)
-      buf[pos++] = ';';
     client_tag_tv(&tv);
     gmtime_r(&tv.tv_sec, &tm);
-    pos += snprintf(buf + pos, buflen - pos,
-                    "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-                    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                    tm.tm_hour, tm.tm_min, tm.tm_sec,
-                    tv.tv_usec / 1000);
+    tag_put(buf, buflen, &pos,
+            "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+            tm.tm_hour, tm.tm_min, tm.tm_sec,
+            (long)(tv.tv_usec / 1000));
   }
 
-  if (use_msgid) {
-    if (pos > 1 && pos < (int)buflen - 1)
-      buf[pos++] = ';';
-    pos += snprintf(buf + pos, buflen - pos, "msgid=%s", client_msgid_override);
-  }
+  if (use_msgid)
+    tag_put(buf, buflen, &pos, "msgid=%s", client_msgid_override);
 
-  if (use_account && from && cli_user(from) && IsAccount(from)) {
-    if (pos > 1 && pos < (int)buflen - 1)
-      buf[pos++] = ';';
-    pos += snprintf(buf + pos, buflen - pos, "account=%s", cli_user(from)->account);
-  }
+  if (use_account && from && cli_user(from) && IsAccount(from))
+    tag_put(buf, buflen, &pos, "account=%s", cli_user(from)->account);
 
   if (use_oper)
     pos = append_oper_tag(buf, buflen, pos, from);
 
   /* Add @bot tag if sender has +B mode (IRCv3 bot-mode spec) */
-  if (use_bot) {
-    if (pos > 1 && pos < (int)buflen - 1)
-      buf[pos++] = ';';
-    pos += snprintf(buf + pos, buflen - pos, "bot");
-  }
+  if (use_bot)
+    tag_put(buf, buflen, &pos, "bot");
 
-  if (pos < (int)buflen - 1) {
-    buf[pos++] = ' ';
-    buf[pos] = '\0';
-  }
+  /* No tag went in -- account-tag for a source with no account: "@ " is
+   * no tag region, and the line goes without one. */
+  if (pos == 1)
+    return NULL;
 
+  buf[pos++] = ' ';
+  buf[pos] = '\0';
   return buf;
 }
 
@@ -658,6 +817,9 @@ static int get_client_tag_flags(struct Client *to, struct Client *from, int incl
 }
 
 
+static char *mint_msgid(char *buf, size_t buflen);
+static int msgid_ahead_pending(void);
+
 /** Generate a unique message ID for IRCv3 message-ids.
  * HLC v1 format: <node_id_2><logical_b64_3><counter_b64_9> = 14 chars.
  * Advances the global HLC clock on each call.
@@ -666,6 +828,40 @@ static int get_client_tag_flags(struct Client *to, struct Client *from, int incl
  * @return Pointer to buf.
  */
 char *generate_msgid(char *buf, size_t buflen)
+{
+  /* The id taken ahead of this event (generate_msgid_ahead) is its id. */
+  if (msgid_ahead_pending()) {
+    ircd_strncpy(buf, msgid_ahead, buflen);
+    msgid_ahead[0] = '\0';
+    return buf;
+  }
+  return mint_msgid(buf, buflen);
+}
+
+/** Whether an id taken ahead is waiting for its event: one is held and
+ * it is still the HLC's latest stamp.  One the clock has passed is
+ * dropped. */
+static int msgid_ahead_pending(void)
+{
+  const struct HLC *now = hlc_global();
+
+  if (msgid_ahead[0] && (now->physical_ms != msgid_ahead_hlc.physical_ms
+                         || now->logical != msgid_ahead_hlc.logical))
+    msgid_ahead[0] = '\0';
+  return msgid_ahead[0] != '\0';
+}
+
+/** See send.h. */
+const char *generate_msgid_ahead(void)
+{
+  if (!msgid_ahead_pending()) {
+    mint_msgid(msgid_ahead, sizeof(msgid_ahead));
+    msgid_ahead_hlc = *hlc_global();
+  }
+  return msgid_ahead;
+}
+
+static char *mint_msgid(char *buf, size_t buflen)
 {
   /* Repacked 2026-09-01: <node_2><logical_3><time_ms_7><counter_2>.
    * The old layout wasted the counter's top chars on zero padding;
@@ -704,12 +900,14 @@ char *format_s2s_tags(char *buf, size_t buflen, struct Client *cptr,
 
 /** Format message tags for S2S relay including optional client-only tags.
  * Produces compact P10-native wire encoding:
- *   @A<time_b64_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,C<client_tags>]
+ *   @A<time_b64_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,F<msgid>][,P][,C<client_tags>]
  * The ,C<client_tags> segment is appended only when client_tags is non-NULL
  * and non-empty. Receivers parse it into cli_s2s_client_tags(cptr) for
- * forwarding to local recipients.  ,S, ,H and ,M come from their armed
- * overrides (sendcmdto_set_s2s_sessid, sendcmdto_set_s2s_held,
- * sendcmdto_set_s2s_ml), ,S and ,H also from cptr's stash.
+ * forwarding to local recipients.  ,S, ,H, ,M, ,F and ,P come from their
+ * armed overrides (sendcmdto_set_s2s_sessid, sendcmdto_set_s2s_held,
+ * sendcmdto_set_s2s_ml, sendcmdto_set_s2s_fallback), ,S and ,H also
+ * from cptr's stash.  (A status message's ,P is placed by the channel
+ * send itself, s2s_tags_insert_seg.)
  *
  * Precedence for the msgid and time (one source for both): an armed
  * override (s2s_msgid_override with s2s_time_override); else the stash
@@ -741,6 +939,7 @@ char *format_s2s_tags_with_client(char *buf, size_t buflen,
   char msgidbuf[S2S_MSGID_BUFSIZE];
   char sessidbuf[S2S_SESSID_BUFSIZE];
   char mlbuf[S2S_ML_BUFSIZE];
+  char fbbuf[S2S_MSGID_BUFSIZE];
   char heldbuf[2] = "";
   char held = '\0';
   uint64_t epoch_ms;
@@ -749,6 +948,7 @@ char *format_s2s_tags_with_client(char *buf, size_t buflen,
   int has_ctags = (client_tags && *client_tags);
   int has_sessid;
   int has_ml;
+  int has_fb;
   int stash;
 
   /* Check if P10 message tags are enabled */
@@ -761,6 +961,14 @@ char *format_s2s_tags_with_client(char *buf, size_t buflen,
   if (has_ml) {
     ircd_strncpy(mlbuf, s2s_ml_override, sizeof(mlbuf));
     s2s_ml_override[0] = '\0';  /* auto-clear after consumption */
+  }
+
+  /* Multiline fallback mark: likewise only the explicit override (a
+   * relay re-arms it, server_relay_private_message). */
+  has_fb = (s2s_fallback_override[0] != '\0');
+  if (has_fb) {
+    ircd_strncpy(fbbuf, s2s_fallback_override, sizeof(fbbuf));
+    s2s_fallback_override[0] = '\0';  /* auto-clear after consumption */
   }
 
   /* cptr's stash counts only while its link's line is being handled:
@@ -820,9 +1028,10 @@ char *format_s2s_tags_with_client(char *buf, size_t buflen,
   }
 
   /* Compact format:
-   *   @A<time_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,C<client_tags>]
+   *   @A<time_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,F<msgid>][,P][,C<client_tags>]
    *
-   * Segments are appended in order: ,S, then ,H, then ,M, then ,C.  ,C
+   * Segments are appended in order: ,S, then ,H, then ,M, then ,F, then
+   * ,P (no data), then ,C.  ,C
    * is always the LAST segment and must never be followed by another
    * segment: a client-tag value may itself contain a comma, so
    * receivers read ,C to the end of the tag region rather than
@@ -832,10 +1041,11 @@ char *format_s2s_tags_with_client(char *buf, size_t buflen,
   heldbuf[0] = held;
   heldbuf[1] = '\0';
   inttobase64_64(time_b64, epoch_ms, 7);
-  snprintf(buf, buflen, "@A%s%s%s%s%s%s%s%s%s%s ", time_b64, msgid_tag,
+  snprintf(buf, buflen, "@A%s%s%s%s%s%s%s%s%s%s%s%s ", time_b64, msgid_tag,
            has_sessid ? ",S" : "", has_sessid ? sessid_tag : "",
            held ? ",H" : "", heldbuf,
            has_ml ? ",M" : "", has_ml ? mlbuf : "",
+           has_fb ? ",F" : "", has_fb ? fbbuf : "",
            has_ctags ? ",C" : "", has_ctags ? client_tags : "");
   return buf;
 }
@@ -889,15 +1099,23 @@ static char *format_message_tags_for_ex(char *buf, size_t buflen, struct Client 
   int use_oper = feature_bool(FEAT_CAP_oper_tag)
       && CapOwnHas(to, CAP_DRAFT_OPERTAG) && oper_tag_eligible(from);
   int use_label = feature_bool(FEAT_CAP_labeled_response) &&
-                  CapOwnHas(to, CAP_LABELEDRESP) &&
-                  to && MyConnect(to) && cli_label(to)[0] &&
+                  to && LabeledResponseInUse(to) && MyConnect(to) && cli_label(to)[0] &&
                   !cli_label_responded(to);
   int use_batch = feature_bool(FEAT_CAP_batch) && CapOwnHas(to, CAP_BATCH) &&
                   to && MyConnect(to) && cli_batch_id(to)[0];
-  int use_fwd_batch = fwd_batch_id_override[0] && feature_bool(FEAT_CAP_batch) &&
-                      CapOwnHas(to, CAP_BATCH);
+  int use_fwd_batch;
   int use_msgid = msgid && *msgid && CapOwnHas(to, CAP_MSGTAGS);
   int pos = 0;
+  char fwd_batch[sizeof(fwd_batch_id_override)];
+
+  /* The forwarded-label batch override is for the ONE line it was set
+   * for: consumed here whether used or not.  Left set when the recipient
+   * could not take it (no batch), it went onto the next line formatted
+   * for ANY client with batch -- a batch that client never saw. */
+  memcpy(fwd_batch, fwd_batch_id_override, sizeof(fwd_batch));
+  fwd_batch_id_override[0] = '\0';
+  use_fwd_batch = fwd_batch[0] && feature_bool(FEAT_CAP_batch) &&
+                  CapOwnHas(to, CAP_BATCH);
 
   if (!use_time && !use_account && !use_label && !use_batch && !use_fwd_batch && !use_msgid
       && !use_oper)
@@ -910,8 +1128,7 @@ static char *format_message_tags_for_ex(char *buf, size_t buflen, struct Client 
    * This prevents forwarded numerics from leaking into LIST/chathistory batches.
    */
   if (use_fwd_batch) {
-    pos += snprintf(buf + pos, buflen - pos, "batch=%s", fwd_batch_id_override);
-    fwd_batch_id_override[0] = '\0';  /* auto-clear */
+    pos += snprintf(buf + pos, buflen - pos, "batch=%s", fwd_batch);
   } else if (use_batch) {
     pos += snprintf(buf + pos, buflen - pos, "batch=%s", cli_batch_id(to));
   } else if (use_label) {
@@ -1013,7 +1230,7 @@ static char *format_message_tags_for_caps(char *buf, size_t buflen,
   int use_oper = feature_bool(FEAT_CAP_oper_tag)
       && CapHas(caps, CAP_DRAFT_OPERTAG) && oper_tag_eligible(from);
   int use_label = feature_bool(FEAT_CAP_labeled_response) &&
-                  CapHas(caps, CAP_LABELEDRESP) &&
+                  CapSetLabeledResponseInUse(caps) &&
                   to && MyConnect(to) && cli_label(to)[0] &&
                   !cli_label_responded(to);
   int use_batch = feature_bool(FEAT_CAP_batch) && CapHas(caps, CAP_BATCH) &&
@@ -1042,17 +1259,9 @@ static char *format_message_tags_for_caps(char *buf, size_t buflen,
   }
 
   if (use_time) {
-    struct timeval tv;
-    struct tm tm;
     if (pos > 1 && pos < (int)buflen - 1)
       buf[pos++] = ';';
-    client_tag_tv(&tv);
-    gmtime_r(&tv.tv_sec, &tm);
-    pos += snprintf(buf + pos, buflen - pos,
-                    "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-                    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                    tm.tm_hour, tm.tm_min, tm.tm_sec,
-                    tv.tv_usec / 1000);
+    pos = append_client_time(buf, buflen, pos);
   }
 
   if (use_account && from && cli_user(from) && IsAccount(from)) {
@@ -1095,8 +1304,7 @@ static char *format_message_tags_with_client(char *buf, size_t buflen, struct Cl
   int use_oper = feature_bool(FEAT_CAP_oper_tag)
       && CapOwnHas(to, CAP_DRAFT_OPERTAG) && oper_tag_eligible(from);
   int use_label = feature_bool(FEAT_CAP_labeled_response) &&
-                  CapOwnHas(to, CAP_LABELEDRESP) &&
-                  to && MyConnect(to) && cli_label(to)[0] &&
+                  to && LabeledResponseInUse(to) && MyConnect(to) && cli_label(to)[0] &&
                   !cli_label_responded(to);
   int use_batch = feature_bool(FEAT_CAP_batch) && CapOwnHas(to, CAP_BATCH) &&
                   to && MyConnect(to) && cli_batch_id(to)[0];
@@ -1137,17 +1345,9 @@ static char *format_message_tags_with_client(char *buf, size_t buflen, struct Cl
   }
 
   if (use_time) {
-    struct timeval tv;
-    struct tm tm;
     if (pos > 1 && pos < (int)buflen - 1)
       buf[pos++] = ';';
-    client_tag_tv(&tv);
-    gmtime_r(&tv.tv_sec, &tm);
-    pos += snprintf(buf + pos, buflen - pos,
-                    "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-                    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                    tm.tm_hour, tm.tm_min, tm.tm_sec,
-                    tv.tv_usec / 1000);
+    pos = append_client_time(buf, buflen, pos);
   }
 
   if (use_account && from && cli_user(from) && IsAccount(from)) {
@@ -1198,7 +1398,7 @@ static char *format_message_tags_with_client_caps(char *buf, size_t buflen,
   int use_oper = feature_bool(FEAT_CAP_oper_tag)
       && CapHas(caps, CAP_DRAFT_OPERTAG) && oper_tag_eligible(from);
   int use_label = feature_bool(FEAT_CAP_labeled_response) &&
-                  CapHas(caps, CAP_LABELEDRESP) &&
+                  CapSetLabeledResponseInUse(caps) &&
                   to && MyConnect(to) && cli_label(to)[0] &&
                   !cli_label_responded(to);
   int use_batch = feature_bool(FEAT_CAP_batch) && CapHas(caps, CAP_BATCH) &&
@@ -1236,17 +1436,9 @@ static char *format_message_tags_with_client_caps(char *buf, size_t buflen,
   }
 
   if (use_time) {
-    struct timeval tv;
-    struct tm tm;
     if (pos > 1 && pos < (int)buflen - 1)
       buf[pos++] = ';';
-    client_tag_tv(&tv);
-    gmtime_r(&tv.tv_sec, &tm);
-    pos += snprintf(buf + pos, buflen - pos,
-                    "time=%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-                    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                    tm.tm_hour, tm.tm_min, tm.tm_sec,
-                    tv.tv_usec / 1000);
+    pos = append_client_time(buf, buflen, pos);
   }
 
   if (use_account && from && cli_user(from) && IsAccount(from)) {
@@ -1475,6 +1667,8 @@ void client_reconcile_sendq(struct Client *to)
   update_write(to);
 }
 
+static int batch_hold_take(struct Client *to, struct MsgBuf *mb);
+
 /** Try to send a buffer to a client, queueing it if needed.
  * @param[in,out] to Client to send message to.
  * @param[in] buf Message to send.
@@ -1531,6 +1725,9 @@ void send_buffer(struct Client* to, struct MsgBuf* buf, int prio)
           && CapOwnHas(to, cap_route_ctx.stc_skipcap))
         suppress_primary = 1;
     }
+    if (!suppress_primary && MyConnect(to) && con_batch_hold(cli_connect(to))
+        && batch_hold_take(to, buf))
+      return;   /* held for a deferred labeled batch (labeled_batch_defer()) */
     if (!suppress_primary) {
       msgq_add(&(cli_sendQ(to)), buf, prio);
       client_add_sendq(cli_connect(to), &send_queues);
@@ -1586,6 +1783,68 @@ void sendrawto_one(struct Client *to, const char *pattern, ...)
 
   send_buffer(to, mb, 0);
 
+  msgq_clean(mb);
+}
+
+/** Send a line (@a pattern carries its own prefix: ":<server> ...") to
+ * one local client, with the tags its capabilities call for
+ * (format_message_tags_for_ex() as for a line from this server: @label or
+ * the labeled-response @batch when answering a labeled command, @time
+ * under server-time; nothing else applies to a server source), put in
+ * front of the prefix.  For server lines written by hand --
+ * draft/account-registration's ":<server> REGISTER SUCCESS <account> :..."
+ * -- so a client that asked for no tags sees exactly what sendrawto_one()
+ * would send.
+ * @param[in] to Client to send to.
+ * @param[in] pattern Format string for the line. */
+void sendrawto_one_tags(struct Client *to, const char *pattern, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb;
+  char tagbuf[512];
+  char *tags;
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  tags = format_message_tags_for_ex(tagbuf, sizeof(tagbuf), &me, to, NULL);
+  if (tags)
+    mb = msgq_make(to, "%s%v", tags, &vd);
+  else
+    mb = msgq_make(to, "%v", &vd);
+  va_end(vd.vd_args);
+
+  send_buffer(to, mb, 0);
+  msgq_clean(mb);
+}
+
+/** Send a raw line (@a pattern carries its own prefix, and no tags) to a
+ * local client as part of the answer to the line it is handling: tagged
+ * with the innermost batch open on that answer -- the labeled batch
+ * (deferred or not: labeled_batch_defer()), or a typed batch nested in it
+ * -- else with the line's label while it is still to be answered (this
+ * line answers it), else bare.  A line sent outside any labeled answer
+ * goes out byte for byte as sendrawto_one() would send it.
+ * @param[in] to Client to send to.
+ * @param[in] pattern Format string for the line. */
+void sendrawto_one_answer(struct Client *to, const char *pattern, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb;
+  char tagbuf[128];
+
+  tagbuf[0] = '\0';
+  if (MyConnect(to) && batch_current_id(to)[0])
+    ircd_snprintf(NULL, tagbuf, sizeof(tagbuf), "@batch=%s ", batch_current_id(to));
+  else if (MyConnect(to) && cli_label(to)[0] && !cli_label_responded(to)
+           && feature_bool(FEAT_CAP_labeled_response) && LabeledResponseInUse(to)) {
+    ircd_snprintf(NULL, tagbuf, sizeof(tagbuf), "@label=%s ", cli_label(to));
+    cli_label_responded(to) = 1;
+  }
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  mb = msgq_make(cli_from(to), "%s%v", tagbuf, &vd);
+  va_end(vd.vd_args);
+  send_buffer(to, mb, 0);
   msgq_clean(mb);
 }
 
@@ -1742,6 +2001,168 @@ void sendcmdto_one_tags(struct Client *from, const char *cmd, const char *tok,
   msgq_clean(mb);
 }
 
+/** Tag one event's line for one local client, as a channel fan-out tags
+ * it: the msgid and @time the caller armed (sendcmdto_set_client_event),
+ * @account, the oper and bot tags, each on the recipient's own caps --
+ * never a batch the recipient has open nor its label.  With @a respond
+ * the line answers the recipient's own command and leads with that
+ * command's labeled-response @batch (the one labeled_batch_start()
+ * opened), else its pending @label, which it consumes (no ACK follows).
+ * @a client_tags, a delivered message's client-only tags, lead the
+ * region for a recipient with message-tags.
+ * @param[out] buf Buffer for the tag region, trailing space included.
+ * @param[in] buflen Size of \a buf.
+ * @param[in] from Client the event comes from.
+ * @param[in] to Local client the line is for.
+ * @param[in] respond Non-zero when the line answers \a to's own command.
+ * @param[in] client_tags Client-only tags to lead with, or NULL.
+ * @return \a buf, or NULL when the line carries no tags.
+ */
+static char *event_tags(char *buf, size_t buflen, struct Client *from,
+                        struct Client *to, int respond, const char *client_tags)
+{
+  char head[96];
+  char rest[256];
+  int flags;
+  int pos;
+
+  if (!MyConnect(to))
+    return NULL;
+
+  head[0] = '\0';
+  if (respond) {
+    if (cli_labeled_batch(to) && cli_batch_id(to)[0]
+        && feature_bool(FEAT_CAP_batch) && CapOwnHas(to, CAP_BATCH))
+      snprintf(head, sizeof(head), "batch=%s", cli_batch_id(to));
+    else if (feature_bool(FEAT_CAP_labeled_response) && LabeledResponseInUse(to)
+             && cli_label(to)[0] && !cli_label_responded(to)) {
+      snprintf(head, sizeof(head), "label=%s", cli_label(to));
+      cli_label_responded(to) = 1;   /* answered: no ACK (send_labeled_ack) */
+    }
+  }
+
+  /* format_message_tags_ex writes "@ " when its only flag found nothing
+   * to say (account-tag, from no account): that is no tags. */
+  flags = get_client_tag_flags(to, from, 0);
+  if (!flags || !format_message_tags_ex(rest, sizeof(rest), from, flags)
+      || rest[1] == ' ')
+    rest[0] = '\0';
+  if (!client_tags || !*client_tags || !CapOwnHas(to, CAP_MSGTAGS)
+      || strlen(client_tags) + sizeof(head) + sizeof(rest) + 4 > buflen)
+    client_tags = NULL;
+
+  if (!client_tags && !head[0] && !rest[0])
+    return NULL;
+
+  /* Each part fits: head and rest by their sizes, client_tags by the
+   * check above. */
+  pos = snprintf(buf, buflen, "@%s", client_tags ? client_tags : "");
+  if (head[0])
+    pos += snprintf(buf + pos, buflen - pos, "%s%s", pos > 1 ? ";" : "", head);
+  if (rest[0])   /* rest = "@...; " */
+    snprintf(buf + pos, buflen - pos, "%s%s", pos > 1 ? ";" : "", rest + 1);
+  else
+    snprintf(buf + pos, buflen - pos, " ");
+  return buf;
+}
+
+/** Send one event's line to a single local client, tagged as a channel
+ * fan-out tags it: the msgid and @time the caller armed
+ * (sendcmdto_set_client_event), @account, the oper and bot tags, each on
+ * the recipient's own caps.  Unlike sendcmdto_one_tags, the line joins
+ * no batch the recipient has open and takes none of its labels: an async
+ * LIST keeps cli_batch_id set across event-loop turns (sendcmdto_one),
+ * and a label left from the recipient's last command is not this line's.
+ * Only when @a respond -- the line answers the recipient's own command
+ * (its echo) -- does it carry that command's pending @label, or its
+ * @batch inside the labeled batch the command opened
+ * (labeled_batch_start), the same gate sendcmdto_one uses.
+ * @param[in] from Client the event comes from.
+ * @param[in] cmd Long name of command (used if \a to is a user).
+ * @param[in] tok Short name of command (used if \a to is a server).
+ * @param[in] to Destination of command.
+ * @param[in] respond Non-zero when the line answers \a to's own command.
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_one_event(struct Client *from, const char *cmd, const char *tok,
+                         struct Client *to, int respond, const char *pattern, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb;
+  char tagbuf[512];
+  const char *tags;
+  int prio;
+
+  to = cli_from(to);
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+
+  tags = event_tags(tagbuf, sizeof(tagbuf), from, to, respond, NULL);
+
+  if (tags)
+    mb = msgq_make(to, "%s%:#C %s %v", tags, from, IsServer(to) || IsMe(to) ? tok : cmd,
+                   &vd);
+  else
+    mb = msgq_make(to, "%:#C %s %v", from, IsServer(to) || IsMe(to) ? tok : cmd,
+                   &vd);
+
+  va_end(vd.vd_args);
+
+  /* Flush immediately for messages from U-lined servers (services) */
+  prio = (feature_bool(FEAT_FLUSH_ULINE_IMMEDIATE) && is_from_uline(from)) ? 1 : 0;
+
+  send_buffer(to, mb, prio);
+
+  msgq_clean(mb);
+}
+
+/** Deliver a message (PRIVMSG, NOTICE, TAGMSG) to a single local client
+ * as the delivered message, not as the answer to that client's own
+ * command: one it addressed to itself, or to its own bouncer session.
+ * Tagged as
+ * sendcmdto_one_event() tags an event (the msgid and @time the caller
+ * armed, @account, the oper and bot tags), led by the sender's
+ * client-only tags for a recipient with message-tags, and never with the
+ * recipient's pending @label or inside a batch it has open.  Per
+ * labeled-response, only the echo-message copy of a message to oneself
+ * may carry the label; without one, the command is answered by ACK.
+ * @param[in] from Client the message comes from.
+ * @param[in] cmd Long name of command.
+ * @param[in] tok Short name of command (unused: \a to is a client).
+ * @param[in] to Local client the message is delivered to.
+ * @param[in] client_tags The sender's client-only tags, or NULL.
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_one_delivery(struct Client *from, const char *cmd,
+                            const char *tok, struct Client *to,
+                            const char *client_tags, const char *pattern, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb;
+  char tagbuf[4608];
+  const char *tags;
+  int prio;
+
+  (void)tok;
+  to = cli_from(to);
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+
+  tags = event_tags(tagbuf, sizeof(tagbuf), from, to, 0, client_tags);
+  if (tags)
+    mb = msgq_make(to, "%s%:#C %s %v", tags, from, cmd, &vd);
+  else
+    mb = msgq_make(to, "%:#C %s %v", from, cmd, &vd);
+
+  va_end(vd.vd_args);
+
+  prio = (feature_bool(FEAT_FLUSH_ULINE_IMMEDIATE) && is_from_uline(from)) ? 1 : 0;
+  send_buffer(to, mb, prio);
+  msgq_clean(mb);
+}
+
 /** Send a (prefixed) command to a single client with message tags,
  * using a supplied msgid instead of generating one.
  * @param[in] from Client sending the command.
@@ -1810,7 +2231,7 @@ void sendcmdto_one_tags_with_client(struct Client *from,
   struct VarData vd;
   struct MsgBuf *mb;
   char tagbuf[4608];
-  char s2s_tagbuf[4256];     /* fits @A prefix + ,S + ,M + ,C<4095-byte client_tags> */
+  char s2s_tagbuf[4352];     /* fits @A prefix + ,S + ,H + ,M + ,F + ,C<4095-byte client_tags> */
   char *tags;
   int prio;
   int has_ctags = (client_tags && *client_tags);
@@ -1879,6 +2300,97 @@ void sendcmdto_one_tags_with_client(struct Client *from,
   s2s_msgid_override[0] = '\0';
   s2s_time_override = 0;
   s2s_ml_override[0] = '\0';
+  s2s_fallback_override[0] = '\0';
+  statusmsg_user_text = NULL;
+  statusmsg_is_notice = 0;
+}
+
+/** Send a line toward a server link with a stored row's client-only tags
+ * in the compact tag region: @A<time_ms><msgid>,C<client_tags> (W5 Task
+ * 2).  For the CH R line and the first CH B line a history responder
+ * sends, and for a middle hop relaying them on (forward_fed_reply): the
+ * row's own time and msgid stand in the @A part, so the receiver's stash
+ * holds that row's, not an unrelated event's.
+ *
+ * With tags and a compact msgid (the 14 bytes parse_server copies), the
+ * S2S msgid/time overrides are armed for one sendcmdto_one_tags_with_client
+ * call, which builds the tag region only when send_s2s_tags_on(to) -- a
+ * legacy link or P10_MESSAGE_TAGS off gets the bare line -- and clears
+ * those overrides either way.  They are armed directly, not through
+ * sendcmdto_set_s2s_tags: that also arms the client-facing event time
+ * (client_event_ms), which no send here consumes and which would then
+ * outlive this line.  Without tags, or with a msgid of another shape, the
+ * plain sendcmdto_one line goes, as before.
+ * @param[in] from Client sending the command.
+ * @param[in] cmd Long name of command.
+ * @param[in] tok Short name of command (the one a server link gets).
+ * @param[in] to Destination: a server link.
+ * @param[in] time_ms The row's time (epoch ms; 0 = the HLC's).
+ * @param[in] msgid The row's msgid.
+ * @param[in] client_tags The row's client-only tags (NULL/empty = none).
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_one_ctags(struct Client *from, const char *cmd, const char *tok,
+                         struct Client *to, uint64_t time_ms, const char *msgid,
+                         const char *client_tags, const char *pattern, ...)
+{
+  struct VarData vd;
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  if (client_tags && *client_tags && msgid && strlen(msgid) == 14) {
+    s2s_time_override = time_ms;
+    ircd_strncpy(s2s_msgid_override, msgid, sizeof(s2s_msgid_override));
+    sendcmdto_one_tags_with_client(from, cmd, tok, to, msgid, client_tags, "%v", &vd);
+  } else
+    sendcmdto_one(from, cmd, tok, to, "%v", &vd);
+  va_end(vd.vd_args);
+}
+
+/** Send a bouncer session copy toward a server link with its own time
+ * and msgid in the compact tag region, always: @A<time_ms><msgid>, and
+ * ,C<client_tags> behind it when there are any.  For BX E, the BX M
+ * start line, and a middle hop relaying either on.
+ *
+ * sendcmdto_one_ctags() builds the region only for a line that has
+ * client tags; a copy without them went out bare, and its receiver took
+ * the message's time from the msgid.  The msgid's time is the origin's
+ * clock, which the receiver never checks: when that clock runs too far
+ * ahead, every other line of the message has its time replaced on
+ * arrival (parse_server, #163) and the copy alone kept the peer's.  With
+ * the region on every copy, the copy's time goes through that same
+ * check.
+ *
+ * As there: a compact msgid (14 bytes) arms the S2S msgid/time overrides
+ * for one sendcmdto_one_tags_with_client call, which builds the region
+ * only when send_s2s_tags_on(to) and clears the overrides either way; a
+ * line without such a msgid ("*", none) is the plain sendcmdto_one line.
+ * @param[in] from Client sending the command.
+ * @param[in] cmd Long name of command.
+ * @param[in] tok Short name of command (the one a server link gets).
+ * @param[in] to Destination: a client behind a server link, or the link.
+ * @param[in] time_ms The message's time (epoch ms; 0 = the HLC's).
+ * @param[in] msgid The message's msgid.
+ * @param[in] client_tags The sender's client-only tags (NULL/empty = none).
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_one_region(struct Client *from, const char *cmd, const char *tok,
+                          struct Client *to, uint64_t time_ms, const char *msgid,
+                          const char *client_tags, const char *pattern, ...)
+{
+  struct VarData vd;
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  if (msgid && strlen(msgid) == 14) {
+    s2s_time_override = time_ms;
+    ircd_strncpy(s2s_msgid_override, msgid, sizeof(s2s_msgid_override));
+    sendcmdto_one_tags_with_client(from, cmd, tok, to, msgid,
+                                   (client_tags && *client_tags)
+                                   ? client_tags : NULL, "%v", &vd);
+  } else
+    sendcmdto_one(from, cmd, tok, to, "%v", &vd);
+  va_end(vd.vd_args);
 }
 
 /** Send a (prefixed) command to a single local client with message tags,
@@ -2171,8 +2683,11 @@ void sendcmdto_flag_serv_butone(struct Client *from, const char *cmd,
        * (server_finish_burst) will introduce this client to them as
        * part of its N loop.  Without this skip, in-flight relays from
        * other links during the gate window double-introduce users
-       * (collision-kill on the gate-held peer). */
-      if (IsBurstGated(lp->value.cptr))
+       * (collision-kill on the gate-held peer).  A KILL, a SQUIT and
+       * another server's EB/EA still go: each acts on what the peer
+       * already has, and the burst never re-sends it
+       * (bounce_burst_gate_passes()). */
+      if (IsBurstGated(lp->value.cptr) && !bounce_burst_gate_passes(tok))
         continue;
       if (mb_legacy && !IsIRCv3Aware(lp->value.cptr)) {
         send_mb = mb_legacy;
@@ -2182,7 +2697,10 @@ void sendcmdto_flag_serv_butone(struct Client *from, const char *cmd,
         send_mb_alias = mb_alias;
       }
 
-      if (send_mb_alias && lp->value.cptr == primary_dir)
+      /* Never an alias numeric toward a legacy link (see
+       * sendcmdto_serv_butone()). */
+      if (send_mb_alias && lp->value.cptr == primary_dir
+          && IsIRCv3Aware(lp->value.cptr))
         send_buffer(lp->value.cptr, send_mb_alias, 0);
       else
         send_buffer(lp->value.cptr, send_mb, 0);
@@ -2344,9 +2862,10 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
       if (one && lp->value.cptr == cli_from(one))
         continue;
       /* Burst-gate skip: peer is holding our burst; bulk server_finish_burst
-       * at gate release provides the consistent state snapshot.  See
+       * at gate release provides the consistent state snapshot.  A KILL,
+       * a SQUIT and another server's EB/EA still go.  See
        * sendcmdto_flag_serv_butone for the full rationale. */
-      if (IsBurstGated(lp->value.cptr))
+      if (IsBurstGated(lp->value.cptr) && !bounce_burst_gate_passes(tok))
         continue;
 
       /* Pick tagged or legacy variant per-peer. */
@@ -2358,7 +2877,13 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
         send_mb_alias = mb_alias;
       }
 
-      if (send_mb_alias && lp->value.cptr == primary_dir)
+      /* The alias's numeric only toward an IRCv3-aware link: a legacy
+       * server never learned the alias (BX C is fork-only) and answers a
+       * NICK from an unknown numeric with a KILL of it (parse.c), which
+       * ends the session.  Toward a legacy link the primary's own
+       * numeric goes instead (a desync at worst, never a KILL). */
+      if (send_mb_alias && lp->value.cptr == primary_dir
+          && IsIRCv3Aware(lp->value.cptr))
         send_buffer(lp->value.cptr, send_mb_alias, 0);
       else
         send_buffer(lp->value.cptr, send_mb, 0);
@@ -2634,7 +3159,11 @@ void sendcmdto_legacy_serv_butone(struct Client *from, const char *cmd,
       continue;
     if (IsBurstGated(lp->value.cptr))
       continue;
-    if (mb_alias && lp->value.cptr == primary_dir)
+    /* Every link here is legacy: it never learned the alias (BX C is
+     * fork-only) and KILLs an unknown numeric on N.  The primary's own
+     * numeric only. */
+    if (mb_alias && lp->value.cptr == primary_dir
+        && IsIRCv3Aware(lp->value.cptr))
       send_buffer(lp->value.cptr, mb_alias, 0);
     else
       send_buffer(lp->value.cptr, mb, 0);
@@ -2776,6 +3305,20 @@ void sendcmdto_common_channels_butone(struct Client *from, const char *cmd,
 }
 
 /** See include/send.h. */
+void sendcmdto_common_channels_but_devices(struct Client *from,
+                                           const char *cmd, const char *tok,
+                                           struct Client *one,
+                                           const char *pattern, ...)
+{
+  va_list ap;
+
+  (void)tok;
+  va_start(ap, pattern);
+  common_channels_vsend(from, cmd, one, 1, pattern, ap);
+  va_end(ap);
+}
+
+/** See include/send.h. */
 void sendcmdto_common_channels_but_session(struct Client *from,
                                            const char *cmd, const char *tok,
                                            const char *pattern, ...)
@@ -2806,10 +3349,60 @@ void sendcmdto_set_extra_withcap(int cap)
   sendcmdto_extra_withcap = cap;
 }
 
-void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd,
-                                      const char *tok, struct Client *one,
-                                      int withcap, int skipcap,
-                                      const char *pattern, ...)
+/** Whether @a to, a connection the channel walk did not pick -- the
+ * sender itself or one of its bouncer devices -- takes a channel-capab
+ * send: the same three filters as the walk, read from the connection's
+ * own caps (CapOwnHas(), as send_buffer()'s CapRouteContext check does).
+ * Each connection, a bouncer device included, has its own caps; a local
+ * client's cli_active mirrors them (bounce_recompute_session_caps()). */
+static int capab_own_wants(struct Client *to, int withcap, int skipcap,
+                           int extracap)
+{
+  if ((withcap != CAP_NONE) && !CapOwnHas(to, withcap))
+    return 0;
+  if ((skipcap != CAP_NONE) && CapOwnHas(to, skipcap))
+    return 0;
+  if ((extracap != CAP_NONE) && !CapOwnHas(to, extracap))
+    return 0;
+  return 1;
+}
+
+/** Queue one recipient's copy of a channel-capab send: the buffer with the
+ * tags @a to negotiated (built on first use into @a mb_cache), else the
+ * untagged @a mb. */
+static void capab_send_tagged(struct Client *to, struct Client *from,
+                              const char *cmd, struct MsgBuf *mb,
+                              struct MsgBuf **mb_cache,
+                              const char *pattern, va_list ap)
+{
+  struct VarData vd;
+  char tagbuf[128];
+  int flags = get_client_tag_flags(to, from, 0);
+
+  if (flags && !mb_cache[flags]
+      && format_message_tags_ex(tagbuf, sizeof(tagbuf), from, flags)) {
+    vd.vd_format = pattern;
+    va_copy(vd.vd_args, ap);
+    mb_cache[flags] = msgq_make(0, "%s%:#C %s %v", tagbuf, from, cmd, &vd);
+    va_end(vd.vd_args);
+  }
+  send_buffer(to, (flags && mb_cache[flags]) ? mb_cache[flags] : mb, 0);
+}
+
+/** The body of sendcmdto_common_channels_capab_butone() and
+ * sendcmdto_common_channels_capab_session(): @a from's line to the local
+ * members of its channels that pass the capability filters, each once,
+ * except @a one; to @a from itself when it is ours and not @a one; and,
+ * with @a devices positive, to every local bouncer device of @a from (an
+ * alias whose primary it is), whether or not it shares a channel with it;
+ * with @a devices negative, to none of them, even in a channel.
+ * Every copy carries the tags its recipient negotiated -- @a from's own
+ * too, which used to go untagged unless a member with the same tag set
+ * had been sent one first. */
+static void
+common_channels_capab_vsend(struct Client *from, const char *cmd,
+                            struct Client *one, int withcap, int skipcap,
+                            int devices, const char *pattern, va_list ap)
 {
   struct VarData vd;
   struct MsgBuf *mb;
@@ -2817,7 +3410,7 @@ void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd
   struct MsgBuf *mb_cache[TAGS_CACHE_SIZE] = {0};  /* Indexed by TAGS_* flag combinations */
   struct Membership *chan;
   struct Membership *member;
-  char tagbuf[128];
+  int extracap = sendcmdto_extra_withcap;
   int flags;
 
   assert(0 != from);
@@ -2826,13 +3419,13 @@ void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd
   assert(!IsServer(from) && !IsMe(from));
 
   vd.vd_format = pattern; /* set up the struct VarData for %v */
-
-  va_start(vd.vd_args, pattern);
-
+  va_copy(vd.vd_args, ap);
   /* build the base buffer (no tags) */
   mb = msgq_make(0, "%:#C %s %v", from, cmd, &vd);
   va_end(vd.vd_args);
 
+  /* Marks from itself: the walk never sends it a copy (it is a member of
+   * its own channels); the step after the walk does. */
   bump_sentalong(from);
 
   /* Set tag context for per-connection CAP routing */
@@ -2850,44 +3443,51 @@ void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd
          member = member->next_member) {
       if (!MyConnect(member->user)
           || member->user == one
-          || cli_sentalong(member->user) == sentalong_marker)
+          || cli_sentalong(member->user) == sentalong_marker
+          || (devices < 0 && IsBouncerAlias(member->user)
+              && cli_alias_primary(member->user) == from))
         continue;
       if ((withcap != CAP_NONE) && !CapActive(member->user, withcap))
         continue;
       if ((skipcap != CAP_NONE) && CapActive(member->user, skipcap))
         continue;
-      if ((sendcmdto_extra_withcap != CAP_NONE)
-          && !CapActive(member->user, sendcmdto_extra_withcap))
+      if ((extracap != CAP_NONE) && !CapActive(member->user, extracap))
         continue;
-      {
-        cli_sentalong(member->user) = sentalong_marker;
-        flags = get_client_tag_flags(member->user, from, 0);
-        if (flags) {
-          /* Build cached message buffer for this flag combination if needed */
-          if (!mb_cache[flags]) {
-            if (format_message_tags_ex(tagbuf, sizeof(tagbuf), from, flags)) {
-              va_start(vd.vd_args, pattern);
-              mb_cache[flags] = msgq_make(0, "%s%:#C %s %v", tagbuf, from, cmd, &vd);
-              va_end(vd.vd_args);
-            }
-          }
-          if (mb_cache[flags])
-            send_buffer(member->user, mb_cache[flags], 0);
-          else
-            send_buffer(member->user, mb, 0);
-        } else {
-          send_buffer(member->user, mb, 0);
-        }
-      }
+      cli_sentalong(member->user) = sentalong_marker;
+      capab_send_tagged(member->user, from, cmd, mb, mb_cache, pattern, ap);
     }
   }
 
-  if (MyConnect(from) && from != one) {
-    flags = get_client_tag_flags(from, from, 0);
-    if (flags && mb_cache[flags])
-      send_buffer(from, mb_cache[flags], 0);
-    else
-      send_buffer(from, mb, 0);
+  if (MyConnect(from) && from != one
+      && capab_own_wants(from, withcap, skipcap, extracap))
+    capab_send_tagged(from, from, cmd, mb, mb_cache, pattern, ap);
+
+  /* The devices of from's bouncer session on this server, found by their
+   * primary pointer rather than through the session record: the record is
+   * filed under the account, which the callers of this form have just
+   * changed (an account change) or whose sessions they have just ended (a
+   * logout).  A device of another server is that server's: the same line
+   * reaches it there.  A device sharing a channel with from was reached
+   * by the walk already (sentalong).  The walk costs a pass over the
+   * local clients, skipped when this server has no device at all
+   * (UserStats.local_aliases, kept by the bouncer's count rule); a device
+   * already leaving (FLAG_CLOSING) is skipped, as the session end's walk
+   * skips it. */
+  if (devices > 0 && UserStats.local_aliases) {
+    int i;
+
+    for (i = 0; i <= HighestFd; i++) {
+      struct Client *dev = LocalClientArray[i];
+
+      if (!dev || dev == from || dev == one || !IsUser(dev)
+          || !IsBouncerAlias(dev) || HasFlag(dev, FLAG_CLOSING)
+          || cli_alias_primary(dev) != from
+          || cli_sentalong(dev) == sentalong_marker
+          || !capab_own_wants(dev, withcap, skipcap, extracap))
+        continue;
+      cli_sentalong(dev) = sentalong_marker;
+      capab_send_tagged(dev, from, cmd, mb, mb_cache, pattern, ap);
+    }
   }
 
   /* Clear cap route context */
@@ -2903,19 +3503,59 @@ void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd
   sendcmdto_extra_withcap = CAP_NONE;
 }
 
-/** Send a (prefixed) command to all local users on a channel.
- * @param[in] from Client originating the command.
- * @param[in] cmd Long name of command.
- * @param[in] tok Short name of command (ignored).
- * @param[in] to Destination channel.
- * @param[in] one Client direction to skip (or NULL).
- * @param[in] skip Bitmask of SKIP_DEAF, SKIP_NONOPS, SKIP_NONVOICES indicating which clients to skip.
- * @param[in] pattern Format string for command arguments.
- */
-void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
-				      const char *tok, struct Channel *to,
-				      struct Client *one, unsigned int skip,
+void sendcmdto_common_channels_capab_butone(struct Client *from, const char *cmd,
+                                      const char *tok, struct Client *one,
+                                      int withcap, int skipcap,
                                       const char *pattern, ...)
+{
+  va_list ap;
+
+  (void)tok;
+  va_start(ap, pattern);
+  common_channels_capab_vsend(from, cmd, one, withcap, skipcap, 0, pattern, ap);
+  va_end(ap);
+}
+
+/** See include/send.h. */
+void sendcmdto_common_channels_capab_but_session(struct Client *from,
+                                                 const char *cmd,
+                                                 const char *tok,
+                                                 int withcap, int skipcap,
+                                                 const char *pattern, ...)
+{
+  va_list ap;
+
+  (void)tok;
+  va_start(ap, pattern);
+  common_channels_capab_vsend(from, cmd, from, withcap, skipcap, -1,
+                              pattern, ap);
+  va_end(ap);
+}
+
+/** See include/send.h. */
+void sendcmdto_common_channels_capab_session(struct Client *from,
+                                             const char *cmd, const char *tok,
+                                             int withcap,
+                                             const char *pattern, ...)
+{
+  va_list ap;
+
+  (void)tok;
+  va_start(ap, pattern);
+  common_channels_capab_vsend(from, cmd, NULL, withcap, CAP_NONE, 1, pattern, ap);
+  va_end(ap);
+}
+
+/** The body of sendcmdto_channel_butserv_butone() and
+ * sendcmdto_channel_butserv_respond(): @a from's line to the local
+ * members of @a to, except @a one and those @a skip rules out.  The copy
+ * to @a asker, when it is one of them, answers its command
+ * (event_tags(): its labeled-response @batch or pending @label).
+ * @a pattern's arguments come as @a ap, copied for each buffer built. */
+static void
+channel_butserv_vsend(struct Client *from, const char *cmd, struct Channel *to,
+                      struct Client *one, struct Client *asker,
+                      unsigned int skip, const char *pattern, va_list ap)
 {
   struct VarData vd;
   struct MsgBuf *mb;
@@ -2926,7 +3566,7 @@ void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
   int flags;
 
   vd.vd_format = pattern; /* set up the struct VarData for %v */
-  va_start(vd.vd_args, pattern);
+  va_copy(vd.vd_args, ap);
 
   /* build the base buffer (no tags) */
   mb = msgq_make(0, "%:#C %s %v", from, cmd, &vd);
@@ -2947,14 +3587,31 @@ void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
         || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
         || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member))
         || (skip & SKIP_CHGHOST && CapActive(member->user, CAP_CHGHOST))
+        || (skip & SKIP_SESSION && one && IsBouncerAlias(member->user)
+            && cli_alias_primary(member->user) == one)
         || !persistence_channel_visible(member->user, to->chname))
         continue;
+    if (member->user == asker) {
+      /* The asker's own copy: its tags for itself, never the cache's. */
+      char atags[512];
+      struct MsgBuf *amb;
+
+      va_copy(vd.vd_args, ap);
+      if (event_tags(atags, sizeof(atags), from, asker, 1, NULL))
+        amb = msgq_make(0, "%s%:#C %s %v", atags, from, cmd, &vd);
+      else
+        amb = msgq_make(0, "%:#C %s %v", from, cmd, &vd);
+      va_end(vd.vd_args);
+      send_buffer(asker, amb, 0);
+      msgq_clean(amb);
+      continue;
+    }
     flags = get_client_tag_flags(member->user, from, 0);
     if (flags) {
       /* Build cached message buffer for this flag combination if needed */
       if (!mb_cache[flags]) {
         if (format_message_tags_ex(tagbuf, sizeof(tagbuf), from, flags)) {
-          va_start(vd.vd_args, pattern);
+          va_copy(vd.vd_args, ap);
           mb_cache[flags] = msgq_make(0, "%s%:#C %s %v", tagbuf, from, cmd, &vd);
           va_end(vd.vd_args);
         }
@@ -2976,6 +3633,87 @@ void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
     if (mb_cache[flags])
       msgq_clean(mb_cache[flags]);
   }
+}
+
+/** Send a (prefixed) command to all local users on a channel.
+ * @param[in] from Client originating the command.
+ * @param[in] cmd Long name of command.
+ * @param[in] tok Short name of command (ignored).
+ * @param[in] to Destination channel.
+ * @param[in] one Client direction to skip (or NULL).
+ * @param[in] skip Bitmask of SKIP_DEAF, SKIP_NONOPS, SKIP_NONVOICES indicating which clients to skip.
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
+				      const char *tok, struct Channel *to,
+				      struct Client *one, unsigned int skip,
+                                      const char *pattern, ...)
+{
+  va_list ap;
+
+  va_start(ap, pattern);
+  channel_butserv_vsend(from, cmd, to, one, NULL, skip, pattern, ap);
+  va_end(ap);
+}
+
+/** Send a channel event a client's own command caused to all local users
+ * on the channel, as sendcmdto_channel_butserv_butone() does (skipping
+ * nobody), the copy to @a asker answering that command: it carries the
+ * command's labeled-response @batch, or its pending @label (consumed, so
+ * no ACK follows).  The other members' copies, a bouncer sibling of
+ * @a asker's included, are tagged as before.
+ * @param[in] from Client originating the event.
+ * @param[in] cmd Long name of command.
+ * @param[in] tok Short name of command (ignored).
+ * @param[in] to Destination channel.
+ * @param[in] asker The local connection whose command this answers, or
+ *   NULL (then the same as sendcmdto_channel_butserv_butone()).
+ * @param[in] skip Bitmask of SKIP_* flags, as for
+ *   sendcmdto_channel_butserv_butone().
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_channel_butserv_respond(struct Client *from, const char *cmd,
+                                       const char *tok, struct Channel *to,
+                                       struct Client *asker, unsigned int skip,
+                                       const char *pattern, ...)
+{
+  va_list ap;
+
+  (void)tok;
+  va_start(ap, pattern);
+  channel_butserv_vsend(from, cmd, to, NULL,
+                        (asker && MyConnect(asker)) ? asker : NULL, skip,
+                        pattern, ap);
+  va_end(ap);
+}
+
+/** Open a labeled-response batch for a command naming a comma-separated
+ * list of targets, when it names two or more different ones: each gets
+ * a line of its own.  For one target the single line carries the label
+ * itself, and for none the command is answered by ACK (or its error).
+ * @param[in] sptr Local client whose command it is.
+ * @param[in] list The target list ("#a,#b").
+ * @return Non-zero if a batch was opened (labeled_batch_start()).
+ */
+int labeled_batch_start_list(struct Client *sptr, const char *list)
+{
+  const char *first = NULL, *p;
+  size_t first_len = 0;
+
+  for (p = list; p && *p; ) {
+    const char *end = strchr(p, ',');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+
+    if (len) {
+      if (!first) {
+        first = p;
+        first_len = len;
+      } else if (len != first_len || ircd_strncmp(p, first, len))
+        return labeled_batch_start(sptr);
+    }
+    p = end ? end + 1 : NULL;
+  }
+  return 0;
 }
 
 /** Send a (prefixed) command to all local users on a channel with or without
@@ -3026,6 +3764,8 @@ void sendcmdto_channel_capab_butserv_butone(struct Client *from, const char *cmd
         || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
         || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member))
         || (skip & SKIP_CHGHOST && CapActive(member->user, CAP_CHGHOST))
+        || (skip & SKIP_SESSION && one && IsBouncerAlias(member->user)
+            && cli_alias_primary(member->user) == one)
         || !persistence_channel_visible(member->user, to->chname))
         continue;
     if ((withcap != CAP_NONE) && !CapActive(member->user, withcap))
@@ -3136,6 +3876,13 @@ void sendcmdto_channel_client_tags(struct Client *from, const char *cmd,
  * @param[in] one Client direction to skip (or NULL).
  * @param[in] skip Bitmask of SKIP_NONOPS and SKIP_NONVOICES indicating which clients to skip.
  * @param[in] pattern Format string for command arguments.
+ *
+ * With sendcmdto_want_s2s_tags(1) armed (and P10_MESSAGE_TAGS on), the
+ * line toward an IRCv3-aware link carries the compact tag region, built
+ * by format_s2s_tags() from the armed overrides (sendcmdto_set_s2s_tags:
+ * the event's time and msgid) exactly as sendcmdto_serv_butone() builds
+ * it; a legacy link gets the bare line.  Without it the line is bare, as
+ * before.  The overrides are cleared either way.
  */
 void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
                                       const char *tok, struct Channel *to,
@@ -3145,9 +3892,14 @@ void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
   struct VarData vd;
   struct MsgBuf *serv_mb;
   struct MsgBuf *serv_mb_alias = NULL;
+  struct MsgBuf *tag_mb = NULL;
+  struct MsgBuf *tag_mb_alias = NULL;
   struct Membership *member;
   struct Client *alias_from = NULL;
   struct Client *primary_dir = NULL;
+  int want_tags = s2s_want_tags;
+
+  s2s_want_tags = 0;
 
   /* Split S2S delivery for aliases (see sendcmdto_serv_butone) */
   if (s2s_alias_source) {
@@ -3172,6 +3924,30 @@ void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
     va_end(vd.vd_args);
   }
 
+  /* The tagged variant for IRCv3-aware links (see the doc comment). */
+  if (want_tags && feature_bool(FEAT_P10_MESSAGE_TAGS)) {
+    char s2s_tagbuf[128];
+    struct Client *tag_cptr = s2s_cptr_override ? s2s_cptr_override
+                            : (MyConnect(from) ? NULL : cli_from(from));
+    s2s_cptr_override = NULL;
+    if (format_s2s_tags(s2s_tagbuf, sizeof(s2s_tagbuf), tag_cptr, NULL, 0)) {
+      va_start(vd.vd_args, pattern);
+      tag_mb = msgq_make(&me, "%s%:#C %s %v", s2s_tagbuf, from, tok, &vd);
+      va_end(vd.vd_args);
+      if (alias_from) {
+        va_start(vd.vd_args, pattern);
+        tag_mb_alias = msgq_make(&me, "%s%:#C %s %v", s2s_tagbuf, alias_from, tok, &vd);
+        va_end(vd.vd_args);
+      }
+    }
+  }
+  /* Nothing else here reads the overrides: clear them, used or not, so
+   * they never stamp a later, unrelated server-bound line. */
+  s2s_cptr_override = NULL;
+  s2s_msgid_override[0] = '\0';
+  s2s_time_override = 0;
+  s2s_client_tags_override = NULL;
+
   /* send the buffer to each server */
   bump_sentalong(one);
   cli_sentalong(from) = sentalong_marker;
@@ -3185,16 +3961,217 @@ void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
         || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member)))
       continue;
     cli_sentalong(member->user) = sentalong_marker;
-    if (serv_mb_alias && cli_from(member->user) == primary_dir)
-      send_buffer(member->user, serv_mb_alias, 0);
-    else
+    if (IsIRCv3Aware(cli_from(member->user))) {
+      if (serv_mb_alias && cli_from(member->user) == primary_dir)
+        send_buffer(member->user, tag_mb_alias ? tag_mb_alias : serv_mb_alias, 0);
+      else
+        send_buffer(member->user, tag_mb ? tag_mb : serv_mb, 0);
+    } else
       send_buffer(member->user, serv_mb, 0);
   }
   msgq_clean(serv_mb);
   if (serv_mb_alias)
     msgq_clean(serv_mb_alias);
+  if (tag_mb)
+    msgq_clean(tag_mb);
+  if (tag_mb_alias)
+    msgq_clean(tag_mb_alias);
 }
 
+/** Send a fork-only channel line to every IRCv3-aware server link with a
+ * member of \a to behind it (W5 Task 13), once per link.
+ *
+ * Who gets it: a direct server link is sent the line when some member of
+ * \a to is not ours (MyConnect members are this server's to deliver), not
+ * a zombie, reached through that link (whose fd is open), and -- with
+ * SKIP_DEAF in \a skip -- not deaf (+d); never the link toward \a one
+ * (bump_sentalong), never a legacy (!IsIRCv3Aware) link and never a link
+ * whose burst is still gated.  No local client is sent anything.
+ *
+ * That is the receiving server's own delivery predicate for a channel
+ * TAGMSG (sendcmdto_channel_client_tags skips deaf members and nothing
+ * else a remote server can know), so every server whose local delivery
+ * would reach a member is routed the line, and every server whose receive
+ * window is open (channel_has_local_member: non-zombie, MyConnect, not
+ * deaf, no positive SILENCE -- a subset) is too.  A bursting link is not
+ * skipped: TAGMSG never skipped one.
+ *
+ * The lines are built exactly as sendcmdto_serv_butone_v3() builds them
+ * (its alias preamble and tag block, verbatim): the tagged variant -- the
+ * armed msgid/time, or the stash of the link \a one's line came on through
+ * s2s_cptr_override, and ,C from sendcmdto_set_s2s_client_tags() -- when
+ * sendcmdto_want_s2s_tags(1) was armed and P10_MESSAGE_TAGS is on, else
+ * the plain line.  An alias \a from goes as its primary, and as itself
+ * toward the primary's own direction (no fake direction there).  Every S2S
+ * override it may read is cleared whether or not a link got the line.
+ *
+ * @param[in] from Client originating the command.
+ * @param[in] cmd Long name of command (ignored).
+ * @param[in] tok Short name of command.
+ * @param[in] to Destination channel.
+ * @param[in] one Client direction to skip (or NULL).
+ * @param[in] skip SKIP_DEAF, or 0.
+ * @param[in] pattern Format string for command arguments.
+ */
+void sendcmdto_channel_serv_butone_v3(struct Client *from, const char *cmd,
+                                      const char *tok, struct Channel *to,
+                                      struct Client *one, unsigned int skip,
+                                      const char *pattern, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb = NULL;
+  struct MsgBuf *mb_alias = NULL;
+  struct Membership *member;
+  struct Client *alias_from = NULL;
+  struct Client *primary_dir = NULL;
+
+  if (s2s_alias_source) {
+    alias_from = s2s_alias_source;
+    s2s_alias_source = NULL;
+    primary_dir = MyConnect(from) ? NULL : cli_from(from);
+  } else if (IsBouncerAlias(from) && cli_alias_primary(from)) {
+    alias_from = from;
+    from = cli_alias_primary(from);
+    primary_dir = MyConnect(from) ? NULL : cli_from(from);
+  }
+
+  vd.vd_format = pattern;
+
+  {
+    int want_tags = s2s_want_tags;
+    s2s_want_tags = 0;
+
+    if (want_tags && feature_bool(FEAT_P10_MESSAGE_TAGS)) {
+      if (s2s_raw_tags[0]) {
+        va_start(vd.vd_args, pattern);
+        mb = msgq_make(&me, "%s%C %s %v", s2s_raw_tags, from, tok, &vd);
+        va_end(vd.vd_args);
+        if (alias_from) {
+          va_start(vd.vd_args, pattern);
+          mb_alias = msgq_make(&me, "%s%C %s %v", s2s_raw_tags, alias_from, tok, &vd);
+          va_end(vd.vd_args);
+        }
+        s2s_raw_tags[0] = '\0';
+        s2s_cptr_override = NULL;
+        s2s_msgid_override[0] = '\0';
+        s2s_sessid_override[0] = '\0';
+        s2s_held_override = '\0';
+        s2s_time_override = 0;
+        s2s_client_tags_override = NULL;  /* no ,C slot on this path; clear unconsumed */
+      } else {
+        struct Client *tag_cptr = s2s_cptr_override ? s2s_cptr_override
+                                : (MyConnect(from) ? NULL : cli_from(from));
+        s2s_cptr_override = NULL;
+        if (s2s_client_tags_override) {
+          /* Client-only tags ride ,C (audit 0.1); sized as in
+           * sendcmdto_serv_butone_v3(). */
+          char s2s_tagbuf_ctags[4200];
+          const char *ctags = s2s_client_tags_override;
+          s2s_client_tags_override = NULL;  /* consumed */
+          if (format_s2s_tags_with_client(s2s_tagbuf_ctags, sizeof(s2s_tagbuf_ctags),
+                                          tag_cptr, ctags, NULL, 0)) {
+            va_start(vd.vd_args, pattern);
+            mb = msgq_make(&me, "%s%C %s %v", s2s_tagbuf_ctags, from, tok, &vd);
+            va_end(vd.vd_args);
+            if (alias_from) {
+              va_start(vd.vd_args, pattern);
+              mb_alias = msgq_make(&me, "%s%C %s %v", s2s_tagbuf_ctags, alias_from, tok, &vd);
+              va_end(vd.vd_args);
+            }
+          }
+        } else {
+          char s2s_tagbuf[128];
+          if (format_s2s_tags(s2s_tagbuf, sizeof(s2s_tagbuf), tag_cptr, NULL, 0)) {
+            va_start(vd.vd_args, pattern);
+            mb = msgq_make(&me, "%s%C %s %v", s2s_tagbuf, from, tok, &vd);
+            va_end(vd.vd_args);
+            if (alias_from) {
+              va_start(vd.vd_args, pattern);
+              mb_alias = msgq_make(&me, "%s%C %s %v", s2s_tagbuf, alias_from, tok, &vd);
+              va_end(vd.vd_args);
+            }
+          }
+        }
+        s2s_msgid_override[0] = '\0';
+        s2s_time_override = 0;
+      }
+    } else {
+      /* No tagged variant was built, so nothing consumed the overrides:
+       * clear them, or they ride the next server-bound emit (see
+       * sendcmdto_serv_butone_v3()). */
+      s2s_cptr_override = NULL;
+      s2s_raw_tags[0] = '\0';
+      s2s_msgid_override[0] = '\0';
+      s2s_sessid_override[0] = '\0';
+      s2s_held_override = '\0';
+      s2s_time_override = 0;
+      s2s_client_tags_override = NULL;  /* no tagged variant built; clear unconsumed */
+    }
+  }
+
+  if (!mb) {
+    va_start(vd.vd_args, pattern);
+    mb = msgq_make(&me, "%C %s %v", from, tok, &vd);
+    va_end(vd.vd_args);
+    if (alias_from) {
+      va_start(vd.vd_args, pattern);
+      mb_alias = msgq_make(&me, "%C %s %v", alias_from, tok, &vd);
+      va_end(vd.vd_args);
+    }
+  }
+
+  /* Member-routed dispatch: each link once (a remote member's sentalong
+   * is its link's), and only an IRCv3-aware, ungated link is sent it. */
+  bump_sentalong(one);
+  for (member = to->members; member; member = member->next_member) {
+    struct Client *link;
+
+    if (MyConnect(member->user) || IsZombie(member))
+      continue;
+    if ((skip & SKIP_DEAF) && IsDeaf(member->user))
+      continue;
+    link = cli_from(member->user);
+    if (cli_fd(link) < 0 || cli_sentalong(member->user) == sentalong_marker)
+      continue;
+    cli_sentalong(member->user) = sentalong_marker;
+    if (!IsIRCv3Aware(link) || IsBurstGated(link))
+      continue;
+    if (mb_alias && link == primary_dir)
+      send_buffer(link, mb_alias, 0);
+    else
+      send_buffer(link, mb, 0);
+  }
+
+  msgq_clean(mb);
+  if (mb_alias)
+    msgq_clean(mb_alias);
+}
+
+
+/** Whether a channel message from \a from skips \a member: a zombie (no
+ * longer a reader), a member the \a skip flags leave out (SKIP_DEAF: +d;
+ * SKIP_BURST: behind a server still bursting; SKIP_NONOPS / NONHOPS /
+ * NONVOICES), or one whose SILENCE list matches \a from when
+ * SILENCE_CHANMSGS is on.  The member filter of sendcmdto_channel_butone()
+ * and sendcmdto_channel_butone_with_client_tags(), the channel relay's
+ * sends; multiline delivery (m_batch.c) uses it too, so a batch reaches
+ * the members a single line reaches.
+ * @param[in] from The message's source (the face: an alias's primary).
+ * @param[in] member The channel member.
+ * @param[in] skip Bitmask of SKIP_* flags.
+ * @return Non-zero when the member does not get the message.
+ */
+int channel_member_skipped(struct Client *from, struct Membership *member,
+                           unsigned int skip)
+{
+  return IsZombie(member) ||
+         (skip & SKIP_DEAF && IsDeaf(member->user)) ||
+         (skip & SKIP_NONOPS && !IsChanOp(member)) ||
+         (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member)) ||
+         (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member) && !HasVoice(member)) ||
+         (skip & SKIP_BURST && IsBurstOrBurstAck(cli_from(member->user))) ||
+         (is_silenced(from, member->user, 1));
+}
 
 /** Send a (prefixed) command to all users on this channel, except for
  * \a one and those matching \a skip.
@@ -3233,6 +4210,12 @@ void sendcmdto_channel_butone(struct Client *from, const char *cmd,
   int tflags;
 
   vd.vd_format = pattern;
+
+  /* A status message goes only through
+   * sendcmdto_channel_butone_with_client_tags(): never deliver this line
+   * as one (see statusmsg_user_text). */
+  statusmsg_user_text = NULL;
+  statusmsg_is_notice = 0;
 
   /* Consume alias source override for split S2S delivery.
    * When set, we build two S2S buffers: primary numeric for most servers,
@@ -3318,13 +4301,7 @@ void sendcmdto_channel_butone(struct Client *from, const char *cmd,
   bump_sentalong(one);
   for (member = to->members; member; member = member->next_member) {
     /* skip one, zombies, and deaf users... */
-    if (IsZombie(member) ||
-        (skip & SKIP_DEAF && IsDeaf(member->user)) ||
-        (skip & SKIP_NONOPS && !IsChanOp(member)) ||
-        (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member)) ||
-        (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member) && !HasVoice(member)) ||
-        (skip & SKIP_BURST && IsBurstOrBurstAck(cli_from(member->user))) ||
-        (is_silenced(from, member->user, 1)) ||
+    if (channel_member_skipped(from, member, skip) ||
         (cli_fd(cli_from(member->user)) < 0 && !MyConnect(member->user)) ||
         cli_sentalong(member->user) == sentalong_marker)
       continue;
@@ -3360,7 +4337,7 @@ void sendcmdto_channel_butone(struct Client *from, const char *cmd,
       struct Client *link = cli_from(member->user);
       if (serv_mb_legacy && !IsIRCv3Aware(link))
         send_buffer(member->user, serv_mb_legacy, 0);
-      else if (serv_mb_alias && link == primary_dir)
+      else if (serv_mb_alias && link == primary_dir && IsIRCv3Aware(link))
         send_buffer(member->user, serv_mb_alias, 0);
       else
         send_buffer(member->user, serv_mb, 0);
@@ -3439,8 +4416,24 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
   char s2s_tagbuf_v3[4200];     /* fits @A prefix + ,C<4094-byte client_tags> */
   char userfmt_tags[64];
   int has_ctags = (client_tags && *client_tags);
+  const char *sm_text = statusmsg_user_text;   /* #226, see below */
+  int sm_notice = statusmsg_is_notice;
+  char sm_status = '\0';
+  /* The status message as the PRIVMSG/NOTICE it is, for links that
+   * announced 'S' (FLAG_STATUSMSG_AWARE): "<tags,P<status>> <from> P|O
+   * <chan> :<sm_text>", from the sender and, toward the primary's
+   * direction, from the alias.  The ,C variant when there are client
+   * tags: every link it goes to is IRCv3-aware. */
+  struct MsgBuf *sm_mb = NULL, *sm_mb_alias = NULL;
+  char sm_tagbuf[sizeof(s2s_tagbuf_v3) + 8];
+  char wall_tagbuf[sizeof(s2s_tagbuf) + 8];
+  char wall_tagbuf_v3[sizeof(s2s_tagbuf_v3) + 8];
+  const char *wtags = s2s_tagbuf;        /* the wall line's tag region */
+  const char *wtags_v3 = s2s_tagbuf_v3;
 
   vd.vd_format = pattern;
+  statusmsg_user_text = NULL;
+  statusmsg_is_notice = 0;
 
   /* Consume alias source override for split S2S delivery */
   alias_from = s2s_alias_source;
@@ -3460,17 +4453,37 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
   userfmt = "%:#C %s %v";
   if (skip & (SKIP_NONOPS | SKIP_NONHOPS | SKIP_NONVOICES)) {
     usercmd = MSG_NOTICE;
-    if (skip & SKIP_NONVOICES)
+    if (skip & SKIP_NONVOICES) {
       userfmt = "%:#C %s +%v";
-    else if (skip & SKIP_NONHOPS)
+      sm_status = '+';
+    } else if (skip & SKIP_NONHOPS) {
       userfmt = "%:#C %s %%%v";
-    else
+      sm_status = '%';
+    } else {
       userfmt = "%:#C %s @%v";
+      sm_status = '@';
+    }
   }
+  /* A status-message PRIVMSG (#226): the wall line goes to servers as it
+   * is (the "<status> " lead in its text, ,P toward IRCv3-aware links),
+   * and local members get ":<from> PRIVMSG <status><chan> :<sm_text>"
+   * instead of the NOTICE.  Only for a wall command's status filter. */
+  if (!sm_status)
+    sm_text = NULL;
+  else if (sm_text)
+    usercmd = sm_notice ? MSG_NOTICE : MSG_PRIVATE;
+  /* With no status message here (no wall status filter, or nothing
+   * armed) no line carries a ,P mark: an arm paired with an ordinary
+   * channel send would otherwise mark a P line. */
 
-  va_start(vd.vd_args, pattern);
-  user_mb = msgq_make(0, userfmt, from, usercmd, &vd);
-  va_end(vd.vd_args);
+  if (sm_text)
+    user_mb = msgq_make(0, "%:#C %s %c%s :%s", from, usercmd, sm_status,
+                        to->chname, sm_text);
+  else {
+    va_start(vd.vd_args, pattern);
+    user_mb = msgq_make(0, userfmt, from, usercmd, &vd);
+    va_end(vd.vd_args);
+  }
 
   /* Prepare tagged format string */
   ircd_snprintf(0, userfmt_tags, sizeof(userfmt_tags), "%%s%s", userfmt);
@@ -3514,9 +4527,37 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
     } else if (format_s2s_tags(s2s_tagbuf, sizeof(s2s_tagbuf), cptr, NULL, 0))
       has_prefix = 1;
 
+    /* A status message: the PRIVMSG/NOTICE form's tags (,P<status>)
+     * from the region just formatted, so both forms carry one msgid and
+     * time; then the wall line's own (,P for a PRIVMSG -- a NOTICE's
+     * wall line is the NOTICE form itself -- else unchanged).  With
+     * no tag region (tags off) every link gets the wall line. */
+    if (has_prefix && sm_text) {
+      char seg[4] = { ',', 'P', sm_status, '\0' };
+
+      if (s2s_tags_insert_seg(sm_tagbuf, sizeof(sm_tagbuf),
+                              has_ctags ? s2s_tagbuf_v3 : s2s_tagbuf, seg) == 0) {
+        const char *smtok = sm_notice ? TOK_NOTICE : TOK_PRIVATE;
+
+        sm_mb = msgq_make(&me, "%s%C %s %s :%s", sm_tagbuf, from, smtok,
+                          to->chname, sm_text);
+        if (alias_from)
+          sm_mb_alias = msgq_make(&me, "%s%C %s %s :%s", sm_tagbuf, alias_from,
+                                  smtok, to->chname, sm_text);
+      }
+    }
+    if (has_prefix && sm_text && !sm_notice) {
+      if (s2s_tags_insert_seg(wall_tagbuf, sizeof(wall_tagbuf), s2s_tagbuf, ",P") == 0)
+        wtags = wall_tagbuf;
+      if (has_ctags
+          && s2s_tags_insert_seg(wall_tagbuf_v3, sizeof(wall_tagbuf_v3),
+                                 s2s_tagbuf_v3, ",P") == 0)
+        wtags_v3 = wall_tagbuf_v3;
+    }
+
     if (has_prefix) {
       va_start(vd.vd_args, pattern);
-      serv_mb_tags = msgq_make(&me, "%s%C %s %v", s2s_tagbuf, from, tok, &vd);
+      serv_mb_tags = msgq_make(&me, "%s%C %s %v", wtags, from, tok, &vd);
       va_end(vd.vd_args);
       serv_mb = serv_mb_tags;
 
@@ -3526,7 +4567,7 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
 
       if (has_ctags) {
         va_start(vd.vd_args, pattern);
-        serv_mb_v3 = msgq_make(&me, "%s%C %s %v", s2s_tagbuf_v3, from, tok, &vd);
+        serv_mb_v3 = msgq_make(&me, "%s%C %s %v", wtags_v3, from, tok, &vd);
         va_end(vd.vd_args);
       }
     } else {
@@ -3543,7 +4584,7 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
   if (alias_from) {
     va_start(vd.vd_args, pattern);
     if (serv_mb_tags)
-      serv_mb_alias = msgq_make(&me, "%s%C %s %v", s2s_tagbuf, alias_from, tok, &vd);
+      serv_mb_alias = msgq_make(&me, "%s%C %s %v", wtags, alias_from, tok, &vd);
     else
       serv_mb_alias = msgq_make(&me, "%C %s %v", alias_from, tok, &vd);
     va_end(vd.vd_args);
@@ -3552,7 +4593,7 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
      * the v3 prefix was successfully built above. */
     if (serv_mb_v3) {
       va_start(vd.vd_args, pattern);
-      serv_mb_alias_v3 = msgq_make(&me, "%s%C %s %v", s2s_tagbuf_v3, alias_from, tok, &vd);
+      serv_mb_alias_v3 = msgq_make(&me, "%s%C %s %v", wtags_v3, alias_from, tok, &vd);
       va_end(vd.vd_args);
     }
   }
@@ -3561,13 +4602,7 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
   bump_sentalong(one);
   for (member = to->members; member; member = member->next_member) {
     /* skip one, zombies, and deaf users... */
-    if (IsZombie(member) ||
-        (skip & SKIP_DEAF && IsDeaf(member->user)) ||
-        (skip & SKIP_NONOPS && !IsChanOp(member)) ||
-        (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member)) ||
-        (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member) && !HasVoice(member)) ||
-        (skip & SKIP_BURST && IsBurstOrBurstAck(cli_from(member->user))) ||
-        (is_silenced(from, member->user, 1)) ||
+    if (channel_member_skipped(from, member, skip) ||
         (cli_fd(cli_from(member->user)) < 0 && !MyConnect(member->user)) ||
         cli_sentalong(member->user) == sentalong_marker)
       continue;
@@ -3580,9 +4615,14 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
       if (CapOwnHas(member->user, CAP_MSGTAGS) && client_tags && *client_tags) {
         /* Build message with client-only tags + server tags for this recipient */
         if (format_message_tags_with_client(tagbuf, sizeof(tagbuf), from, member->user, client_tags)) {
-          va_start(vd.vd_args, pattern);
-          user_mb_tags = msgq_make(0, userfmt_tags, tagbuf, from, usercmd, &vd);
-          va_end(vd.vd_args);
+          if (sm_text)
+            user_mb_tags = msgq_make(0, "%s%:#C %s %c%s :%s", tagbuf, from, usercmd,
+                                     sm_status, to->chname, sm_text);
+          else {
+            va_start(vd.vd_args, pattern);
+            user_mb_tags = msgq_make(0, userfmt_tags, tagbuf, from, usercmd, &vd);
+            va_end(vd.vd_args);
+          }
           send_buffer(member->user, user_mb_tags, 0);
           msgq_clean(user_mb_tags);
         } else {
@@ -3593,9 +4633,14 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
         int tflags = get_client_tag_flags(member->user, from, 0);
         if (tflags) {
           if (format_message_tags_ex(tagbuf, sizeof(tagbuf), from, tflags)) {
-            va_start(vd.vd_args, pattern);
-            user_mb_tags = msgq_make(0, userfmt_tags, tagbuf, from, usercmd, &vd);
-            va_end(vd.vd_args);
+            if (sm_text)
+              user_mb_tags = msgq_make(0, "%s%:#C %s %c%s :%s", tagbuf, from, usercmd,
+                                       sm_status, to->chname, sm_text);
+            else {
+              va_start(vd.vd_args, pattern);
+              user_mb_tags = msgq_make(0, userfmt_tags, tagbuf, from, usercmd, &vd);
+              va_end(vd.vd_args);
+            }
             send_buffer(member->user, user_mb_tags, 0);
             msgq_clean(user_mb_tags);
           } else {
@@ -3618,9 +4663,17 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
        */
       struct Client *peer_link = cli_from(member->user);
       int is_v3 = IsIRCv3Aware(peer_link);
-      if (serv_mb_legacy && !is_v3) {
+      if (sm_mb && is_v3 && IsStatusMsgAware(peer_link)) {
+        /* The status message as the PRIVMSG/NOTICE it is: the link
+         * delivers, stores and relays it as one.  The same choice of
+         * numeric and ,C variant as below. */
+        send_buffer(member->user, peer_link == primary_dir && sm_mb_alias
+                                  ? sm_mb_alias : sm_mb, 0);
+      } else if (serv_mb_legacy && !is_v3) {
         send_buffer(member->user, serv_mb_legacy, 0);
-      } else if (peer_link == primary_dir) {
+      } else if (peer_link == primary_dir && is_v3) {
+        /* (A legacy link here -- tags off, so no legacy buffer was built
+         * -- takes the primary's numeric below, never the alias's.) */
         if (is_v3 && serv_mb_alias_v3)
           send_buffer(member->user, serv_mb_alias_v3, 0);
         else if (serv_mb_alias)
@@ -3663,6 +4716,10 @@ void sendcmdto_channel_butone_with_client_tags(struct Client *from,
     msgq_clean(serv_mb_alias_v3);
   if (serv_mb_legacy)
     msgq_clean(serv_mb_legacy);
+  if (sm_mb)
+    msgq_clean(sm_mb);
+  if (sm_mb_alias)
+    msgq_clean(sm_mb_alias);
 }
 
 /** Send a (prefixed) WALL of type \a type to all users except \a one.
@@ -3970,9 +5027,45 @@ void vsendto_mode_butone(struct Client *one, struct Client *from, const char *mo
   msgq_clean(mb);
 }
 
+/** A batch reference for a client: "<numeric>-<seq>", both in lowercase
+ * hex.  The batch spec: "Reference tag MUST contain only ASCII letters,
+ * numbers, and/or hyphen" -- a P10 numeric's alphabet has '[' and ']'
+ * (numnicks.c), so the numeric goes as its value (base64toint() of the
+ * server part and the client part, the server's above the client's),
+ * never as its characters.  @a seq is the receiving connection's
+ * con_batch_seq, drawn by every reference made for that connection (its
+ * own batches, generate_batch_id(), and the multiline batches it is sent),
+ * so the references a connection gets are unique whatever numeric they
+ * name.  At most 8 + 1 + 8 characters with a server part (BATCH_REF_SIZE
+ * with the NUL), 5 + 1 + 8 without one (a BatchFrame's 16 bytes).
+ * @param[out] buf Buffer for the reference.
+ * @param[in] buflen Size of @a buf (BATCH_REF_SIZE is enough).
+ * @param[in] server_yxx Server part of the numeric ("" or NULL for none).
+ * @param[in] client_yxx Client part of the numeric ("" for none).
+ * @param[in] seq The receiving connection's sequence number.
+ * @return @a buf. */
+char *batch_ref_make(char *buf, size_t buflen, const char *server_yxx,
+                     const char *client_yxx, unsigned int seq)
+{
+  unsigned int value = 0;
+  size_t clen = client_yxx ? strlen(client_yxx) : 0;
+
+  /* 6 bits a character: a 2-character server and a 3-character client
+   * numeric are 30 bits together. */
+  if (server_yxx && server_yxx[0] && clen <= 3)
+    value = base64toint(server_yxx) << (6 * clen);
+  if (clen)
+    value |= base64toint(client_yxx);
+  ircd_snprintf(NULL, buf, buflen, "%x-%x", value, seq);
+  return buf;
+}
+
 /**
- * Generate a unique batch reference ID.
- * @param[in] cptr Client to generate batch ID for.
+ * Generate a unique batch reference ID for a batch on @a cptr's own
+ * connection (batch_ref_make(): letters, digits and hyphen only; the
+ * client's own numeric, "" before registration, and its sequence -- at
+ * most 14 characters, a BatchFrame's id).
+ * @param[in] cptr Local client to generate batch ID for.
  * @param[out] buf Buffer to store the generated ID.
  * @param[in] buflen Size of the buffer.
  * @return Pointer to the buffer.
@@ -3980,92 +5073,600 @@ void vsendto_mode_butone(struct Client *one, struct Client *from, const char *mo
 static char *generate_batch_id(struct Client *cptr, char *buf, size_t buflen)
 {
   unsigned int seq = con_batch_seq(cli_connect(cptr))++;
-  ircd_snprintf(NULL, buf, buflen, "%s%u", cli_yxx(cptr), seq);
-  return buf;
+  return batch_ref_make(buf, buflen, NULL, cli_yxx(cptr), seq);
 }
 
-/**
- * Start a batch for a client.
- * Sends BATCH +refid type to the client and stores the batch ID.
- * @param[in] to Client to start batch for.
- * @param[in] type Batch type (e.g., "labeled-response", "netjoin").
+/* ------------------------------------------------------------------ */
+/* Batches on a client connection: the nesting model                    */
+/* ------------------------------------------------------------------ */
+/*
+ * A connection keeps a small stack of the batches open on the answer it is
+ * being sent (con_batch[], at most BATCH_NEST_MAX deep).  The batch spec
+ * lets one batch nest in another: "Start and end messages of one batch MAY
+ * refer to another batch.  If they do, they both MUST have batch tag, and
+ * they MUST refer to the same batch."  So:
+ *  - send_batch_start() opens a batch INSIDE the innermost one open: its
+ *    "BATCH +<id>" line is tagged @batch=<parent> when there is one, the
+ *    parent is recorded with it, and it becomes the innermost;
+ *  - every line sent to the client meanwhile is tagged with the INNERMOST
+ *    open batch (cli_batch_id(): reply_tags, the tag formatters, ...);
+ *  - send_batch_end() ends the innermost: "BATCH -<id>" tagged with the
+ *    SAME parent its start was, and the parent is innermost again.
+ * The stack belongs to the line being answered: parse_client() ends
+ * whatever that line left open, innermost first (batch_end_line()), so it
+ * is empty between lines.  A batch that outlives its line -- an
+ * asynchronous LIST's labeled batch -- is not on the stack then: its owner
+ * takes it off when its line is done (batch_detach()) and puts it back only
+ * while it sends into it (batch_resume() .. batch_suspend(), or
+ * send_batch_end() for the last time).  So a later, unrelated line never
+ * nests in it, and never disturbs it.  (Chathistory and replay pages, the
+ * SEARCH batch and forwarded-label batches carry ids of their own, kept by
+ * their owners; netjoin/netsplit use the server batch, send_s2s_batch_*.)
+ * A client that does not hold batch gets frames with no id: nothing on the
+ * wire, the pairing kept.  A start past BATCH_NEST_MAX opens nothing (its
+ * lines stay in the innermost batch) and its end ends nothing
+ * (con_batch_over).
  */
-void send_batch_start(struct Client *to, const char *type)
+
+const char *batch_current_id(struct Client *cli)
+{
+  struct Connection *con;
+
+  if (!cli || !MyConnect(cli))
+    return "";
+  con = cli_connect(cli);
+  return con->con_batch_depth ? con->con_batch[con->con_batch_depth - 1].id : "";
+}
+
+/** Whether @a to can be sent batch lines now. */
+static int batch_wire(struct Client *to)
+{
+  return feature_bool(FEAT_CAP_batch) && CapRecipientHas(to, CAP_BATCH);
+}
+
+/** Send one BATCH +/- line: @a sign '+' or '-', the batch @a id, tagged
+ * @batch=<parent> when @a parent names one, plus @a label on a start and
+ * any @a extra tags ("time=..." etc).  The one place a BATCH line of a
+ * client's batches opened through this file is written (the connection's
+ * stack, and a forwarded-label batch: forwarded_label.c). */
+void send_batch_marker(struct Client *to, char sign, const char *id,
+                       const char *parent, const char *type, const char *label,
+                       const char *extra)
 {
   struct MsgBuf *mb;
   char tagbuf[256];
   int pos = 0;
 
-  if (!feature_bool(FEAT_CAP_batch) || !CapRecipientHas(to, CAP_BATCH) || !MyConnect(to))
-    return;
-
-  /* Generate a new batch ID */
-  generate_batch_id(to, cli_batch_id(to), sizeof(con_batch_id(cli_connect(to))));
-
-  /* Build message tags - include label if this is for labeled-response */
   tagbuf[0] = '\0';
-  if (feature_bool(FEAT_CAP_labeled_response) &&
-      CapRecipientHas(to, CAP_LABELEDRESP) && cli_label(to)[0]) {
-    tagbuf[0] = '@';
-    pos = 1;
-    pos += ircd_snprintf(NULL, tagbuf + pos, sizeof(tagbuf) - pos, "label=%s", cli_label(to));
-    if (pos < (int)sizeof(tagbuf) - 1) {
-      tagbuf[pos++] = ' ';
-      tagbuf[pos] = '\0';
-    }
-    /* Mark that batch start counts as labeled response (for ACK mechanism) */
-    cli_label_responded(to) = 1;
+  if (parent && parent[0])
+    pos += ircd_snprintf(NULL, tagbuf + pos, sizeof(tagbuf) - pos, "@batch=%s", parent);
+  if (label && label[0])
+    pos += ircd_snprintf(NULL, tagbuf + pos, sizeof(tagbuf) - pos, "%slabel=%s",
+                         pos ? ";" : "@", label);
+  if (extra && extra[0])
+    pos += ircd_snprintf(NULL, tagbuf + pos, sizeof(tagbuf) - pos, "%s%s",
+                         pos ? ";" : "@", extra);
+  if (pos && pos < (int)sizeof(tagbuf) - 1) {
+    tagbuf[pos++] = ' ';
+    tagbuf[pos] = '\0';
   }
-
-  /* Send BATCH +refid type */
-  if (tagbuf[0])
+  if (sign == '+')
     mb = msgq_make(cli_from(to), "%s:%s " MSG_BATCH_CMD " +%s %s",
-                   tagbuf, cli_name(&me), cli_batch_id(to), type);
+                   tagbuf, cli_name(&me), id, type);
   else
-    mb = msgq_make(cli_from(to), ":%s " MSG_BATCH_CMD " +%s %s",
-                   cli_name(&me), cli_batch_id(to), type);
+    mb = msgq_make(cli_from(to), "%s:%s " MSG_BATCH_CMD " -%s",
+                   tagbuf, cli_name(&me), id);
+  send_buffer(to, mb, 0);
+  msgq_clean(mb);
+}
+
+/* ------------------------------------------------------------------ */
+/* A deferred labeled-response batch                                    */
+/* ------------------------------------------------------------------ */
+/*
+ * "If a response consists of more than one message, a batch MUST be used
+ * to group them into a single logical response" -- and a single message
+ * carries the label itself, none is an ACK.  Some commands cannot count
+ * their answer before sending it (PRIVMSG to several targets: an away
+ * reply, an echo, a refusal per target, each decided as its target is
+ * relayed).  For them labeled_batch_defer() opens the labeled batch's
+ * frame WITHOUT its BATCH + line: every line of the answer is formatted
+ * as inside it (tagged @batch=<id>, as any labeled batch's), and every
+ * line sent to the connection meanwhile is held, in order
+ * (batch_hold_take(), from send_buffer()).  The answer's logical messages
+ * are counted as they come: a line tagged with the frame is one, a batch
+ * nested in it is one (its BATCH + line; its BATCH - is not counted).
+ *  - a second one: the batch is needed -- its BATCH + line (with the
+ *    label) goes out, then the held lines, and the frame is an ordinary
+ *    one from there on (batch_hold_materialize());
+ *  - the frame ends with one: the held lines go out with the frame's tag
+ *    taken off, the first line of that message carrying the label in its
+ *    place -- a bare labeled line, or a nested batch whose BATCH + line
+ *    carries the label, as if no batch had been asked for;
+ *  - the frame ends with none: the held lines go out unchanged (lines that
+ *    are not the answer: a message delivered to oneself) and the label is
+ *    answered by ACK.
+ * The hold is bounded (BATCH_HOLD_MAX lines; past it the batch is opened
+ * -- a labeled batch around one message is legal).
+ */
+#define BATCH_HOLD_MAX 256
+
+struct BatchHold {
+  unsigned char depth;        /**< The deferred frame's depth (1-based) */
+  int logical;                /**< The answer's logical messages held so far */
+  int n;                      /**< Lines held */
+  char label[64];             /**< The label the answer is for */
+  char *lines[BATCH_HOLD_MAX];/**< The held lines, without their CR LF */
+};
+
+/** Where the tag region of @a line ends (its space), or NULL: no tags. */
+static const char *hold_tags_end(const char *line)
+{
+  return line[0] == '@' ? strchr(line, ' ') : NULL;
+}
+
+/** Whether @a line's tags hold "batch=<id>". */
+static int hold_tagged(const char *line, const char *id)
+{
+  const char *end = hold_tags_end(line), *p = line + 1;
+  size_t n = strlen(id);
+
+  if (!end)
+    return 0;
+  while (p < end) {
+    const char *semi = memchr(p, ';', end - p);
+    const char *tok_end = semi ? semi : end;
+
+    if ((size_t)(tok_end - p) == 6 + n && !strncmp(p, "batch=", 6)
+        && !strncmp(p + 6, id, n))
+      return 1;
+    p = tok_end + 1;
+  }
+  return 0;
+}
+
+/** Whether @a line is a BATCH - line. */
+static int hold_is_batch_end(const char *line)
+{
+  const char *p = hold_tags_end(line);
+
+  p = p ? p + 1 : line;
+  if (*p == ':' && !(p = strchr(p, ' ')))
+    return 0;
+  if (*p == ' ')
+    p++;
+  return !strncmp(p, MSG_BATCH_CMD " -", sizeof(MSG_BATCH_CMD " -") - 1);
+}
+
+/** Send @a line (no CR LF) to @a to as it is. */
+static void hold_send_line(struct Client *to, const char *line)
+{
+  struct MsgBuf *mb = msgq_make(cli_from(to), "%s", line);
 
   send_buffer(to, mb, 0);
   msgq_clean(mb);
 }
 
+/** Send @a line with its "batch=<id>" tag replaced by @a repl ("" or NULL:
+ * dropped; a tag region left empty goes with it). */
+static void hold_send_retagged(struct Client *to, const char *line,
+                               const char *id, const char *repl)
+{
+  const char *end = hold_tags_end(line), *p = line + 1;
+  size_t n = strlen(id);
+  char tags[IRCV3_TAG_MAX + 1];
+  int pos = 0;
+
+  if (!end) {
+    hold_send_line(to, line);
+    return;
+  }
+  tags[0] = '\0';
+  while (p < end) {
+    const char *semi = memchr(p, ';', end - p);
+    const char *tok_end = semi ? semi : end;
+    int len = (int)(tok_end - p);
+
+    if ((size_t)len == 6 + n && !strncmp(p, "batch=", 6) && !strncmp(p + 6, id, n)) {
+      if (repl && repl[0])
+        pos += ircd_snprintf(NULL, tags + pos, sizeof(tags) - pos, "%s%s",
+                             pos ? ";" : "", repl);
+    } else
+      pos += ircd_snprintf(NULL, tags + pos, sizeof(tags) - pos, "%s%.*s",
+                           pos ? ";" : "", len, p);
+    if (pos >= (int)sizeof(tags) - 1)
+      pos = (int)sizeof(tags) - 1;
+    p = tok_end + 1;
+  }
+  {
+    struct MsgBuf *mb = pos
+        ? msgq_make(cli_from(to), "@%s %s", tags, end + 1)
+        : msgq_make(cli_from(to), "%s", end + 1);
+    send_buffer(to, mb, 0);
+    msgq_clean(mb);
+  }
+}
+
+/** Free what a deferred labeled batch holds (a connection freed with one,
+ * list.c). */
+void batch_hold_free(struct Connection *con)
+{
+  struct BatchHold *h;
+  int i;
+
+  if (!con || !(h = con_batch_hold(con)))
+    return;
+  con_batch_hold(con) = NULL;
+  for (i = 0; i < h->n; i++)
+    MyFree(h->lines[i]);
+  MyFree(h);
+}
+
+/** The deferred labeled batch of @a to is needed: its BATCH + line (the
+ * label on it), then every held line, and the frame is an ordinary one. */
+static void batch_hold_materialize(struct Client *to)
+{
+  struct Connection *con = cli_connect(to);
+  struct BatchHold *h = con_batch_hold(con);
+  struct BatchFrame *f;
+  int i;
+
+  if (!h)
+    return;
+  con_batch_hold(con) = NULL;   /* the lines below go to the queue */
+  f = &con->con_batch[h->depth - 1];
+  send_batch_marker(to, '+', f->id, f->parent, "labeled-response", h->label,
+                    NULL);
+  for (i = 0; i < h->n; i++) {
+    hold_send_line(to, h->lines[i]);
+    MyFree(h->lines[i]);
+  }
+  MyFree(h);
+}
+
+/** send_buffer(): a line for @a to while its labeled batch is deferred --
+ * held, in order, and the answer's messages counted.
+ * @return 1 when the line was taken (held, or sent by the batch opening). */
+static int batch_hold_take(struct Client *to, struct MsgBuf *mb)
+{
+  struct Connection *con = cli_connect(to);
+  struct BatchHold *h = con_batch_hold(con);
+  const char *data;
+  unsigned int len;
+  char *line;
+
+  if (!h || h->depth > con->con_batch_depth)
+    return 0;
+  msgq_buf_data(mb, &data, &len);
+  if (len >= 2 && data[len - 2] == '\r' && data[len - 1] == '\n')
+    len -= 2;
+  line = (char *)MyMalloc(len + 1);
+  memcpy(line, data, len);
+  line[len] = '\0';
+  if (hold_tagged(line, con->con_batch[h->depth - 1].id) && !hold_is_batch_end(line))
+    h->logical++;
+  h->lines[h->n++] = line;
+  if (h->logical >= 2 || h->n >= BATCH_HOLD_MAX)
+    batch_hold_materialize(to);
+  return 1;
+}
+
+/** The deferred frame of @a to ends with its batch never needed (one
+ * logical message, or none): the held lines go out without the frame's
+ * tag -- the first line of the one message carrying the label instead --
+ * and an answer of none is ACKed.  Then the frame itself is popped with
+ * nothing on the wire (batch_pop()). */
+static void batch_hold_resolve(struct Client *to)
+{
+  struct Connection *con = cli_connect(to);
+  struct BatchHold *h = con_batch_hold(con);
+  struct BatchFrame *f;
+  char labeled[IRCV3_TAG_MAX];
+  int i, first = 1;
+
+  if (!h)
+    return;
+  con_batch_hold(con) = NULL;
+  f = &con->con_batch[h->depth - 1];
+  /* The one message's first line: tagged as the frame's own start would
+   * have been -- its parent, and the label. */
+  if (f->parent[0])
+    ircd_snprintf(NULL, labeled, sizeof(labeled), "batch=%s;label=%s",
+                  f->parent, h->label);
+  else
+    ircd_snprintf(NULL, labeled, sizeof(labeled), "label=%s", h->label);
+  for (i = 0; i < h->n; i++) {
+    if (hold_tagged(h->lines[i], f->id)) {
+      char parent[sizeof(f->parent) + 6];
+      int opens = first && h->logical == 1 && !hold_is_batch_end(h->lines[i]);
+
+      ircd_snprintf(NULL, parent, sizeof(parent), "batch=%s", f->parent);
+      hold_send_retagged(to, h->lines[i], f->id,
+                         opens ? labeled : (f->parent[0] ? parent : NULL));
+      if (opens)
+        first = 0;
+    } else
+      hold_send_line(to, h->lines[i]);
+    MyFree(h->lines[i]);
+  }
+  if (!h->logical && LabeledResponseInUse(to)) {
+    char saved[sizeof(con->con_label)];
+    unsigned char responded = cli_label_responded(to);
+
+    memcpy(saved, cli_label(to), sizeof(saved));
+    ircd_strncpy(cli_label(to), h->label, sizeof(saved));
+    cli_label_responded(to) = 0;
+    send_labeled_ack(to);
+    memcpy(cli_label(to), saved, sizeof(saved));
+    cli_label_responded(to) = responded;
+  }
+  MyFree(h);
+}
+
 /**
- * End the current batch for a client.
- * Sends BATCH -refid to the client and clears the batch ID.
+ * Open a batch on @a to's current answer, nested in the innermost one open
+ * (see the model above).  A pending, unanswered label of the line goes on
+ * its BATCH + line and the label is answered.
+ * @param[in] to Client to start batch for.
+ * @param[in] type Batch type (e.g., "labeled-response", "metadata").
+ * @return 1 if a BATCH + line was sent, else 0 (the client does not hold
+ *   batch, or BATCH_NEST_MAX is reached); send_batch_end() is paired with
+ *   every call either way.
+ */
+int send_batch_start(struct Client *to, const char *type)
+{
+  struct Connection *con;
+  struct BatchFrame *f;
+  const char *label = NULL;
+
+  if (!to || !MyConnect(to))
+    return 0;
+  con = cli_connect(to);
+  if (con->con_batch_depth >= BATCH_NEST_MAX) {
+    con->con_batch_over++;
+    return 0;
+  }
+  f = &con->con_batch[con->con_batch_depth];
+  ircd_strncpy(f->parent, batch_current_id(to), sizeof(f->parent));
+  f->id[0] = '\0';
+  con->con_batch_depth++;
+  if (!batch_wire(to))
+    return 0;
+
+  generate_batch_id(to, f->id, sizeof(f->id));
+  if (feature_bool(FEAT_CAP_labeled_response) &&
+      LabeledResponseInUse(to) && cli_label(to)[0] &&
+      !cli_label_responded(to)) {   /* an answered label goes on no batch */
+    label = cli_label(to);
+    cli_label_responded(to) = 1;   /* the BATCH + line answers it: no ACK */
+  }
+  send_batch_marker(to, '+', f->id, f->parent, type, label, NULL);
+  return 1;
+}
+
+/** End the innermost frame; with @a wire, send its BATCH - line (whatever
+ * the client's capabilities are now: the caller decides). */
+static void batch_pop(struct Client *to, int wire)
+{
+  struct Connection *con = cli_connect(to);
+  struct BatchFrame *f;
+
+  if (con->con_batch_over) {
+    con->con_batch_over--;
+    return;
+  }
+  if (!con->con_batch_depth)
+    return;
+  f = &con->con_batch[con->con_batch_depth - 1];
+  if (con_batch_hold(con) && con_batch_hold(con)->depth == con->con_batch_depth)
+    batch_hold_resolve(to);   /* a deferred labeled batch never opened */
+  else if (con->con_fwd_adopted == con->con_batch_depth)
+    ;   /* a forwarded label took it over: it ends with the forwarded
+         * reply (forwarded_label.c), not with its line */
+  else if (wire && f->id[0])
+    send_batch_marker(to, '-', f->id, f->parent, NULL, NULL, NULL);
+  con->con_batch_depth--;
+  if (con->con_labeled_batch > con->con_batch_depth)
+    con->con_labeled_batch = 0;
+  if (con->con_fwd_adopted > con->con_batch_depth)
+    con->con_fwd_adopted = 0;
+}
+
+/**
+ * End the innermost batch open on @a to's answer: "BATCH -<id>", tagged
+ * with the parent its start was, and the parent is the innermost again.
  * @param[in] to Client to end batch for.
  */
 void send_batch_end(struct Client *to)
 {
-  struct MsgBuf *mb;
+  if (!to || !MyConnect(to))
+    return;
+  batch_pop(to, batch_wire(to));
+}
 
-  if (!feature_bool(FEAT_CAP_batch) || !CapRecipientHas(to, CAP_BATCH) || !MyConnect(to))
+/** End every batch the line being answered left open, innermost first
+ * (parse_client(), after each line). */
+void batch_end_line(struct Client *to)
+{
+  if (!to || !MyConnect(to))
+    return;
+  while (cli_connect(to)->con_batch_over || cli_connect(to)->con_batch_depth)
+    send_batch_end(to);
+}
+
+/** End every open batch innermost first, sending each BATCH - line while
+ * @a wire (the client held batch until now: cap_dependents_drop(), before
+ * the CAP ACK). */
+void batch_end_all(struct Client *to, int wire)
+{
+  if (!to || !MyConnect(to))
+    return;
+  while (cli_connect(to)->con_batch_over || cli_connect(to)->con_batch_depth)
+    batch_pop(to, wire);
+}
+
+/** The innermost batch outlives the line that opened it (an asynchronous
+ * LIST): take it off the stack, nothing on the wire, and hand its id to
+ * its owner (@a id, "" when nothing was opened).  Only a batch opened at
+ * the top level is detached (its BATCH - will carry no parent). */
+void batch_detach(struct Client *to, char *id, size_t idlen)
+{
+  struct Connection *con;
+
+  id[0] = '\0';
+  if (!to || !MyConnect(to))
+    return;
+  con = cli_connect(to);
+  if (con->con_batch_over) {
+    con->con_batch_over--;
+    return;
+  }
+  if (!con->con_batch_depth)
+    return;
+  if (con_batch_hold(con))
+    batch_hold_materialize(to);   /* it outlives the line: it must exist */
+  if (!con->con_batch[con->con_batch_depth - 1].parent[0])
+    ircd_strncpy(id, con->con_batch[con->con_batch_depth - 1].id, idlen);
+  con->con_batch_depth--;
+  if (con->con_labeled_batch > con->con_batch_depth)
+    con->con_labeled_batch = 0;
+  if (con->con_fwd_adopted > con->con_batch_depth)
+    con->con_fwd_adopted = 0;
+}
+
+/** The owner of a detached batch sends into it: put it back as the
+ * innermost (nothing on the wire) until batch_suspend() -- or
+ * send_batch_end(), which ends it.  An id of "" resumes a frame with
+ * nothing on the wire, so the pairing holds either way. */
+void batch_resume(struct Client *to, const char *id)
+{
+  struct Connection *con;
+  struct BatchFrame *f;
+
+  if (!to || !MyConnect(to))
+    return;
+  con = cli_connect(to);
+  if (con->con_batch_depth >= BATCH_NEST_MAX) {
+    con->con_batch_over++;
+    return;
+  }
+  f = &con->con_batch[con->con_batch_depth++];
+  ircd_strncpy(f->id, (id && batch_wire(to)) ? id : "", sizeof(f->id));
+  f->parent[0] = '\0';
+}
+
+/** Take a resumed batch off again, nothing on the wire. */
+void batch_suspend(struct Client *to)
+{
+  char dummy[16];
+
+  batch_detach(to, dummy, sizeof(dummy));
+}
+
+/** Set aside every frame open on @a to (nothing on the wire) for an
+ * answer that is not the current line's -- an asynchronous REGISTER or
+ * OPER answer -- and put them back after with batch_restore(). */
+void batch_save(struct Client *to, struct BatchSave *save)
+{
+  struct Connection *con = cli_connect(to);
+
+
+  memcpy(save->frames, con->con_batch, sizeof(save->frames));
+  save->depth = con->con_batch_depth;
+  save->over = con->con_batch_over;
+  save->labeled = con->con_labeled_batch;
+  save->adopted = con->con_fwd_adopted;
+  /* A deferred labeled batch (the line's, labeled_batch_defer()) is set
+   * aside with its held lines, still undecided: the answer sent meanwhile
+   * goes straight out, and the line's answer is resolved when its frame
+   * ends, after batch_restore(). */
+  save->hold = con_batch_hold(con);
+  con_batch_hold(con) = NULL;
+  con->con_batch_depth = 0;
+  con->con_batch_over = 0;
+  con->con_labeled_batch = 0;
+  con->con_fwd_adopted = 0;
+}
+
+void batch_restore(struct Client *to, const struct BatchSave *save)
+{
+  struct Connection *con = cli_connect(to);
+
+  batch_end_line(to);   /* the answer's own batches end with it */
+  memcpy(con->con_batch, save->frames, sizeof(con->con_batch));
+  con->con_batch_depth = save->depth;
+  con->con_batch_over = save->over;
+  con->con_labeled_batch = save->labeled;
+  con->con_fwd_adopted = save->adopted;
+  if (save->hold) {
+    batch_hold_free(con);   /* none: an answer opens no deferred batch */
+    con_batch_hold(con) = save->hold;
+  }
+}
+
+/** A connection's capabilities go from @a before to @a after (CAP REQ,
+ * CAP ACK, CAP CLEAR).  labeled-response and draft/multiline are a no-op
+ * without batch, and so is an open batch without batch: whatever they
+ * left on the connection is undone here, AT the change -- not at the next
+ * use.  The caller runs this before its CAP ACK (CAP ACK from the client
+ * has none), so every batch the client was sent the start of is ended
+ * while it still reads batches -- the BATCH - lines are sent whatever the
+ * connection's set already is -- innermost first, each tagged with its
+ * parent; nothing after the ACK carries a batch the client no longer has.
+ *  - labeled-response going inert (it or batch dropped): the
+ *    forwarded-label batches are ended and the pending forwarded labels
+ *    forgotten (fwd_label_drop_all()); an asynchronous LIST's labeled
+ *    batch is ended and the LIST goes on plain;
+ *  - batch going away: every batch open on the answer being sent (the
+ *    connection's stack) is ended, innermost first; every history batch
+ *    a replay has open is ended (the page's, then the outer, then a
+ *    suspended catch-up's) and the replay goes on unframed, its row types
+ *    as decided (replay_batch_drop());
+ *  - draft/multiline going inert: the open client batch is discarded
+ *    (multiline_discard_batch()), nothing delivered; a labeled one is
+ *    answered by a labeled ACK first when labeled-response stays in use
+ *    (multiline_discard_answer()) -- else its label is inert with it.
+ * Labels saved by requests still in flight are not cleared here: each is
+ * used only under LabeledResponseInUse() when its answer is sent. */
+void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
+                         const struct CapSet *after)
+{
+  if (!cptr || !MyConnect(cptr))
     return;
 
-  /* Only end if there's an active batch */
-  if (!cli_batch_id(to)[0])
-    return;
+  if (CapHas(before, CAP_BATCH) && !CapHas(after, CAP_BATCH))
+    batch_end_all(cptr, 1);   /* the current line's batches, innermost first */
 
-  /* Send BATCH -refid */
-  mb = msgq_make(cli_from(to), ":%s " MSG_BATCH_CMD " -%s",
-                 cli_name(&me), cli_batch_id(to));
+  if (CapSetLabeledResponseInUse(before) && !CapSetLabeledResponseInUse(after)) {
+    fwd_label_drop_all(cptr, 1);   /* before: labels in use, so batch held */
+    if (cli_listing(cptr) && cli_listing(cptr)->batch_id[0]) {
+      send_batch_marker(cptr, '-', cli_listing(cptr)->batch_id, NULL, NULL,
+                        NULL, NULL);
+      cli_listing(cptr)->batch_id[0] = '\0';   /* LIST goes on plain */
+    }
+  }
 
-  send_buffer(to, mb, 0);
-  msgq_clean(mb);
+  if (CapHas(before, CAP_BATCH) && !CapHas(after, CAP_BATCH))
+    replay_batch_drop(cptr);
 
-  /* Clear the batch ID */
-  cli_batch_id(to)[0] = '\0';
+  if (CapHas(before, CAP_DRAFT_MULTILINE) && CapHas(before, CAP_BATCH)
+      && !(CapHas(after, CAP_DRAFT_MULTILINE) && CapHas(after, CAP_BATCH))) {
+    /* A labeled batch still answered while labels stay in use (only
+     * draft/multiline dropped): its labeled ACK, before the CAP ACK. */
+    if (CapSetLabeledResponseInUse(after))
+      multiline_discard_answer(cptr);
+    multiline_discard_batch(cptr);
+  }
 }
 
 /**
- * Check if a client has an active batch.
+ * Check if a client has a batch open on its current answer.
  * @param[in] cptr Client to check.
- * @return Non-zero if batch is active, zero otherwise.
+ * @return Non-zero if a batch is open (one with a reference), zero otherwise.
  */
 int has_active_batch(struct Client *cptr)
 {
-  if (!MyConnect(cptr))
-    return 0;
-  return cli_batch_id(cptr)[0] != '\0';
+  return batch_current_id(cptr)[0] != '\0';
 }
 
 /**
@@ -4085,8 +5686,11 @@ void send_s2s_batch_start(struct Client *sptr, const char *type,
   if (!feature_bool(FEAT_P10_MESSAGE_TAGS))
     return;
 
-  /* Generate unique batch ID using server numeric + timestamp + counter */
-  generate_batch_id(sptr, batch_id, sizeof(batch_id));
+  /* Generate unique batch ID: server numeric + counter.  An S2S id, kept
+   * as it was (generate_batch_id() is for a client's own batches); no
+   * caller sends one today. */
+  ircd_snprintf(NULL, batch_id, sizeof(batch_id), "%s%u", cli_yxx(sptr),
+                con_batch_seq(cli_connect(sptr))++);
 
   /* Send to all servers */
   if (server1 && server2) {
@@ -4215,9 +5819,12 @@ void send_netjoin_batch_start(struct Client *server, struct Client *uplink)
   if (!server || !cli_serv(server))
     return;
 
-  /* Generate unique batch ID */
-  ircd_snprintf(NULL, batch_id, sizeof(batch_id), "NJ%s%lu",
-                cli_yxx(&me), netjoin_seq++);
+  /* Generate unique batch ID: a reference for clients -- letters, digits
+   * and hyphen only, so this server's numeric goes as its value in hex,
+   * never as its characters ('[' and ']'); with it the reference is unique
+   * on the network, not only here (a peer's relayed one cannot equal it). */
+  ircd_snprintf(NULL, batch_id, sizeof(batch_id), "NJ%x-%lu",
+                base64toint(cli_yxx(&me)), netjoin_seq++);
 
   /* Store on server struct */
   ircd_strncpy(cli_serv(server)->batch_id, batch_id,
@@ -4301,9 +5908,10 @@ void send_netsplit_batch_start(struct Client *server, struct Client *uplink,
   if (!batch_id_out || batch_id_len < 16)
     return;
 
-  /* Generate unique batch ID */
-  ircd_snprintf(NULL, batch_id_out, batch_id_len, "NS%s%lu",
-                cli_yxx(&me), netsplit_seq++);
+  /* Generate unique batch ID: as the netjoin one (send_netjoin_batch_start()):
+   * this server's numeric in hex, then the counter. */
+  ircd_snprintf(NULL, batch_id_out, batch_id_len, "NS%x-%lu",
+                base64toint(cli_yxx(&me)), netsplit_seq++);
 
   /* Send batch start to each connection that has batch capability */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr)) {
@@ -4366,7 +5974,7 @@ static void send_standard_reply_ex(struct Client *to, const char *type,
   struct MsgBuf *mb;
   char tagbuf[512];
   int pos = 0;
-  int use_time, use_label;
+  int use_time, use_label, use_batch;
 
   if (!MyConnect(to))
     return;
@@ -4376,17 +5984,30 @@ static void send_standard_reply_ex(struct Client *to, const char *type,
    * native error format — falling back to NOTICE breaks conformance tests.
    * Legacy clients will simply ignore unknown commands. */
 
-  /* Format tags with explicit label override if provided */
+  /* Format tags with explicit label override if provided.  Without one,
+   * a standard reply answers the labeled command being handled: it goes in
+   * that command's labeled-response batch when one is open
+   * (labeled_batch_start(), the line's own -- never another batch open on
+   * the connection: not a typed batch nested in the answer, like a
+   * metadata batch, nor an asynchronous one), else it takes the label if
+   * no line took it yet (a label answers one line or one batch).  A client
+   * that sent no label gets its standard replies untagged, as before. */
   use_time = feature_bool(FEAT_CAP_server_time) && CapRecipientHas(to, CAP_SERVERTIME);
-  use_label = feature_bool(FEAT_CAP_labeled_response) &&
-              CapRecipientHas(to, CAP_LABELEDRESP) &&
-              ((label && *label) || cli_label(to)[0]);
+  use_batch = !(label && *label) && feature_bool(FEAT_CAP_batch) &&
+              CapRecipientHas(to, CAP_BATCH) && cli_labeled_batch(to);
+  use_label = !use_batch && feature_bool(FEAT_CAP_labeled_response) &&
+              LabeledResponseInUse(to) &&
+              ((label && *label) ||
+               (cli_label(to)[0] && !cli_label_responded(to)));
 
-  if (use_time || use_label) {
+  if (use_time || use_label || use_batch) {
     tagbuf[0] = '@';
     pos = 1;
 
-    if (use_label) {
+    if (use_batch)
+      pos += snprintf(tagbuf + pos, sizeof(tagbuf) - pos, "batch=%s",
+                      cli_connect(to)->con_batch[cli_labeled_batch(to) - 1].id);
+    else if (use_label) {
       /* Use explicit label if provided, otherwise use cli_label */
       const char *lbl = (label && *label) ? label : cli_label(to);
       pos += snprintf(tagbuf + pos, sizeof(tagbuf) - pos, "label=%s", lbl);
@@ -4582,7 +6203,7 @@ void send_labeled_ack(struct Client *to)
   /* Only send ACK if client has labeled-response capability and a pending label */
   if (!to || !MyConnect(to))
     return;
-  if (!feature_bool(FEAT_CAP_labeled_response) || !CapRecipientHas(to, CAP_LABELEDRESP))
+  if (!feature_bool(FEAT_CAP_labeled_response) || !LabeledResponseInUse(to))
     return;
   if (!cli_label(to)[0])
     return;
@@ -4632,15 +6253,68 @@ int labeled_batch_start(struct Client *sptr)
 {
   if (!MyConnect(sptr))
     return 0;
-  if (!cli_label(sptr)[0])
+  /* Only for a label still waiting for its answer: one already answered
+   * (or left by an earlier command) opens nothing. */
+  if (!cli_label(sptr)[0] || cli_label_responded(sptr))
     return 0;
-  if (!feature_bool(FEAT_CAP_labeled_response) || !CapActive(sptr, CAP_LABELEDRESP))
+  if (!feature_bool(FEAT_CAP_labeled_response) || !LabeledResponseInUse(sptr))
     return 0;
-  if (!feature_bool(FEAT_CAP_batch) || !CapActive(sptr, CAP_BATCH))
+  if (!feature_bool(FEAT_CAP_batch))
     return 0;
 
-  send_batch_start(sptr, "labeled-response");
-  cli_labeled_batch(sptr) = 1;
+  if (!send_batch_start(sptr, "labeled-response")) {
+    /* Nothing opened: BATCH_NEST_MAX batches are open already (the checks
+     * above leave no other way).  The answer's lines will go out in the
+     * innermost of them, which is not this label's: the label is answered
+     * now, once, by a labeled ACK, and rides on none of them (left
+     * pending, the first reply would carry it inside that unrelated
+     * batch, or parse_client() would ACK after the lines).  No path opens
+     * a labeled batch that deep today. */
+    send_batch_end(sptr);   /* unpair it */
+    send_labeled_ack(sptr);
+    return 0;
+  }
+  cli_labeled_batch(sptr) = cli_connect(sptr)->con_batch_depth;
+  return 1;
+}
+
+/** Open a DEFERRED labeled-response batch for an answer that cannot be
+ * counted before it is sent (see "A deferred labeled-response batch"
+ * above): its frame opens with nothing on the wire, the label is taken,
+ * and the lines that follow are held until the answer needs the batch (a
+ * second message) or ends (one message: it carries the label; none: ACK).
+ * Ended as a labeled batch is (labeled_batch_end(), parse_client()).
+ * @param[in] sptr Local client whose labeled line is being answered.
+ * @return 1 if the frame was opened, 0 otherwise (no label pending, labels
+ *   not in use, or the depth cap: labeled_batch_start()'s answer then). */
+int labeled_batch_defer(struct Client *sptr)
+{
+  struct Connection *con;
+  struct BatchFrame *f;
+  struct BatchHold *h;
+
+  if (!MyConnect(sptr))
+    return 0;
+  if (!cli_label(sptr)[0] || cli_label_responded(sptr))
+    return 0;
+  if (!feature_bool(FEAT_CAP_labeled_response) || !LabeledResponseInUse(sptr))
+    return 0;
+  if (!feature_bool(FEAT_CAP_batch) || !batch_wire(sptr))
+    return 0;
+  con = cli_connect(sptr);
+  if (con_batch_hold(con) || con->con_batch_depth >= BATCH_NEST_MAX)
+    return labeled_batch_start(sptr);
+
+  f = &con->con_batch[con->con_batch_depth];
+  ircd_strncpy(f->parent, batch_current_id(sptr), sizeof(f->parent));
+  generate_batch_id(sptr, f->id, sizeof(f->id));
+  con->con_batch_depth++;
+  h = (struct BatchHold *)MyCalloc(1, sizeof(*h));
+  h->depth = con->con_batch_depth;
+  ircd_strncpy(h->label, cli_label(sptr), sizeof(h->label));
+  con_batch_hold(con) = h;
+  cli_label_responded(sptr) = 1;   /* the deferred batch has it */
+  cli_labeled_batch(sptr) = con->con_batch_depth;
   return 1;
 }
 
@@ -4655,7 +6329,13 @@ void labeled_batch_end(struct Client *sptr)
   if (!cli_labeled_batch(sptr))
     return;
 
-  send_batch_end(sptr);
+  /* Batches still open inside it end first, innermost first. */
+  {
+    unsigned int at = cli_labeled_batch(sptr);
+    while (cli_connect(sptr)->con_batch_over
+           || cli_connect(sptr)->con_batch_depth >= at)
+      send_batch_end(sptr);
+  }
   cli_labeled_batch(sptr) = 0;
 }
 

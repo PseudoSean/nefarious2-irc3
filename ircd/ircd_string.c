@@ -29,7 +29,10 @@
 #include "res.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/types.h>
@@ -527,6 +530,33 @@ int ircd_strncmp(const char *a, const char *b, size_t n)
   return (ToLower(*ra) - ToLower(*rb));
 }
 
+/** Parse a whole string as an int.
+ * Accepts what strtol() with base 0 accepts (decimal, 0x hex, leading-0
+ * octal, an optional sign), with optional white space around it.
+ * @param[in] str String to parse.
+ * @param[out] value Receives the number; left alone on failure.
+ * @return 1 on success, 0 if \a str is empty, has anything after the
+ * number, or is outside the range of an int.
+ */
+int ircd_strtoint(const char *str, int *value)
+{
+  char *end;
+  long n;
+
+  if (!str)
+    return 0;
+  errno = 0;
+  n = strtol(str, &end, 0);
+  if (end == str || errno == ERANGE || n < INT_MIN || n > INT_MAX)
+    return 0;
+  while (IsSpace(*end))
+    ++end;
+  if (*end)
+    return 0;
+  *value = (int)n;
+  return 1;
+}
+
 /** Is @a token a member of the comma/space/tab-separated @a csv list
  * (case-insensitive, exact token match, no prefix match)?  Empty/NULL csv
  * or token denies.  Pure helper; the SASL layer passes feature_str(...) in. */
@@ -555,47 +585,36 @@ int ircd_utf8_clamp(char* s, size_t maxbytes)
   return 1;
 }
 
-/** Compute the length to keep \a line at or under \a body_max body
- * bytes, never splitting a UTF-8 sequence.  Pure function: it only
- * measures, it does not write to \a line.
+/** Compute how many of the \a len bytes at \a text to keep so that at
+ * most \a max are kept, never splitting a UTF-8 sequence.  Pure
+ * function: it only measures, it does not write to \a text.
  *
- * If \a line starts with '@' (an S2S tag region), the body is
- * everything after the first space; a tagged line with no space has
- * no body to measure, so the whole line is kept.  Otherwise the body
- * is the whole line.  When the body is already within \a body_max,
- * \a len is returned unchanged; otherwise, when the cut would split a
- * UTF-8 sequence, it is moved back to that sequence's lead byte so the
- * sequence is dropped whole.  The back-off is at most three bytes (a
- * sequence is at most four) and needs a lead byte whose sequence the
- * cut really splits; text that is not UTF-8 (a Latin-1 / cp1252 run of
- * 0x80-0xBF bytes) keeps the byte-exact cut instead of losing more.
+ * When \a len is already within \a max, \a len is returned unchanged;
+ * otherwise, when the cut would split a UTF-8 sequence, it is moved
+ * back to that sequence's lead byte so the sequence is dropped whole.
+ * The back-off is at most three bytes (a sequence is at most four) and
+ * needs a lead byte whose sequence the cut really splits; text that is
+ * not UTF-8 (a Latin-1 / cp1252 run of 0x80-0xBF bytes) keeps the
+ * byte-exact cut instead of losing more.  This is the one UTF-8 cut:
+ * ircd_line_body_clamp() (every line msgq builds) and the relay's cut
+ * of a message at its origin both use it, so they agree on where a
+ * text ends.
  *
- * @param[in] line     Line to measure (tag region + body, or just a
- *                      body); may be NULL.
- * @param[in] len       Length of \a line in bytes.
- * @param[in] body_max  Maximum number of body bytes to keep.
- * @return The length (<= \a len) that keeps the body at or under
- *         \a body_max bytes.
+ * @param[in] text  Bytes to measure (need not be NUL-terminated); may
+ *                  be NULL.
+ * @param[in] len   Number of bytes at \a text.
+ * @param[in] max   Maximum number of bytes to keep.
+ * @return The number of bytes (<= \a len, <= \a max when \a len > \a max)
+ *         to keep.
  */
-size_t ircd_line_body_clamp(const char* line, size_t len, size_t body_max)
+size_t ircd_utf8_cut_len(const char* text, size_t len, size_t max)
 {
-  size_t head = 0;
   size_t cut;
 
-  if (!line || len == 0)
+  if (!text || len <= max)
     return len;
 
-  if (line[0] == '@') {
-    const char* sp = memchr(line, ' ', len);
-    if (!sp)
-      return len; /* no space after the tag region: nothing to measure */
-    head = (size_t)(sp - line) + 1;
-  }
-
-  if (len - head <= body_max)
-    return len;
-
-  cut = head + body_max;
+  cut = max;
   /* The byte at the cut index is the first one dropped.  If it is a
    * continuation byte (10xxxxxx), walk back over at most three of them
    * to the lead byte (11xxxxxx) of the sequence they belong to, and cut
@@ -609,12 +628,12 @@ size_t ircd_line_body_clamp(const char* line, size_t len, size_t body_max)
     unsigned char lead;
     size_t seqlen;
 
-    while (steps < 3 && back > head
-           && ((unsigned char)line[back] & 0xC0) == 0x80) {
+    while (steps < 3 && back > 0
+           && ((unsigned char)text[back] & 0xC0) == 0x80) {
       --back;
       ++steps;
     }
-    lead = (unsigned char)line[back];
+    lead = (unsigned char)text[back];
     if (steps > 0 && (lead & 0xC0) == 0xC0) {
       seqlen = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
       if (back + seqlen > cut)
@@ -622,6 +641,343 @@ size_t ircd_line_body_clamp(const char* line, size_t len, size_t body_max)
     }
   }
   return cut;
+}
+
+/** Compute the length to keep \a line at or under \a body_max body
+ * bytes, never splitting a UTF-8 sequence.  Pure function: it only
+ * measures, it does not write to \a line.
+ *
+ * If \a line starts with '@' (a tag region -- the client form's or the
+ * S2S compact one), the body is everything after the first space; a
+ * tagged line with no space has no body to measure, so the whole line
+ * is kept.  Otherwise the body is the whole line.  The body is cut by
+ * ircd_utf8_cut_len().
+ *
+ * @param[in] line     Line to measure (tag region + body, or just a
+ *                      body); may be NULL.
+ * @param[in] len       Length of \a line in bytes.
+ * @param[in] body_max  Maximum number of body bytes to keep.
+ * @return The length (<= \a len) that keeps the body at or under
+ *         \a body_max bytes.
+ */
+size_t ircd_line_body_clamp(const char* line, size_t len, size_t body_max)
+{
+  size_t head = 0;
+
+  if (!line || len == 0)
+    return len;
+
+  if (line[0] == '@') {
+    const char* sp = memchr(line, ' ', len);
+    if (!sp)
+      return len; /* no space after the tag region: nothing to measure */
+    head = (size_t)(sp - line) + 1;
+  }
+
+  return head + ircd_utf8_cut_len(line + head, len - head, body_max);
+}
+
+/** Bytes a relayed line leaves for its trailing text.  The line a
+ * client receives for a relayed message is
+ *   ":" <source> " " <command> " " <target> " :" <text>
+ * and everything after the tag region must fit \a body_max bytes (510:
+ * RFC 1459's 512 less CRLF, which message-tags keeps for the part after
+ * the tags).  Pure arithmetic, so a caller can bound a text by the form
+ * its recipients will see before the text is stored or sent anywhere.
+ *
+ * @param[in] source_len  Length of the source as shown, "nick!user@host".
+ * @param[in] cmd_len     Length of the command word ("PRIVMSG").
+ * @param[in] target_len  Length of the target as shown, with any
+ *                        statusmsg prefix ("@#chan").
+ * @param[in] body_max    The line budget after the tags (BUFSIZE - 2).
+ * @return The text bytes that fit, or 0 when the line without any text
+ *         already fills (or overruns) \a body_max.
+ */
+size_t ircd_relay_text_room(size_t source_len, size_t cmd_len,
+                            size_t target_len, size_t body_max)
+{
+  /* ':' source ' ' cmd ' ' target ' ' ':' */
+  size_t head = 1 + source_len + 1 + cmd_len + 1 + target_len + 2;
+
+  return head < body_max ? body_max - head : 0;
+}
+
+/** Length of a source as clients are shown it, "nick!user@host".
+ * \a realhost is the real host when the user is not hidden (multiline
+ * delivery shows it then, m_batch.c get_displayed_host()) and NULL when
+ * the user is hidden, whose real host length nobody is shown; the longer
+ * of the two hosts is counted.  Pure, for relay_source_len(). */
+size_t ircd_relay_face_len(const char *nick, const char *user,
+                           const char *host, const char *realhost)
+{
+  size_t hlen = host ? strlen(host) : 0;
+
+  if (realhost && strlen(realhost) > hlen)
+    hlen = strlen(realhost);
+  return (nick ? strlen(nick) : 0) + 1 + (user ? strlen(user) : 0) + 1 + hlen;
+}
+
+/** The status a STATUSMSG message target names (#226): '@', '%' or '+'
+ * when \a target is exactly one of them followed by a channel name
+ * ("@#chan", "%&local"), else 0.  Combined prefixes ("@+#chan") are not
+ * status targets here.
+ * @param[in] target A message target as the client wrote it.
+ * @return The status character, or 0. */
+char ircd_statusmsg_prefix(const char *target)
+{
+  if (!target || (target[0] != '@' && target[0] != '%' && target[0] != '+'))
+    return 0;
+  return IsChannelPrefix(target[1]) ? target[0] : 0;
+}
+
+/** The text a status-message PRIVMSG is delivered with (#226): the
+ * relayed wall text less EXACTLY the lead the origin put ahead of it for
+ * that status -- "@ " (WALLCHOPS), "% " (WALLHOPS), "+ " (WALLVOICES) --
+ * and nothing more; legacy servers show the relayed text whole, in the
+ * NOTICE form.
+ * @param[in] status '@', '%' or '+' (the wall command's).
+ * @param[in] text The relayed text.
+ * @return The text after the lead, or NULL when \a text does not start
+ *         with that lead or nothing follows it (the caller delivers the
+ *         NOTICE form). */
+const char *ircd_statusmsg_unlead(char status, const char *text)
+{
+  if (!text || (status != '@' && status != '%' && status != '+'))
+    return NULL;
+  if (text[0] != status || text[1] != ' ' || text[2] == '\0')
+    return NULL;
+  return text + 2;
+}
+
+/** Bytes a bouncer session echo frame leaves for a DM's text within
+ * \a body_max (510: S2S lines are cut there, ircd_line_body_clamp()).  A
+ * DM from a session with other devices reaches a device on another fork
+ * server inside a BX frame (bounce_echo_pm_to_session, m_batch.c
+ * emit_bxm_to_remote_member), whose head is longer than the client line's
+ * for a short source:
+ *   BX E:       "YY BX E AAAAA BBBBB T <nick> <msgid> :"           25+N+M
+ *   BX M first: "YY BX M +<id> AAAAA BBBBB T <nick> <msgid> [@<ctags>] :"
+ *                                                  27+I+N+M (+2+C)
+ * (YY the 2-character server numeric, AAAAA/BBBBB 5-character user
+ * numerics, T the one-letter P/O token, I the BX M batch id, at most
+ * BX_M_ID_MAX).  Later BX M lines ("M c<id> AAAAA :") are shorter than
+ * the first.  \a multiline takes the larger of the BX M first line and
+ * BX E (multiline DMs use both, BX E toward legacy bouncer servers).
+ * @return The text bytes that fit, or 0. */
+size_t ircd_bx_echo_text_room(size_t nick_len, size_t msgid_len,
+                              size_t ctags_len, int multiline,
+                              size_t body_max)
+{
+  size_t head = 25 + nick_len + msgid_len;
+
+  if (multiline) {
+    size_t mhead = 27 + BX_M_ID_MAX + nick_len + msgid_len
+                 + (ctags_len ? 2 + ctags_len : 0);
+    if (mhead > head)
+      head = mhead;
+  }
+  return head < body_max ? body_max - head : 0;
+}
+
+/** Where to split a multiline line of \a len bytes for a part of at most
+ * \a room bytes: ircd_utf8_cut_len(), then moved back so it does not
+ * split a mIRC colour code ("\003" with up to two digits, a comma and up
+ * to two more) -- the part after it would show the digits as text.  Never
+ * 0 for a line that needs a split, so a splitter always progresses (a cut
+ * that would leave nothing falls back to the byte-exact \a room).
+ * @return The bytes of the first part (\a len when it fits or \a room is 0). */
+size_t ircd_split_len(const char *text, size_t len, size_t room)
+{
+  size_t keep, p;
+
+  if (!text || room == 0 || len <= room)
+    return len;
+  keep = ircd_utf8_cut_len(text, len, room);
+  /* A colour code is at most 6 bytes ("\003NN,NN"): look back 5 bytes. */
+  for (p = keep; p > 0 && keep - p < 6; ) {
+    --p;
+    if (text[p] == '\003') {
+      size_t q = p + 1, d = 0;
+      while (q < len && d < 2 && text[q] >= '0' && text[q] <= '9') { ++q; ++d; }
+      if (d > 0 && q + 1 < len && text[q] == ',' && text[q + 1] >= '0'
+          && text[q + 1] <= '9') {
+        ++q; d = 0;
+        while (q < len && d < 2 && text[q] >= '0' && text[q] <= '9') { ++q; ++d; }
+      }
+      if (q > keep && p > 0)
+        keep = p;  /* the code runs past the cut: it goes to the next part */
+      break;
+    }
+  }
+  return keep ? keep : room;
+}
+
+/** Length of the RPL_KEYVALUE (761) line that carries a metadata value
+ * to a client, after the tags:
+ *   ":" <server> " 761 " <viewer> " " <target> " " <key> " " <vis> " :" <value>
+ * (the METADATA subscription notification ":" <server> " METADATA "
+ * <target> " " <key> " * :" <value> is never longer).  Pure; the caller
+ * passes the longest server name, viewer and target it cannot know. */
+size_t ircd_keyvalue_line_len(size_t server_len, size_t viewer_len,
+                              size_t target_len, size_t key_len,
+                              size_t vis_len, size_t value_len)
+{
+  return 1 + server_len + 5 + viewer_len + 1 + target_len + 1 + key_len
+       + 1 + vis_len + 2 + value_len;
+}
+
+/** Upper-case ranges of the scripts folded by ircd_utf8_needle_find, sorted.
+ * delta != 0: every code point in the range lowers by adding delta.
+ * delta == 0: upper and lower alternate, lo is upper and lo + 1 its lower. */
+static const struct {
+  unsigned short lo, hi;
+  short delta;
+} utf8_fold_ranges[] = {
+  { 0x00C0, 0x00D6, 32 }, { 0x00D8, 0x00DE, 32 },                 /* Latin-1 */
+  { 0x0100, 0x012F, 0 }, { 0x0132, 0x0137, 0 }, { 0x0139, 0x0148, 0 },
+  { 0x014A, 0x0177, 0 }, { 0x0178, 0x0178, -121 }, { 0x0179, 0x017E, 0 },
+  { 0x01A0, 0x01A5, 0 }, { 0x01AF, 0x01B0, 0 }, { 0x01CD, 0x01DC, 0 },
+  { 0x01DE, 0x01EF, 0 }, { 0x01F8, 0x021F, 0 }, { 0x0222, 0x0233, 0 },
+  { 0x0386, 0x0386, 38 }, { 0x0388, 0x038A, 37 }, { 0x038C, 0x038C, 64 },
+  { 0x038E, 0x038F, 63 }, { 0x0391, 0x03A1, 32 }, { 0x03A3, 0x03AB, 32 },
+  { 0x03C2, 0x03C2, 1 },                                          /* final sigma */
+  { 0x0400, 0x040F, 80 }, { 0x0410, 0x042F, 32 }, { 0x0460, 0x0481, 0 },
+  { 0x048A, 0x04BF, 0 }, { 0x04C0, 0x04C0, 15 }, { 0x04C1, 0x04CE, 0 },
+  { 0x04D0, 0x052F, 0 },                                          /* Cyrillic */
+  { 0x0531, 0x0556, 48 },                                         /* Armenian */
+  { 0x1E00, 0x1E95, 0 }, { 0x1EA0, 0x1EFF, 0 },                   /* Vietnamese and more */
+};
+
+/** Fold one code point through utf8_fold_ranges. */
+static unsigned int utf8_fold(unsigned int cp)
+{
+  size_t lo = 0, hi = sizeof(utf8_fold_ranges) / sizeof(utf8_fold_ranges[0]);
+
+  /* The lower-case run of the alphabets the table covers, the common case. */
+  if ((cp >= 0x03AC && cp <= 0x03C1) || (cp >= 0x0430 && cp <= 0x045F))
+    return cp;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+
+    if (cp < utf8_fold_ranges[mid].lo)
+      hi = mid;
+    else if (cp > utf8_fold_ranges[mid].hi)
+      lo = mid + 1;
+    else if (utf8_fold_ranges[mid].delta)
+      return cp + utf8_fold_ranges[mid].delta;
+    else
+      return ((cp - utf8_fold_ranges[mid].lo) & 1) ? cp : cp + 1;
+  }
+  return cp;
+}
+
+#define IS_UTF8_CONT(c) (((unsigned char)(c) & 0xC0) == 0x80)
+/** Above any code point: a byte compared as itself. */
+#define UTF8_RAW_BYTE 0x110000u
+
+/** Read one unit at *s, advance past it and return it folded: an ASCII
+ * byte by the server casemapping, a sequence that can fold as its code
+ * point, and any other byte as itself.  Only two-byte sequences and those
+ * led by 0xE1 hold anything utf8_fold_ranges names.  Every other byte,
+ * invalid ones included, compares exactly, which is safe mid-character
+ * because a valid UTF-8 needle only matches at a character boundary. */
+static unsigned int utf8_fold_next(const char **s)
+{
+  const unsigned char *p = (const unsigned char *)*s;
+
+  if (p[0] < 0x80) {
+    *s += 1;
+    return (unsigned char)ToLower(p[0]);
+  }
+  if (p[0] >= 0xC2 && p[0] <= 0xDF && IS_UTF8_CONT(p[1])) {
+    *s += 2;
+    return utf8_fold(((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu));
+  }
+  if (p[0] == 0xE1 && IS_UTF8_CONT(p[1]) && IS_UTF8_CONT(p[2])) {
+    *s += 3;
+    return utf8_fold(0x1000u | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu));
+  }
+  *s += 1;
+  return UTF8_RAW_BYTE | p[0];
+}
+
+/** Fold \a needle once for ircd_utf8_needle_find(): its units, and for
+ * each unit the longest proper prefix of the needle up to it that is also
+ * a suffix there (the Knuth-Morris-Pratt table).
+ * @param[out] nd The folded needle.
+ * @param[in] needle Text to find; empty matches at the start.
+ * @return 0, or -1 when it holds more than IRCD_UTF8_NEEDLE_MAX units
+ * (\a nd is then the empty needle).
+ */
+int ircd_utf8_needle_init(struct Utf8Needle* nd, const char* needle)
+{
+  const char *s = needle;
+  unsigned int n = 0, i, k = 0;
+
+  nd->len = 0;
+  nd->bytes = 0;
+  while (*s) {
+    if (n >= IRCD_UTF8_NEEDLE_MAX) {
+      nd->bytes = 0;
+      return -1;
+    }
+    nd->unit[n++] = utf8_fold_next(&s);
+  }
+  nd->len = n;
+  nd->bytes = (size_t)(s - needle);
+  if (n)
+    nd->fail[0] = 0;
+  for (i = 1; i < n; i++) {
+    while (k > 0 && nd->unit[i] != nd->unit[k])
+      k = nd->fail[k - 1];
+    if (nd->unit[i] == nd->unit[k])
+      k++;
+    nd->fail[i] = (unsigned short)k;
+  }
+  return 0;
+}
+
+/** Case-insensitive substring search for UTF-8 text.  ASCII follows the
+ * server casemapping; Latin, Greek, Cyrillic and Armenian fold one to one.
+ * Not folded: multi-character folds (U+00DF against "ss"), U+1E9E, U+0130,
+ * and every other script.
+ *
+ * Each unit of \a hay is read and folded once, and the needle's table
+ * says where a partial match resumes, so the cost is linear in the length
+ * of \a hay whatever the needle (#161: trying the needle again at every
+ * start cost the text's length times the needle's).  It finds what that
+ * did: units are read from the start of the text, and an ASCII byte is
+ * always a unit of its own, so the units compared are the same ones.  A
+ * match spans the needle's byte count: equal folded units are read from
+ * as many bytes (ASCII and stray bytes one, two-byte sequences fold within
+ * U+0080..U+07FF, and 0xE1 sequences within U+1000..U+1FFF).
+ * @param[in] nd The needle (ircd_utf8_needle_init()).
+ * @param[in] hay Text to scan.
+ * @return Start of the first match in \a hay, or NULL.
+ */
+const char* ircd_utf8_needle_find(const struct Utf8Needle* nd, const char* hay)
+{
+  const char *p = hay;
+  unsigned int k = 0, c;
+
+  if (!nd->len)
+    return hay;
+  while (*p) {
+    /* Nothing matched yet and the needle starts with ASCII: only a byte
+     * that folds to it can start a match, so bytes will do until one. */
+    if (k == 0 && nd->unit[0] < 0x80) {
+      while (*p && (unsigned char)ToLower(*p) != nd->unit[0])
+        p++;
+      if (!*p)
+        break;
+    }
+    c = utf8_fold_next(&p);
+    while (k > 0 && nd->unit[k] != c)
+      k = nd->fail[k - 1];
+    if (nd->unit[k] == c && ++k == nd->len)
+      return p - nd->bytes;
+  }
+  return NULL;
 }
 
 /** Case-insensitive word-boundary search for \a nick in \a text, using
@@ -694,6 +1050,37 @@ char* ircd_json_escape(char* dst, size_t dstlen, const char* src)
   return dst;
 }
 
+/** Unescape a message-tag value in place (IRCv3 message-tags): "\:" is
+ * ';', "\s" a space, "\\" a backslash, "\r" and "\n" CR and LF, any other
+ * escaped character stands for itself, and a lone trailing backslash is
+ * dropped.  Also used for attributes that borrow the tag syntax (SEARCH).
+ * @param[in,out] s Value to unescape (NULL is a no-op).
+ * @return s.
+ */
+char* ircd_tag_value_unescape(char* s)
+{
+  char *r, *w;
+
+  if (!s)
+    return s;
+  for (r = w = s; *r; r++) {
+    if (*r != '\\') {
+      *w++ = *r;
+      continue;
+    }
+    switch (*++r) {
+    case '\0': r--; break;          /* trailing backslash: dropped */
+    case ':':  *w++ = ';';  break;
+    case 's':  *w++ = ' ';  break;
+    case 'r':  *w++ = '\r'; break;
+    case 'n':  *w++ = '\n'; break;
+    default:   *w++ = *r;   break;  /* \\ among them */
+    }
+  }
+  *w = '\0';
+  return s;
+}
+
 int csv_contains_token(const char* csv, const char* token)
 {
   const char *p;
@@ -714,6 +1101,456 @@ int csv_contains_token(const char* csv, const char* token)
       return 1;
   }
   return 0;
+}
+
+/* ------------------------------------------------------------------
+ * CLIENTTAGDENY matcher (message-tags spec normalisation)
+ *
+ * The IRCv3 message-tags spec writes CLIENTTAGDENY entries WITHOUT
+ * the client-only '+' prefix (e.g. "*,-draft/react,-draft/reply"),
+ * but this fork's config has historically carried entries with it
+ * ("+draft/language").  Both forms name the same tag; this matcher
+ * normalises an entry's single optional leading '+' (after any
+ * leading '-') away before comparing, so a deny list can mix spec
+ * form and fork form freely.  It is pure and dependency-light (no
+ * feature_str() lookup here -- the caller passes the deny list in),
+ * matching the msgid_decode_time_ms() helpers above.
+ * ------------------------------------------------------------------ */
+
+/** Match a client-only tag against an operator CLIENTTAGDENY list.
+ *
+ * Semantics (preserved from the pre-fix is_client_tag_denied(),
+ * except where noted):
+ *   - a tag not starting with '+' is never denied;
+ *   - a bare "*" entry denies every client-only tag;
+ *   - "name/" + "*" (or "+name/" + "*") is a prefix wildcard -- it
+ *     denies/exempts any "+name/<something>" tag, but NOT the bare
+ *     "+name/" itself with nothing past the slash.  The pre-fix
+ *     matcher applied that "longer than the prefix" rule only to
+ *     negated wildcards; positive wildcards now follow the same
+ *     rule for consistency (see the hotfix 6 report for the
+ *     pre-fix asymmetry);
+ *   - an exact entry matches the tag's NAME, ignoring any
+ *     "=value" the tag carries on the wire -- CLIENTTAGDENY
+ *     filters by tag key per spec, and tags like draft/reply or
+ *     draft/react are essentially never sent bare;
+ *   - a negated wildcard/exact entry ("-name", "-+name",
+ *     "-name/" + "*", "-+name/" + "*") exempts a matching tag, and
+ *     an exemption always wins over a denial of the same tag;
+ *   - spaces around an entry are ignored; empty entries (from
+ *     doubled commas, etc.) are skipped;
+ *   - a bare "+*" is treated the same as "*" (deny-all), matching
+ *     what ircd_clienttagdeny_isupport() normalises it to;
+ *   - comparisons are case-INsensitive per ircd_strncmp (ASCII fold).
+ *
+ * @param[in] deny_list The FEAT_CLIENTTAGDENY value (comma-separated
+ *                      entries); NULL or empty denies nothing.
+ * @param[in] tag The client-only tag as seen on the wire, including
+ *                its leading '+' (name, optionally "=value").
+ * @param[in] tag_len Length of \a tag.
+ * @return 1 if the tag is denied, 0 otherwise. */
+int ircd_clienttagdeny_match(const char *deny_list, const char *tag, size_t tag_len)
+{
+  const char *p, *entry_start;
+  size_t entry_len;
+  int deny_all = 0;
+  int exempted = 0;
+  int denied = 0;
+
+  if (!tag || tag_len == 0 || tag[0] != '+')
+    return 0;
+  if (!deny_list || !*deny_list)
+    return 0;
+
+  /* First pass: a bare "*" entry means deny-all (whitelist mode). */
+  p = deny_list;
+  while (*p) {
+    while (*p == ' ' || *p == ',')
+      p++;
+    if (!*p)
+      break;
+    entry_start = p;
+    while (*p && *p != ',')
+      p++;
+    entry_len = p - entry_start;
+    while (entry_len > 0 && entry_start[entry_len - 1] == ' ')
+      entry_len--;
+    if ((entry_len == 1 && entry_start[0] == '*') ||
+        (entry_len == 2 && entry_start[0] == '+' && entry_start[1] == '*'))
+      deny_all = 1;   /* "*" and "+*" both mean deny-all (005 normalises
+                       * "+*" to "*"; the matcher must agree). */
+  }
+
+  /* Second pass: negated and positive entries, '+' normalised away. */
+  p = deny_list;
+  while (*p) {
+    const char *name;
+    size_t name_len;
+    int negate = 0;
+
+    while (*p == ' ' || *p == ',')
+      p++;
+    if (!*p)
+      break;
+    entry_start = p;
+    while (*p && *p != ',')
+      p++;
+    entry_len = p - entry_start;
+    while (entry_len > 0 && entry_start[entry_len - 1] == ' ')
+      entry_len--;
+    if (entry_len == 0)
+      continue;
+    if ((entry_len == 1 && entry_start[0] == '*') ||
+        (entry_len == 2 && entry_start[0] == '+' && entry_start[1] == '*'))
+      continue;   /* handled in the first pass */
+
+    name = entry_start;
+    name_len = entry_len;
+    if (name_len > 0 && name[0] == '-') {
+      negate = 1;
+      name++;
+      name_len--;
+      if (name_len == 0)
+        continue;
+    }
+    /* Spec form ("draft/x") and fork form ("+draft/x") name the
+     * same tag -- one leading '+' on the (possibly negated) entry
+     * is optional and dropped before comparing. */
+    if (name_len > 0 && name[0] == '+') {
+      name++;
+      name_len--;
+      if (name_len == 0)
+        continue;
+    }
+
+    if (name_len >= 2 && name[name_len - 1] == '*' && name[name_len - 2] == '/') {
+      /* "prefix/" + "*" wildcard: requires at least one char past
+       * the slash on the tag side (same rule for both polarities). */
+      size_t prefix_len = name_len - 1;  /* includes '/', excludes '*' */
+      if (tag_len - 1 > prefix_len &&
+          ircd_strncmp(tag + 1, name, prefix_len) == 0) {
+        if (negate)
+          exempted = 1;
+        else
+          denied = 1;
+      }
+    }
+    else if (tag_len - 1 >= name_len &&
+             ircd_strncmp(tag + 1, name, name_len) == 0 &&
+             (tag_len - 1 == name_len || tag[1 + name_len] == '=')) {
+      /* Exact name match, tolerating a trailing "=value" on the
+       * wire tag (see the doc comment: CLIENTTAGDENY filters by
+       * tag key, not value). */
+      if (negate)
+        exempted = 1;
+      else
+        denied = 1;
+    }
+  }
+
+  if (exempted)
+    return 0;
+  if (denied)
+    return 1;
+  if (deny_all)
+    return 1;
+  return 0;
+}
+
+/** Sanitize a CLIENTTAGDENY feature value into its 005 ISUPPORT form.
+ *
+ * Every caller that puts CLIENTTAGDENY on the wire -- the feature's own
+ * change notify (ircd_features.c set_isupport_clienttagdeny()) AND
+ * init_isupport()'s unconditional rebuild at boot and on every REHASH
+ * (s_user.c) -- must go through this ONE function, or whichever ran
+ * last wins: init_isupport() used to re-add the raw feature string
+ * verbatim after a REHASH, skipping the "+" normalisation below on
+ * whatever value was current at that point (a REHASH resetting a
+ * SET-only value back to its config/default, via feature_mark(), is
+ * normal and by design -- that part was never the bug).
+ *
+ * - Each entry is trimmed of leading/trailing spaces; an empty entry
+ *   (from doubled commas, or an entry that was only spaces) is skipped.
+ * - One optional leading '+' (after any leading '-') is stripped, same
+ *   as ircd_clienttagdeny_match() -- spec form and fork form advertise
+ *   identically.  "+*" normalises to the bare "*" deny-all.
+ * - IRCv3 #600 ("Servers MUST NOT advertise the same tag twice in the
+ *   list, negated or otherwise"): exact duplicates are dropped; when a
+ *   tag appears both plain and negated, only the negated form
+ *   survives (matching ircd_clienttagdeny_match(), where negation
+ *   wins) -- regardless of which form came first, and regardless of
+ *   whether the surviving entry ends up as the last, comma-less token
+ *   in \a out (the lookup walks a comma-WRAPPED copy of \a out so
+ *   every entry, including the tail, is anchored on both sides; the
+ *   pre-fix code searched for "name," directly in \a out, which a
+ *   comma-less tail entry never has, so a plain-before-negated pair
+ *   where the plain entry landed last was never fixed up).
+ *
+ * @param[in] in The FEAT_CLIENTTAGDENY value; NULL/empty clears \a out.
+ * @param[out] out The sanitised, comma-separated 005 value.
+ * @param[in] outsz Size of \a out; \a out is always NUL-terminated.
+ * @return \a out. */
+const char *ircd_clienttagdeny_isupport(const char *in, char *out, size_t outsz)
+{
+  const char *p, *entry_start;
+  size_t entry_len;
+
+  if (outsz > 0)
+    out[0] = '\0';
+  if (!in || !*in || outsz == 0)
+    return out;
+
+  /* The scratch buffers below (norm/haystack/probe_*) are sized off
+   * BUFSIZE, matching both real callers (set_isupport_clienttagdeny(),
+   * init_isupport(), each with a BUFSIZE-sized `out`).  Clamp the
+   * working size so a hypothetical caller with a LARGER buffer can't
+   * grow `out`'s accumulated content past what `haystack` can hold --
+   * otherwise the dedup search below would run against a silently
+   * truncated copy of `out`, missing or misplacing a match. */
+  if (outsz > BUFSIZE)
+    outsz = BUFSIZE;
+
+  p = in;
+  while (*p) {
+    const char *name;
+    size_t name_len;
+    int negate;
+    char norm[BUFSIZE];
+    char haystack[BUFSIZE + 2];
+    char probe_neg[BUFSIZE + 2];
+    char probe_plain[BUFSIZE + 2];
+    char *hit;
+    size_t cur;
+
+    /* Trim: leading spaces/commas between entries, then trailing
+     * spaces on this one. */
+    while (*p == ' ' || *p == ',')
+      p++;
+    if (!*p)
+      break;
+    entry_start = p;
+    while (*p && *p != ',')
+      p++;
+    entry_len = p - entry_start;
+    while (entry_len > 0 && entry_start[entry_len - 1] == ' ')
+      entry_len--;
+    if (entry_len == 0)
+      continue;
+
+    /* Normalise: strip one leading '-' (negation), then one leading
+     * '+' (spec/fork equivalence; "+*" -> "*" deny-all falls out of
+     * this for free, since "*" alone is left untouched below). */
+    name = entry_start;
+    name_len = entry_len;
+    negate = (name_len > 0 && name[0] == '-');
+    if (negate) {
+      name++;
+      name_len--;
+    }
+    if (name_len > 0 && name[0] == '+') {
+      name++;
+      name_len--;
+    }
+    if (name_len == 0)
+      continue;
+    /* A negated bare "*" ("-*", "-+*") does not mean "exempt the
+     * literal tag named *" -- no real tag is ever named that -- so
+     * letting it fall into the ordinary dedup path below would
+     * negate-and-rewrite an EARLIER bare "*" deny-all entry into
+     * "-*", which a spec client reads as "nothing is denied" while
+     * the matcher (ircd_clienttagdeny_match(), where the same
+     * negated-"*" entry is equally inert) still denies everything.
+     * Drop it outright; it never changes what the 005 or the
+     * matcher do. */
+    if (negate && name_len == 1 && name[0] == '*')
+      continue;
+    if (name_len > sizeof(norm) - 2)
+      name_len = sizeof(norm) - 2;   /* defensive clamp; BUFSIZE-sized
+                                      * config values never reach this */
+
+    if (negate) {
+      norm[0] = '-';
+      memcpy(norm + 1, name, name_len);
+      norm[name_len + 1] = '\0';
+    } else {
+      memcpy(norm, name, name_len);
+      norm[name_len] = '\0';
+    }
+
+    /* #600 dedup against what's in `out` so far. */
+    snprintf(haystack, sizeof(haystack), ",%s,", out);
+    snprintf(probe_neg, sizeof(probe_neg), ",-%.*s,", (int)name_len, name);
+    snprintf(probe_plain, sizeof(probe_plain), ",%.*s,", (int)name_len, name);
+
+    if (strstr(haystack, probe_neg))
+      continue;   /* negated form already present */
+
+    hit = strstr(haystack, probe_plain);
+    if (hit) {
+      if (negate) {
+        /* Plain form already present; negation wins.  `haystack` is
+         * `out` shifted right by the one leading sentinel comma, so
+         * `hit - haystack` is `name`'s offset into `out` too -- this
+         * works even when the plain entry is the last, comma-less
+         * token in `out`, which a direct search of `out` itself
+         * (for "name,") would miss. */
+        char *in_out = out + (hit - haystack);
+        if (strlen(out) + 2 < outsz) {
+          memmove(in_out + 1, in_out, strlen(in_out) + 1);
+          *in_out = '-';
+        } else {
+          /* No room left to insert the leading '-'.  Leaving the
+           * plain form in place would be actively wrong -- it would
+           * go on advertising this tag as allowed (or denied) with
+           * the opposite of the polarity the operator just asked
+           * for -- so delete the entry outright instead: absent is
+           * honest, wrong-polarity is not. */
+          size_t at = (size_t)(in_out - out);
+          size_t total = strlen(out);
+          size_t after = at + name_len;
+          if (after < total && out[after] == ',')
+            after++;                      /* swallow the trailing comma */
+          else if (at > 0 && out[at - 1] == ',')
+            at--;                         /* tail entry: swallow the leading comma instead */
+          memmove(out + at, out + after, total - after + 1);  /* +1 for NUL */
+        }
+      }
+      continue;   /* plain form (or now-negated/now-deleted form) already present */
+    }
+
+    cur = strlen(out);
+    if (cur + strlen(norm) + 2 >= outsz)
+      continue;   /* THIS entry doesn't fit -- skip only it; a later
+                   * negation of a tag already in `out` still needs
+                   * its turn (it only inserts one '-' into existing
+                   * content, so it fits even when a whole new entry
+                   * would not). A bare `break` here used to abandon
+                   * every entry after the first one that overflowed,
+                   * so a negation placed later in a long list was
+                   * silently never applied. */
+    if (cur)
+      out[cur++] = ',';
+    memcpy(out + cur, norm, strlen(norm) + 1);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------
+ * Reserved vendor tag namespace (server-authored, client-unforgeable)
+ *
+ * `+afternet.org/` is reserved WHOLE: the network's own domain (cf.
+ * the afternet.org/account WEBIRC option), independent of any single
+ * use -- and pre-2026-08-29 PM-history records carry their sid
+ * marker under it, so the reservation can never be narrowed without
+ * re-poisoning that legacy residue.
+ *
+ * `+evilnet.github.io/` is this fork's own vendor namespace, but
+ * Seance -- itself an evilnet project -- legitimately wants ordinary
+ * client-only tags under it too (e.g.
+ * `+evilnet.github.io/machine-translated`; user decision 2026-11-09).
+ * So only the NAMES the server itself writes and trusts are reserved
+ * there -- not the whole namespace:
+ *   sid              -- the PM-history auth marker.  SECURITY-relevant:
+ *                        forging it would grant access to another
+ *                        session's PM history (ircd_relay.c store;
+ *                        history.c / history_pm_target_has_sessid
+ *                        checks it).
+ *   ssid, rsid       -- internal PM naming tags (ircd_relay.c store;
+ *                        replay.c pm_tag_value() reads them).
+ *   chathistory-gap  -- the server's own gap-marker line
+ *                        (m_chathistory.c send_gap_marker()).
+ * Everything else under `+evilnet.github.io/` is an ordinary
+ * client-only tag -- still subject to CLIENTTAGDENY above, just not
+ * reserved outright.
+ *
+ * Add a future server-written tag name HERE ONLY: is_reserved_vendor_tag()
+ * (ircd.c, the parse.c capture-time gate) and m_chathistory.c's
+ * strip_internal_tags() (hiding these from chathistory playback) both
+ * call this one function.
+ * ------------------------------------------------------------------ */
+static const char rvt_evilnet_prefix[] = "+evilnet.github.io/";
+static const char rvt_afternet_prefix[] = "+afternet.org/";
+static const char *rvt_evilnet_reserved_names[] = { "sid", "ssid", "rsid", "chathistory-gap" };
+
+/** Does the NAME at \a name (length \a name_len, optionally followed
+ * by "=value" within the original tag) equal \a want exactly -- never
+ * a byte-prefix ("sid" must not match "sidecar")? */
+static int rvt_name_is(const char *name, size_t name_len, const char *want)
+{
+  size_t wlen = strlen(want);
+  if (name_len < wlen)
+    return 0;
+  if (0 != ircd_strncmp(name, want, wlen))
+    return 0;
+  return name_len == wlen || name[wlen] == '=';
+}
+
+/** Is \a tag (length \a tag_len, including its leading '+') in a
+ * vendor namespace the server reserves for its own use?  See the
+ * block comment above for exactly which names qualify.
+ * @param[in] tag The tag name to check (including + prefix).
+ * @param[in] tag_len Length of the tag (name, optionally "=value").
+ * @return 1 if the tag is reserved to the server, 0 otherwise. */
+int ircd_reserved_vendor_tag(const char *tag, size_t tag_len)
+{
+  size_t plen;
+
+  if (!tag)
+    return 0;
+
+  plen = strlen(rvt_afternet_prefix);
+  if (tag_len >= plen && 0 == ircd_strncmp(tag, rvt_afternet_prefix, plen))
+    return 1;   /* whole namespace reserved (legacy) */
+
+  plen = strlen(rvt_evilnet_prefix);
+  if (tag_len >= plen && 0 == ircd_strncmp(tag, rvt_evilnet_prefix, plen)) {
+    const char *name = tag + plen;
+    size_t name_len = tag_len - plen;
+    size_t i;
+    for (i = 0; i < sizeof(rvt_evilnet_reserved_names) / sizeof(rvt_evilnet_reserved_names[0]); i++)
+      if (rvt_name_is(name, name_len, rvt_evilnet_reserved_names[i]))
+        return 1;
+  }
+  return 0;
+}
+
+/** Copy \a in to \a out, dropping any ';'-separated client-only tag
+ * for which ircd_reserved_vendor_tag() is true.  One pure filter
+ * shared by m_chathistory.c's strip_internal_tags() (hiding these
+ * from chathistory playback) and ircd_relay.c's
+ * store_private_history() (defence in depth: scrub anything already
+ * in an incoming client_tags -- e.g. relayed from another server's
+ * S2S ',C' -- before layering this server's own sid/ssid/rsid on top,
+ * in case a buggy or hostile fork peer forged one; this is in
+ * addition to, never a substitute for, the capture-time gate in
+ * parse.c, which already keeps a tag matching a reserved name out of
+ * a LOCAL client's client_tags to begin with).
+ * @param[in] in The tag list to filter; NULL is treated as empty.
+ * @param[out] out The filtered, ';'-separated tag list.
+ * @param[in] outsz Size of \a out; \a out is always NUL-terminated.
+ * @return \a out (empty when nothing else was there). */
+const char *ircd_strip_reserved_vendor_tags(const char *in, char *out, size_t outsz)
+{
+  size_t pos = 0;
+
+  if (outsz > 0)
+    out[0] = '\0';
+  if (!in || outsz == 0)
+    return out;
+
+  while (*in) {
+    const char *end = strchr(in, ';');
+    size_t len = end ? (size_t)(end - in) : strlen(in);
+    if (!ircd_reserved_vendor_tag(in, len) && len > 0 && pos + len + 2 <= outsz) {
+      if (pos)
+        out[pos++] = ';';
+      memcpy(out + pos, in, len);
+      pos += len;
+      out[pos] = '\0';
+    }
+    in = end ? end + 1 : in + len;
+  }
+  return out;
 }
 
 /** Fill a vector of distinct names from a delimited input list.
@@ -916,9 +1753,11 @@ const char* ircd_ntoa_r(char* buf, const struct irc_in_addr* in)
       for (max_start = ii = 1, max_zeros = curr_zeros = 0; ii < 8; ++ii) {
         if (!in->in6_16[ii])
           curr_zeros++;
-        else if (curr_zeros > max_zeros) {
-          max_start = ii - curr_zeros;
-          max_zeros = curr_zeros;
+        else {
+          if (curr_zeros > max_zeros) {
+            max_start = ii - curr_zeros;
+            max_zeros = curr_zeros;
+          }
           curr_zeros = 0;
         }
       }
@@ -1349,8 +2188,25 @@ int valid_hostname(const char* name) {
 static const char msgid_b64_alphabet[65] =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]";
 
+/** Length of every msgid generate_msgid() mints: node 2 + logical 3 +
+ * time 7 + counter 2.  The layout before the 2026-09 repack (node 2 +
+ * logical 3 + counter 9) had the same length; the one before that
+ * ("<yxx>-<startup>-<counter>") carried no time at all. */
+#define MSGID_HLC_LEN 14
+
+/** Value of one msgid character, or -1 when it is not in the alphabet
+ * (strchr() would match the terminating NUL, so test it first). */
+static int msgid_b64_value(char c)
+{
+  const char *pos;
+  if (c == '\0')
+    return -1;
+  pos = strchr(msgid_b64_alphabet, c);
+  return pos ? (int)(pos - msgid_b64_alphabet) : -1;
+}
+
 /** Decode the intrinsic mint-time from a msgid.
- * @param[in] msgid The message id (>= 12 chars examined).
+ * @param[in] msgid The message id.
  * @return Milliseconds since epoch, or 0 if the id is not a
  *         time-carrying msgid (legacy format, malformed, or the
  *         decoded value falls outside 2020..2100). */
@@ -1363,13 +2219,9 @@ int msgid_decode_hlc(const char *msgid, uint64_t *ms_out, uint16_t *logical_out)
   if (!ms)
     return 0;
   /* <node_2><logical_3><time_7><counter_2>: the logical counter sits in
-   * chars 2..4 (see generate_msgid). */
-  for (i = 2; i < 5; i++) {
-    const char *pos = strchr(msgid_b64_alphabet, msgid[i]);
-    if (!pos)
-      return 0;
-    logical = (logical << 6) | (uint64_t)(pos - msgid_b64_alphabet);
-  }
+   * chars 2..4 (see generate_msgid); msgid_decode_time_ms checked them. */
+  for (i = 2; i < 5; i++)
+    logical = (logical << 6) | (uint64_t)msgid_b64_value(msgid[i]);
   if (ms_out)
     *ms_out = ms;
   if (logical_out)
@@ -1377,27 +2229,136 @@ int msgid_decode_hlc(const char *msgid, uint64_t *ms_out, uint16_t *logical_out)
   return 1;
 }
 
+/** Only a string with exactly the form generate_msgid() mints decodes:
+ * MSGID_HLC_LEN characters, every one of them in the alphabet, a logical
+ * counter that fits the HLC's 16 bits, and a time inside 2020..2100.
+ * Anything else -- a shorter or longer id (an id with junk appended used
+ * to decode, as did "zzzz-unknown", 12 characters), a character outside
+ * the alphabet anywhere, the pre-repack layout (its counter padding
+ * decodes to ~0) -- is not a time and decodes to 0 (#214). */
 uint64_t msgid_decode_time_ms(const char *msgid)
 {
-  uint64_t ms = 0;
-  int i;
+  uint64_t ms = 0, logical = 0;
+  int i, v;
 
   if (!msgid)
     return 0;
-  for (i = 0; i < 12; i++)
-    if (!msgid[i])
-      return 0;   /* shorter than <node2><logical3><time7> */
+  for (i = 0; i < MSGID_HLC_LEN; i++)
+    if (msgid_b64_value(msgid[i]) < 0)
+      return 0;   /* too short, or a character no msgid carries */
+  if (msgid[MSGID_HLC_LEN] != '\0')
+    return 0;     /* too long */
+
+  for (i = 2; i < 5; i++)
+    logical = (logical << 6) | (uint64_t)msgid_b64_value(msgid[i]);
+  if (logical > 0xFFFF)
+    return 0;     /* struct HLC's logical is 16 bits */
 
   for (i = 5; i < 12; i++) {
-    const char *pos = strchr(msgid_b64_alphabet, msgid[i]);
-    if (!pos)
-      return 0;
-    ms = (ms << 6) | (uint64_t)(pos - msgid_b64_alphabet);
+    v = msgid_b64_value(msgid[i]);
+    ms = (ms << 6) | (uint64_t)v;
   }
 
   /* Sanity: accept 2020-01-01 .. 2100-01-01 only.  Legacy msgids
    * decode to near-zero here (counter high padding). */
   if (ms < 1577836800000ULL || ms > 4102444800000ULL)
+    return 0;
+  return ms;
+}
+
+/** The msgid of the JOIN that shows a hidden (delayed-join) member, made
+ * from what every server already has: the msgid of the event that shows
+ * the member (@a event: the message, TOPIC or MODE), the channel's name
+ * (@a chname, any case) and the member's numeric (@a server_yxx,
+ * @a user_yxx).  Every server that handles the event under one msgid
+ * shows and stores the JOIN under one msgid, with nothing more on the
+ * wire.
+ *
+ * The id has the minted layout, <node_2><logical_3><time_7><counter_2>,
+ * and decodes like one:
+ *  - time: the event's, less 1 ms -- the JOIN sorts before the event it
+ *    precedes, on every server;
+ *  - logical: bit 15 set.  A minted id has it clear (hlc_step() carries
+ *    into the time before the logical counter reaches it), so the two
+ *    kinds never meet;
+ *  - node, the other 15 bits of logical, counter: 39 bits of a hash
+ *    (FNV-1a, 64 bits, mixed) of the event's id, the channel and the
+ *    member.  That is all the room the layout has, and less than the
+ *    three inputs: two reveals whose events are in the same millisecond
+ *    and that differ in event, channel or member share an id with
+ *    probability 2^-39 (1 in 5.5e11).  Reveals a millisecond apart never
+ *    do.
+ * @return 1 with @a out filled; 0 when @a event is not a minted id or an
+ * argument is missing (@a out is then ""). */
+int msgid_derive_join(char *out, size_t outlen, const char *event,
+                      const char *chname, const char *server_yxx,
+                      const char *user_yxx)
+{
+  uint64_t ms = msgid_decode_time_ms(event);
+  uint64_t h = 14695981039346656037ULL;
+  const char *part[4];
+  const char *p;
+  unsigned int logical;
+  int i;
+
+  if (outlen)
+    out[0] = '\0';
+  if (!ms || outlen <= MSGID_HLC_LEN || !chname || !server_yxx || !user_yxx)
+    return 0;
+
+  part[0] = event;
+  part[1] = server_yxx;
+  part[2] = user_yxx;
+  part[3] = chname;
+  for (i = 0; i < 4; i++) {
+    /* Each part and its end: ("AB", "C") is not ("A", "BC").  The
+     * channel's name in one case: servers may hold it in two. */
+    for (p = part[i]; ; p++) {
+      h = (h ^ (unsigned char)(i == 3 ? ToLower(*p) : *p)) * 1099511628211ULL;
+      if (!*p)
+        break;
+    }
+  }
+  h ^= h >> 33;                 /* FNV's low bits are its weak ones */
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+
+  logical = 0x8000 | (unsigned int)(h & 0x7FFF);
+  h >>= 15;
+  ms--;
+
+  for (i = 1; i >= 0; i--, h >>= 6)
+    out[i] = msgid_b64_alphabet[h & 63];
+  for (i = 4; i >= 2; i--, logical >>= 6)
+    out[i] = msgid_b64_alphabet[logical & 63];
+  for (i = 11; i >= 5; i--, ms >>= 6)
+    out[i] = msgid_b64_alphabet[ms & 63];
+  for (i = 13; i >= 12; i--, h >>= 6)
+    out[i] = msgid_b64_alphabet[h & 63];
+  out[MSGID_HLC_LEN] = '\0';
+  return 1;
+}
+
+/** msgid_decode_time_ms() for an id a client hands back as a CHATHISTORY
+ * selector: also 0 when the id says it was minted more than @a max_ahead_ms
+ * after @a now_ms.  The caller passes as @a now_ms the later of the wall
+ * clock and its own HLC's physical time, and as @a max_ahead_ms the HLC's
+ * forward slack (FEAT_HLC_MAX_FORWARD_MS).  That slack only stops this
+ * server ADOPTING a peer's reading further ahead (hlc_receive_bounded); a
+ * server mints at its own clock (hlc_local_event), and after its clock
+ * steps back its HLC stays pinned ahead of the wall clock -- hence the
+ * HLC's time, not the wall clock, as "now".  An id further ahead than
+ * that was minted by a server whose clock is off by more than the network
+ * tolerates; as a reference to a message the target does not hold it is
+ * refused rather than read as a time.  Ids the server reads back itself
+ * (stored rows, ATTACH cursors) are decoded without this bound.
+ * @a max_ahead_ms 0 means unbounded (the feature's own meaning). */
+uint64_t msgid_decode_ref_time_ms(const char *msgid, uint64_t now_ms,
+                                  uint64_t max_ahead_ms)
+{
+  uint64_t ms = msgid_decode_time_ms(msgid);
+
+  if (ms && max_ahead_ms && ms > now_ms && ms - now_ms > max_ahead_ms)
     return 0;
   return ms;
 }

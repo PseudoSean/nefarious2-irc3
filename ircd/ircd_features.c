@@ -23,6 +23,7 @@
 #include "config.h"
 
 #include "ircd_features.h"
+#include "chathistory.h"
 #include "handlers.h"
 #include "chathistory_presence.h"
 #include "capab.h"	/* send_cap_notify */
@@ -37,6 +38,8 @@
 #include "ircd_compress.h"
 #include "ircd_geoip.h"
 #include "ircd_log.h"
+#include "ircd_log_async.h"
+#include "main_thread.h"
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
@@ -51,9 +54,11 @@
 #include "s_misc.h"
 #include "s_stats.h"
 #include "s_user.h"
+#include "stale.h"
 #include "send.h"
 #include "struct.h"
 #include "sys.h"    /* FALSE bleah */
+#include "thread_pool.h"
 #include "webpush.h"
 #include "whowas.h"	/* whowas_realloc */
 #include "gitsync.h"
@@ -122,9 +127,16 @@ feature_log_set(struct Client* from, const char* const* fields, int count)
 
       if (from) /* send an error */
 	send_reply(from, ERR_BADLOGVALUE, fields[0]);
-      else
+      else {
 	log_write(LS_CONFIG, L_ERROR, 0,
 		  "Bad value \"%s\" for default facility", fields[0]);
+	/* The facility stays as it was.  Reading ircd.conf, every mark was
+	 * cleared, and log_feature_mark() would put an unmarked facility
+	 * back to the default: mark it, so a refused value keeps the
+	 * running one.  A running facility that is the default stays
+	 * unmarked, so STATS f does not report it as configured. */
+	return ircd_strcmp(log_get_default(), "USER") ? 1 : 0;
+      }
     } else
       return count < 1 ? -1 : 1; /* tell feature to set or clear mark */
   } else if (!(subsys = log_canon(fields[0]))) { /* no such subsystem */
@@ -487,63 +499,28 @@ set_isupport_utf8only(void)
 
 /** Set CLIENTTAGDENY from FEAT_CLIENTTAGDENY.  IRCv3 token
  * advertising blocked client-only tag patterns; empty value
- * removes the advert. */
+ * removes the advert.
+ *
+ * The message-tags spec writes entries WITHOUT the client-only '+'
+ * prefix ("*,-draft/react"); this fork's config has historically
+ * carried entries with it ("+draft/language").  Both name the same
+ * tag, so the sanitiser (ircd_clienttagdeny_isupport(), ircd_string.c)
+ * normalises each entry's single leading '+' away, applies the #600
+ * dedup, and trims spaces -- see that function's doc comment.  The
+ * 005 always ends up in spec form either way;
+ * ircd_clienttagdeny_match() (ircd_string.c) accepts both forms on
+ * the matching side.
+ *
+ * init_isupport() (s_user.c) calls the SAME sanitiser at boot and on
+ * every REHASH; this notify and that call are the only two places
+ * CLIENTTAGDENY reaches the 005, and both must agree. */
 static void
 set_isupport_clienttagdeny(void)
 {
-    /* #600: "Servers MUST NOT advertise the same tag twice in the
-     * list, negated or otherwise."  Sanitize the operator string:
-     * exact duplicates dropped; when a tag appears both negated and
-     * plain, only the negated form survives (matching the evaluator,
-     * where negation wins). */
     const char *deny_list = feature_str(FEAT_CLIENTTAGDENY);
     static char clean[BUFSIZE];
-    char work[BUFSIZE];
-    char haystack[BUFSIZE + 2];
-    char *saveptr = NULL;
-    char *tok;
 
-    if (!deny_list || !*deny_list) {
-        del_isupport("CLIENTTAGDENY");
-        return;
-    }
-
-    ircd_strncpy(work, deny_list, sizeof(work));
-    clean[0] = '\0';
-    for (tok = strtok_r(work, ",", &saveptr); tok;
-         tok = strtok_r(NULL, ",", &saveptr)) {
-        const char *name = (*tok == '-') ? tok + 1 : tok;
-        char probe_neg[520], probe_plain[520];
-        size_t cur;
-        if (!*name)
-            continue;
-        ircd_snprintf(0, probe_neg, sizeof(probe_neg), ",-%s,", name);
-        ircd_snprintf(0, probe_plain, sizeof(probe_plain), ",%s,", name);
-        ircd_snprintf(0, haystack, sizeof(haystack), ",%s,", clean);
-        if (strstr(haystack, probe_neg))
-            continue;   /* negated form already advertised */
-        if (strstr(haystack, probe_plain)) {
-            if (*tok == '-') {
-                /* plain form emitted earlier; negation must win */
-                char *hit = strstr(clean, probe_plain + 1);
-                while (hit && hit != clean && hit[-1] != ',')
-                    hit = strstr(hit + 1, probe_plain + 1);
-                if (hit && strlen(clean) + 2 < sizeof(clean)) {
-                    memmove(hit + 1, hit, strlen(hit) + 1);
-                    *hit = '-';
-                }
-            }
-            continue;
-        }
-        cur = strlen(clean);
-        if (cur + strlen(tok) + 2 >= sizeof(clean))
-            break;
-        if (cur) {
-            clean[cur++] = ',';
-            clean[cur] = '\0';
-        }
-        memcpy(clean + cur, tok, strlen(tok) + 1);
-    }
+    ircd_clienttagdeny_isupport(deny_list, clean, sizeof(clean));
 
     if (clean[0])
         add_isupport_s("CLIENTTAGDENY", clean);
@@ -566,6 +543,30 @@ feature_notify_compress_level(void)
     compress_set_level(feature_int(FEAT_COMPRESS_LEVEL));
 }
 #endif /* USE_ZSTD */
+
+/** P10_MESSAGE_TAGS changed (SET, RESET, REHASH).  What a server sends
+ * only at link time does not follow the change on links already up: the
+ * SERVER line's flag H, and the session id each client's N carried (a
+ * client introduced while this was FALSE has a different id on every
+ * peer, so a "!sessid" METADATA row for it is dropped there).  Tell the
+ * operator to relink.  Silent before the server is set up (the conf's
+ * first parse) and with no server link. */
+static void
+feature_notify_p10_message_tags(void)
+{
+  if (!cli_serv(&me) || !cli_serv(&me)->down)
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "P10_MESSAGE_TAGS changed to %s with server links up: SQUIT "
+            "and relink them (link-time flag H and session ids do not "
+            "follow the change)",
+            feature_bool(FEAT_P10_MESSAGE_TAGS) ? "TRUE" : "FALSE");
+  sendto_opmask_butone(0, SNO_NETWORK,
+                       "P10_MESSAGE_TAGS changed to %s with server links up; "
+                       "SQUIT and relink them (flag H and session ids are "
+                       "only exchanged at link time)",
+                       feature_bool(FEAT_P10_MESSAGE_TAGS) ? "TRUE" : "FALSE");
+}
 
 /* Forward declarations for mutual dependency */
 static void feature_notify_chathistory_caps(void);
@@ -605,8 +606,9 @@ feature_notify_cap_chathistory(void)
   }
 }
 
-/** Notify clients when a simple CAP feature flag changes (no parameters).
- * Helper macro to generate callbacks for caps without parameters.
+/** Notify clients when a simple CAP feature flag changes.
+ * Helper macro to generate callbacks for caps whose value, if any, is the
+ * stored one (send_cap_notify() adds it to CAP NEW).
  * Uses featname for C identifier (function name) and capname for the CAP string.
  */
 #define DEFINE_CAP_NOTIFY(capname, featname) \
@@ -623,6 +625,16 @@ static void feature_notify_cap_##featname(void) { \
 }
 
 /* Generate notify functions for simple caps (no parameters) */
+/** sasl: switching CAP_sasl changes what CAP LS says of sasl, and clients
+ * are told the difference from what they were last told (sasl_tell_now(),
+ * sasl_mechs.c).  Not during a configuration read: a rehash tells once,
+ * when everything it changed is in effect (sasl_tell_after_rehash()). */
+static void feature_notify_cap_sasl(void)
+{
+  if (!feature_conf_loading())
+    sasl_tell_now("CAP_sasl");
+}
+
 /** draft/authtoken: CAP NEW only makes sense with a configured service. */
 static void feature_notify_cap_draft_authtoken(void)
 {
@@ -634,6 +646,7 @@ static void feature_notify_cap_draft_authtoken(void)
 }
 
 DEFINE_CAP_NOTIFY("multi-prefix", multi_prefix)
+DEFINE_CAP_NOTIFY("draft/webpush", draft_webpush)
 DEFINE_CAP_NOTIFY("soju.im/search", soju_search)
 DEFINE_CAP_NOTIFY("userhost-in-names", userhost_in_names)
 DEFINE_CAP_NOTIFY("extended-join", extended_join)
@@ -658,11 +671,24 @@ DEFINE_CAP_NOTIFY("draft/event-playback", draft_event_playback)
 DEFINE_CAP_NOTIFY("draft/message-redaction", draft_message_redaction)
 DEFINE_CAP_NOTIFY("draft/read-marker", draft_read_marker)
 DEFINE_CAP_NOTIFY("draft/channel-rename", draft_channel_rename)
-DEFINE_CAP_NOTIFY("evilnet/channel-relocate", evilnet_channel_relocate)
+DEFINE_CAP_NOTIFY("evilnet.github.io/channel-relocate", evilnet_channel_relocate)
 DEFINE_CAP_NOTIFY("draft/metadata-2", draft_metadata_2)
-DEFINE_CAP_NOTIFY("draft/bouncer", draft_bouncer)
+DEFINE_CAP_NOTIFY("evilnet.github.io/persistence", evilnet_persistence)
 DEFINE_CAP_NOTIFY("draft/persistence", draft_persistence)
 DEFINE_CAP_NOTIFY("tls", tls)
+
+/** PERSISTENCE_DRAFT_EXTRAS: draft/persistence carries the extras' value
+ * only while the old names are kept working (N027).  While the cap is
+ * offered, cap-notify clients are told its new value (or that it has
+ * none); the caps' own hooks above send the stored value as well. */
+static void feature_notify_persistence_draft_extras(void)
+{
+  cap_set_value(CAP_DRAFT_PERSISTENCE,
+                feature_bool(FEAT_PERSISTENCE_DRAFT_EXTRAS)
+                ? PERSISTENCE_EXTRAS_VALUE : NULL);
+  if (feature_bool(FEAT_CAP_draft_persistence))
+    send_cap_notify("draft/persistence", 1, NULL);
+}
 
 /** Notify clients when STS feature flag changes.
  * STS has parameters: port, duration, and optionally preload.
@@ -726,6 +752,19 @@ feature_notify_strict_presence(void)
     return;
   }
   presence_backfill_now();
+}
+
+/** CHATHISTORY_REQUIRE_AUTH is an input of the storage rule's channel half
+ * (channel_store_open), which the receive windows read (W5 Task 13, R43):
+ * a SET, a RESET or a rehash re-decides every channel's window.  Before
+ * the server exists (conf parse, `ircd -k`) there is no channel and no
+ * window: nothing to do. */
+static void
+feature_notify_chathistory_require_auth(void)
+{
+  if (!cli_serv(&me))
+    return;
+  history_recv_recheck_all();
 }
 
 static void
@@ -867,6 +906,15 @@ feature_notify_bouncer_persist_interval(void)
   bounce_dirty_persist_restart_timer();
 }
 
+/** Handle FEAT_BOUNCER_RESTORE_CRASH_WINDOW change -- re-arm (or fire) the
+ * timer that marks this start settled for the crash-loop breaker.
+ */
+static void
+feature_notify_bouncer_restore_crash_window(void)
+{
+  bounce_restore_crash_window_changed();
+}
+
 #ifdef USE_LIBKC
 /** Handle FEAT_SASL_HEALTH_INTERVAL change — re-arm the Keycloak
  * health retry timer at the new cadence (no-op if Keycloak is healthy).
@@ -879,8 +927,9 @@ feature_notify_sasl_health_interval(void)
 #endif /* USE_LIBKC */
 
 #ifdef USE_LIBGIT2
-/** Handle FEAT_GITSYNC_ENABLE change — start or stop the periodic
- * gitsync timer to match the new value.
+/** Handle FEAT_GITSYNC_ENABLE change — start GitSync (its first sync a
+ * second later, from the event loop, then the periodic timer) or stop it
+ * to match the new value.  Starting a running GitSync does nothing.
  */
 static void
 feature_notify_gitsync_enable(void)
@@ -916,6 +965,28 @@ typedef int  (*feat_set_call)(struct Client* from, const char* const* fields, in
 typedef void (*feat_get_call)(struct Client* from, const char* const* fields, int count);
 /** Callback to notify of a feature's change. */
 typedef void (*feat_notify_call)(void);
+
+/** THREAD_POOL_SIZE or ASYNC_LOGGING changed on a running server (REHASH,
+ * SET).  Both are read once, at startup: say that the new value waits
+ * for a restart, rather than leave GET showing one that is not in force.
+ * Nothing while ircd.conf is first read (no server yet). */
+static void feature_notify_pool_size(void)
+{
+  if (cli_serv(&me))
+    log_write(LS_CONFIG, L_WARNING, 0, "THREAD_POOL_SIZE is read at "
+              "startup: %d takes effect at the next restart (%d workers "
+              "running)", feature_int(FEAT_THREAD_POOL_SIZE),
+              thread_pool_workers());
+}
+
+static void feature_notify_async_logging(void)
+{
+  if (cli_serv(&me))
+    log_write(LS_CONFIG, L_WARNING, 0, "ASYNC_LOGGING is read at startup: "
+              "%s takes effect at the next restart (async logging is %s)",
+              feature_bool(FEAT_ASYNC_LOGGING) ? "TRUE" : "FALSE",
+              log_async_available() ? "on" : "off");
+}
 /** Unmarks all sub-feature values prior to reading .conf. */
 typedef void (*feat_unmark_call)(void);
 /** Resets to defaults all currently unmarked values.
@@ -945,6 +1016,19 @@ typedef void (*feat_report_call)(struct Client* sptr, int marked);
 
 #define FEAT_READ   0x1000	/**< feature is read-only (for now, perhaps?) */
 
+/** SASL_REAUTH: what a logged-in SASL 3.2 client's re-authentication may
+ * do (sasl_reauth_mode(), sasl_auth.c). */
+static const char *const sasl_reauth_choices[] = { "any", "same", "refresh", NULL };
+
+/** Is \a value one of \a choices (case aside)? */
+static int feature_choice_ok(const char *const *choices, const char *value)
+{
+  for (; *choices; choices++)
+    if (!ircd_strcmp(*choices, value))
+      return 1;
+  return 0;
+}
+
 /** Declare a feature with custom behavior. */
 #define F_N(type, flags, set, reset, get, notify, unmark, mark, report)	      \
   { FEAT_ ## type, #type, FEAT_NONE | (flags), 0, 0, 0, 0,		      \
@@ -961,6 +1045,13 @@ typedef void (*feat_report_call)(struct Client* sptr, int marked);
 #define F_S(type, flags, v_str, notify)					      \
   { FEAT_ ## type, #type, FEAT_STR | (flags), 0, 0, 0, (v_str),		      \
     0, 0, 0, (notify), 0, 0, 0 }
+/** Declare a feature that takes one of a fixed set of string values
+ * (\a choices, NULL-terminated, compared without regard to case); any
+ * other value is refused as a bad value and the feature keeps the one it
+ * had. */
+#define F_SC(type, flags, v_str, notify, choices)			      \
+  { FEAT_ ## type, #type, FEAT_STR | (flags), 0, 0, 0, (v_str),		      \
+    0, 0, 0, (notify), 0, 0, 0, (choices) }
 /** Declare a feature as an alias for another feature. */
 #define F_A(type, alias)                                                      \
   { FEAT_ ## type, #type, FEAT_ALIAS, 0, FEAT_ ## alias, 0, 0,                \
@@ -982,6 +1073,8 @@ static struct FeatureDesc {
   feat_unmark_call unmark;  /**< unmark all feature change values */
   feat_mark_call   mark;    /**< reset to defaults all unchanged features */
   feat_report_call report;  /**< report feature values */
+  const char *const *choices; /**< the values a string may take (F_SC),
+                                   NULL for any */
 } features[] = {
   /* Misc. features */
   F_N(LOG, FEAT_MYOPER, feature_log_set, feature_log_reset, feature_log_get,
@@ -1050,8 +1143,8 @@ static struct FeatureDesc {
   F_I(TOS_SERVER, 0, 0x08, 0),
   F_I(TOS_CLIENT, 0, 0x08, 0),
   F_I(POLLS_PER_LOOP, 0, 200, 0),
-  F_I(THREAD_POOL_SIZE, 0, 4, 0),
-  F_B(ASYNC_LOGGING, 0, 0, 0),
+  F_I(THREAD_POOL_SIZE, 0, 4, feature_notify_pool_size),
+  F_B(ASYNC_LOGGING, 0, 0, feature_notify_async_logging),
   F_I(IRCD_RES_RETRIES, 0, 2, 0),
   F_I(IRCD_RES_TIMEOUT, 0, 4, 0),
   F_I(AUTH_TIMEOUT, 0, 9, 0),
@@ -1178,6 +1271,8 @@ static struct FeatureDesc {
   F_B(SASL_LOCAL, 0, 0, 0),
   F_S(SASL_LOCAL_MECHANISMS, 0, "PLAIN,OAUTHBEARER", 0),
   F_S(SASL_TRUSTED_AUTHZID, FEAT_NULL, 0, 0),
+  F_SC(SASL_REAUTH, 0, "any", 0, sasl_reauth_choices),
+  F_I(SASL_MAX_FAILURES, 0, 5, 0),
   F_S(KEYCLOAK_URL, 0, "", 0),
   F_S(KEYCLOAK_REALM, 0, "master", 0),
   F_S(KEYCLOAK_CLIENT_ID, 0, "", 0),
@@ -1305,7 +1400,7 @@ static struct FeatureDesc {
   F_B(CAP_extended_join, 0, 1, feature_notify_cap_extended_join),
   F_B(CAP_away_notify, 0, 1, feature_notify_cap_away_notify),
   F_B(CAP_account_notify, 0, 1, feature_notify_cap_account_notify),
-  F_B(CAP_sasl, 0, 1, 0),  /* SASL has special handling via services link */
+  F_B(CAP_sasl, 0, 1, feature_notify_cap_sasl),  /* told by sasl_tell_now() */
   F_B(CAP_cap_notify, 0, 1, feature_notify_cap_cap_notify),
   F_B(CAP_server_time, 0, 1, feature_notify_cap_server_time),
   F_B(CAP_echo_message, 0, 1, feature_notify_cap_echo_message),
@@ -1346,6 +1441,14 @@ static struct FeatureDesc {
    * bypass.  Defaults are meant for an exposed network -- the testnet bed
    * pins LIMIT/GLOBAL to 0 in its confs. */
   F_I(POSTREG_GRACE, 0, 20, 0),
+  /* Fake-lag pool (fakelag.c): POOL lag-seconds shared by the server,
+   * refilled over 60 s; for BORROW_TIME seconds after registration a
+   * logged-in client may draw on it once its POSTREG_GRACE is spent, and
+   * an account at most BORROW of them per ACCOUNT_TIME.  0 = off. */
+  F_I(FAKELAG_POOL, 0, 0, 0),
+  F_I(FAKELAG_BORROW, 0, 0, 0),
+  F_I(FAKELAG_BORROW_TIME, 0, 30, 0),
+  F_I(FAKELAG_ACCOUNT_TIME, 0, 60, 0),
   F_I(REGISTER_THROTTLE_LIMIT, 0, 3, 0),
   F_I(REGISTER_THROTTLE_PERIOD, 0, 3600, 0),
   F_I(REGISTER_THROTTLE_GLOBAL, 0, 60, 0),
@@ -1360,12 +1463,12 @@ static struct FeatureDesc {
   F_I(RELOCATE_GRACE, 0, 900, 0),
   F_B(CAP_draft_read_marker, 0, 0, feature_notify_cap_draft_read_marker),
   F_B(CAP_draft_channel_rename, 0, 0, feature_notify_cap_draft_channel_rename),
-  /* Advertised whenever the build supports it; the RENAME_CONSENT feature
-   * gates the relocation BEHAVIOR, not the cap -- negotiating this cap
-   * alone is harmless. */
+  /* Off by default: a CAP REQ for it is NAKed until this is TRUE.  The
+   * RENAME_CONSENT feature gates the relocation BEHAVIOR, not the cap --
+   * negotiating this cap alone is harmless. */
   F_B(CAP_evilnet_channel_relocate, 0, 0, feature_notify_cap_evilnet_channel_relocate),
   F_B(CAP_draft_metadata_2, 0, 0, feature_notify_cap_draft_metadata_2),
-  F_B(CAP_draft_webpush, 0, 0, 0),  /* webpush has special handling via VAPID key */
+  F_B(CAP_draft_webpush, 0, 0, feature_notify_cap_draft_webpush),  /* NEW also follows the VAPID key */
   /* draft/authtoken: advertised only while an Authtoken{} service exists */
   F_B(CAP_draft_authtoken, 0, 1, feature_notify_cap_draft_authtoken),
   F_I(AUTHTOKEN_EXPIRE, 0, 600, 0),   /* seconds a generated token stays valid */
@@ -1381,9 +1484,9 @@ static struct FeatureDesc {
   F_I(WEBPUSH_KEY_ROTATE, 0, 7776000, 0), /* 90 days between VAPID key rotations; 0 = never */
   F_I(WEBPUSH_IDLE, 0, 900, 0), /* a connection attends while it spoke within this many seconds; 0 = held/away only */
   F_I(WEBPUSH_MULTILINE_LINES, 0, 8, 0), /* lines of a multiline message pushed, one notification each; below 1 acts as 1, clamped to at most 64 */
-  F_I(METADATA_MAX_KEYS, 0, 20, 0),
-  F_I(METADATA_MAX_VALUE_BYTES, 0, 300, 0),  /* Limited by 512-byte IRC message size */
-  F_I(METADATA_MAX_SUBS, 0, 50, 0),
+  F_I(METADATA_MAX_KEYS, 0, 20, feature_notify_metadata_capvalue),  /* A user's or channel's own keys; mode-synced, IRCv3-registry and draft/persistence/ keys stand outside it, and draft/metadata-2's max-keys adds those a client may set on itself (metadata_max_keys_total). The writing server's: a peer's row is applied whatever this says (metadata.c metadata_key_ceiling) */
+  F_I(METADATA_MAX_VALUE_BYTES, 0, 300, feature_notify_metadata_capvalue),  /* A client SET is also refused when its 761 line could pass 510 bytes (m_metadata.c metadata_value_fits_line): 300 fits a user's key of up to 63 bytes set public */
+  F_I(METADATA_MAX_SUBS, 0, 50, feature_notify_metadata_capvalue),
   F_I(METADATA_RATE_LIMIT, 0, 10, 0),
   F_I(REDACT_WINDOW, 0, 300, 0),
   F_I(REDACT_OPER_WINDOW, 0, 0, 0),
@@ -1396,8 +1499,8 @@ static struct FeatureDesc {
   F_I(CHATHISTORY_DB_SYNC_INTERVAL, 0, 10, 0),      /* seconds between syncs when nosync enabled */
   F_I(CHATHISTORY_RETENTION, 0, 7, feature_notify_chathistory_retention),
   F_B(CHATHISTORY_FEDERATION, 0, 1, 0),
+  F_B(CHATHISTORY_FED_CHILDREN, 0, 1, 0),   /* A federated channel page asks K-capable stores for its rows' children (CH Q K) and advertises K on CH A S at the next link; answers K regardless (W5 Task 14) */
   F_I(CHATHISTORY_TIMEOUT, 0, 5, 0),
-  F_B(CHATHISTORY_STRICT_TIMESTAMPS, 0, 0, 0),
   F_B(CHATHISTORY_STORE, 0, 1, feature_notify_chathistory_caps),   /* CHATHISTORYRETENTION token follows the store */
   F_B(CHATHISTORY_WRITE_FORWARD, 0, 1, 0),
   F_B(CHATHISTORY_STORE_REGISTERED, 0, 1, 0),
@@ -1410,9 +1513,10 @@ static struct FeatureDesc {
   F_B(CHATHISTORY_USER_QUOTA, 0, 1, 0),      /* Enable per-user quotas */
   F_I(CHATHISTORY_USER_QUOTA_PCT, 0, 10, 0), /* Max % of channel history per user */
   F_I(CHATHISTORY_TRIM_SLICE_MS, 0, 15, feature_notify_chathistory_trim_slice_ms),  /* Main-loop ms one trim slice may take (clamped 1..1000) */
-  F_B(CHATHISTORY_REQUIRE_AUTH, 0, 0, 0),   /* Require auth for channel history (non-+H) — default off so unauthed/ephemeral clients can use CHATHISTORY out of the box; Afternet sets this to 1 in ircd.conf */
+  F_B(CHATHISTORY_REQUIRE_AUTH, 0, 0, feature_notify_chathistory_require_auth),   /* Require auth for channel history (non-+H) — default off so unauthed/ephemeral clients can use CHATHISTORY out of the box; Afternet sets this to 1 in ircd.conf */
   F_B(CHATHISTORY_STRICT_PRESENCE, 0, 0, feature_notify_strict_presence), /* Filter chathistory to caller's presence windows (strict mode) */
   F_I(CHATHISTORY_PRESENCE_MAX_INTERVALS, 0, 64, 0), /* Per-(anchor,channel) cap on retained presence intervals; oldest evicted FIFO when exceeded */
+  F_I(CHATHISTORY_PRESENCE_SYNC_SLICE, 0, 2000, 0), /* Link-time presence sync: PN lines per one-second slice (whole records; below 1 counts as 1); a slice also stops while the link's sendq is over half full */
   F_I(EPHEMERAL_HISTORY_BYTES, 0, 65536, 0), /* Per-Client byte cap on the ephemeral↔ephemeral PM ring (64KB default) */
   F_I(MULTILINE_MAX_BYTES, 0, 16384, feature_notify_multiline),
   F_I(MULTILINE_MAX_LINES, 0, 100, feature_notify_multiline),
@@ -1440,7 +1544,7 @@ static struct FeatureDesc {
   F_S(WEBSOCKET_ORIGIN, 0, "", 0),
   F_I(WEBSOCKET_PING_INTERVAL, 0, 30, 0),
   F_B(MSGID, 0, 1, 0),
-  F_B(P10_MESSAGE_TAGS, 0, 0, 0),
+  F_B(P10_MESSAGE_TAGS, 0, 1, feature_notify_p10_message_tags),
   F_S(AWAY_STAR_MSG, FEAT_NULL, "Away", 0),
   F_I(HLC_MAX_FORWARD_MS, 0, 60000, 0),
   F_I(AWAY_THROTTLE, 0, 0, 0),
@@ -1450,7 +1554,8 @@ static struct FeatureDesc {
   F_B(METADATA_DB_NORDAHEAD, 0, 1, 0),
   F_I(METADATA_CACHE_TTL, 0, 14400, 0),
   F_I(METADATA_PURGE_FREQUENCY, 0, 3600, feature_notify_metadata_purge_frequency),
-  F_I(METADATA_TOMBSTONE_TTL, 0, 2592000, 0), /* 30 days; a D clock row older than this is purged */
+  F_I(METADATA_TOMBSTONE_TTL, 0, 2592000, 0), /* 30 days; a D clock row older than this and than STALE_AFTER is purged */
+  F_I(STALE_AFTER, 0, 1209600, 0), /* 14 days; read through stale_limit() */
 #ifdef USE_ZSTD
   F_I(COMPRESS_THRESHOLD, 0, 256, feature_notify_compress_threshold),
   F_I(COMPRESS_LEVEL, 0, 3, feature_notify_compress_level),
@@ -1470,7 +1575,10 @@ static struct FeatureDesc {
   F_I(BOUNCER_HOLD_DECAY_PERCENT, 0, 50, 0), /* decay starts at 50% of hold */
   F_B(BOUNCER_PERSIST, 0, 0, 0),             /* persist sessions across restarts */
   F_I(BOUNCER_PERSIST_INTERVAL, 0, 5, feature_notify_bouncer_persist_interval), /* periodic persist interval (seconds) */
-  F_B(CAP_draft_bouncer, 0, 1, feature_notify_cap_draft_bouncer),
+  F_I(BOUNCER_RESTORE_CRASH_WINDOW, 0, 600, feature_notify_bouncer_restore_crash_window), /* a start that dies sooner after restoring sessions does not get them back at the next (seconds; 0: off) */
+  F_B(CAP_evilnet_persistence, 0, 1, feature_notify_cap_evilnet_persistence),
+  F_B(CAP_draft_bouncer, 0, 0, 0),   /* obsolete: draft/bouncer is gone (N027); nothing reads it */
+  F_B(PERSISTENCE_DRAFT_EXTRAS, 0, 0, feature_notify_persistence_draft_extras),
   F_B(CAP_draft_persistence, 0, 1, feature_notify_cap_draft_persistence),
   F_I(HISTORY_MAP_SIZE_MB, 0, 1024, 0),
 #ifdef USE_SSL
@@ -1501,6 +1609,7 @@ static struct FeatureDesc {
   F_B(NATIVE_DNSBL, 0, 0, 0),
   F_I(DNSBL_TIMEOUT, 0, 5, 0),
   F_I(DNSBL_CACHETIME, 0, 86400, 0),
+  F_I(DNSBL_CACHEMAX, 0, 16384, 0),
   F_S(DNSBL_BLOCKMSG, 0, "Your IP is listed in a DNS blacklist", 0),
 
 #ifdef USE_LIBGIT2
@@ -1512,6 +1621,9 @@ static struct FeatureDesc {
   F_B(GITSYNC_ENABLE, 0, 0, 0),
   F_I(GITSYNC_INTERVAL, 0, 300, 0),
 #endif
+  F_I(GITSYNC_CONNECT_TIMEOUT, 0, 5, 0),  /* seconds to connect; 0 = system */
+  F_I(GITSYNC_TIMEOUT, 0, 10, 0),         /* seconds a read/write may wait */
+  F_S(GITSYNC_CA_FILE, 0, "", 0),         /* CAs an HTTPS remote may use */
   F_S(GITSYNC_REPOSITORY, 0, "", 0),
   F_S(GITSYNC_BRANCH, 0, "master", 0),
   F_S(GITSYNC_SSH_KEY, 0, "", 0),
@@ -1609,8 +1721,12 @@ feature_set(struct Client* from, const char* const* fields, int count)
 	  feat->flags |= FEAT_MARK;
 	else /* i < 0 */
 	  feat->flags &= ~FEAT_MARK;
-	break;
       }
+      /* A handler's 0 leaves the mark alone.  Falling through to
+       * FEAT_INT read the value as a number and cleared the mark, so a
+       * LOG subsystem line cleared the mark of a default facility set
+       * before it (log_feature_mark()). */
+      break;
 
     case FEAT_INT: /* an integer value */
       tmp = feat->v_int; /* detect changes... */
@@ -1619,7 +1735,18 @@ feature_set(struct Client* from, const char* const* fields, int count)
 	feat->v_int = feat->def_int;
 	feat->flags &= ~FEAT_MARK;
       } else { /* ok, figure out the value and whether to mark it */
-	feat->v_int = strtoul(fields[1], 0, 0);
+	if (!ircd_strtoint(fields[1], &feat->v_int)) {
+	  /* The value stays as it was.  Reading ircd.conf, feature_unmark()
+	   * has cleared every mark, and feature_mark() would put an unmarked
+	   * feature back to its default: keep the mark for a kept value. */
+	  if (feat->v_int != feat->def_int)
+	    feat->flags |= FEAT_MARK;
+	  if (from) /* report an error... */
+	    return send_reply(from, ERR_BADFEATVALUE, fields[1], feat->type);
+	  log_write(LS_CONFIG, L_ERROR, 0, "Bad value \"%s\" for feature %s",
+		    fields[1], feat->type);
+	  return 0;
+	}
 	if (feat->v_int == feat->def_int)
 	  feat->flags &= ~FEAT_MARK;
 	else
@@ -1647,9 +1774,13 @@ feature_set(struct Client* from, const char* const* fields, int count)
 		 (strlen(fields[1]) >= 2 &&
 		  !ircd_strncmp(fields[1], "OFF", strlen(fields[1]))))
 	  feat->v_int = 0;
-	else if (from) /* report an error... */
-	  return send_reply(from, ERR_BADFEATVALUE, fields[1], feat->type);
 	else {
+	  /* The value stays as it was, and keeps its mark, as for a refused
+	   * integer (FEAT_INT above). */
+	  if (feat->v_int != feat->def_int)
+	    feat->flags |= FEAT_MARK;
+	  if (from) /* report an error... */
+	    return send_reply(from, ERR_BADFEATVALUE, fields[1], feat->type);
 	  log_write(LS_CONFIG, L_ERROR, 0, "Bad value \"%s\" for feature %s",
 		    fields[1], feat->type);
 	  return 0;
@@ -1679,6 +1810,19 @@ feature_set(struct Client* from, const char* const* fields, int count)
 		    feat->type);
 	  return 0;
 	}
+      }
+
+      /* One of a fixed set of values (F_SC): anything else is refused and
+       * the feature keeps the value it had -- at a rehash too, where an
+       * unmarked feature would fall back to its default (feature_mark()). */
+      if (t_str && feat->choices && !feature_choice_ok(feat->choices, t_str)) {
+	if (feat->v_str != feat->def_str)
+	  feat->flags |= FEAT_MARK;
+	if (from)
+	  return send_reply(from, ERR_BADFEATVALUE, t_str, feat->type);
+	log_write(LS_CONFIG, L_ERROR, 0, "Bad value \"%s\" for feature %s",
+		  t_str, feat->type);
+	return 0;
       }
 
       if (t_str == feat->def_str ||
@@ -2015,10 +2159,20 @@ feature_report(struct Client* to, const struct StatDesc* sd, char* param)
 int
 feature_int(enum Feature feat)
 {
+  assert_main_thread();
   assert(features[feat].feat == feat);
   assert((features[feat].flags & FEAT_MASK) == FEAT_INT);
 
   return features[feat].v_int;
+}
+
+/** The stale-data limit, in seconds: STALE_AFTER, never below
+ * STALE_LIMIT_MIN.  Every reader of the setting reads it here.
+ */
+time_t
+stale_limit(void)
+{
+  return stale_limit_clamp(feature_int(FEAT_STALE_AFTER));
 }
 
 /** Return a feature's boolean value.
@@ -2028,6 +2182,7 @@ feature_int(enum Feature feat)
 int
 feature_bool(enum Feature feat)
 {
+  assert_main_thread();
   assert(feat <= FEAT_LAST_F);
   if (FEAT_LAST_F < feat)
     return 0;
@@ -2044,6 +2199,7 @@ feature_bool(enum Feature feat)
 const char *
 feature_str(enum Feature feat)
 {
+  assert_main_thread();
   assert(features[feat].feat == feat);
   assert((features[feat].flags & FEAT_MASK) == FEAT_STR);
 

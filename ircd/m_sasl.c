@@ -101,8 +101,59 @@
 #include "s_user.h"
 #include "metadata.h"
 #include "sasl_auth.h"
+#include "sasl_turn.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
+
+/** End a relayed exchange that did not log \a acptr in (services failed
+ * or aborted it, or its answer was refused): its agent, cookie and timer
+ * go, and registration, if the exchange held it, goes on.  Its result
+ * (whether acptr survived registration) is not for the caller: the line
+ * came from a server link, which must not be told CPTR_KILLED, and nothing
+ * may touch acptr afterwards. */
+static void sasl_relay_end(struct Client *acptr)
+{
+  if ((cli_saslagent(acptr) != NULL) && cli_saslagentref(cli_saslagent(acptr)))
+    cli_saslagentref(cli_saslagent(acptr))--;
+  cli_saslagent(acptr) = NULL;
+  EndSASLExchange(acptr);
+  if (t_active(&cli_sasltimeout(acptr)))
+    timer_del(&cli_sasltimeout(acptr));
+
+  if (cli_auth(acptr))
+    auth_sasl_done(cli_auth(acptr));
+}
+
+/** Is \a list fit for the sasl= cap value: comma-separated entries that
+ * are each a mechanism name (sasl_mechanism_name_ok(): RFC 4422's
+ * characters, no empty entry), short enough to be stored whole?  It is the
+ * trailing parameter of "SASL * * M", goes into every client's CAP LS line
+ * as it is, and AUTHENTICATE takes its entries as names
+ * (sasl_mechanism_listed()).  The empty list is fit: it withdraws the
+ * list (sasl_mechanisms_announced()). */
+static int sasl_mech_list_clean(const char *list)
+{
+  char name[SASL_MECHANISM_NAME_MAX + 1];
+  const char *p = list;
+
+  if (!*list)
+    return 1;
+  if (strlen(list) > SASL_MECHS_LEN - 2)
+    return 0;
+  for (;;) {
+    size_t len = strcspn(p, ",");
+
+    if (len == 0 || len > SASL_MECHANISM_NAME_MAX)
+      return 0;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    if (!sasl_mechanism_name_ok(name))
+      return 0;
+    if (p[len] == '\0')
+      return 1;
+    p += len + 1;
+  }
+}
 
 int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
@@ -125,10 +176,26 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     ext = parv[5];
 
   if (!strcmp(parv[1], "*")) {
-    /* Network-wide forms are relayed as-is.  (The old "SASL * * M
-     * :<mechanisms>" list broadcast was emitted only by an abandoned X3
-     * branch; the advertised sasl= value is per-node config, see
-     * sasl_local_mechanisms() and the iauth mechanism cache.) */
+    /* Network-wide forms are relayed as-is.  "SASL * * M :<mechanisms>"
+     * is the list services announce (and re-send when servers link); it
+     * is stored here for the sasl= cap value (see cap_sasl_mechanisms())
+     * and relayed like the rest.  A list that is not comma-separated
+     * mechanism names, or too long to store whole, is relayed only, and
+     * logged once until a good list comes. */
+    if (!strcmp(token, "*") && reply[0] == 'M' && reply[1] == '\0') {
+      static int warned;
+
+      if (sasl_mech_list_clean(data)) {
+        sasl_mechanisms_announced(data);
+        warned = 0;
+      } else if (!warned) {
+        warned = 1;
+        log_write(LS_SYSTEM, L_WARNING, 0, "SASL mechanism list from %C "
+                  "is not comma-separated mechanism names that fit: not "
+                  "stored", sptr);
+      }
+    }
+
     if (ext != NULL)
       sendcmdto_serv_butone(sptr, CMD_SASL, cptr, "* %s %s %s :%s",
                                    token, reply, data, ext);
@@ -177,6 +244,17 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   fd = atoi(fdstr);
   cookie = atoi(cookiestr);
+
+  /* This server never issues a cookie of 0 (m_authenticate(),
+   * sasl_start() draw again until it is not); 0 is what a client with no
+   * exchange in flight has -- never authenticated, done, aborted, a
+   * server link -- so a reply saying 0 (or anything atoi() reads as 0)
+   * names nobody. */
+  if (!cookie) {
+    log_write(LS_DEBUG, L_DEBUG, 0, "SASL: Reply with cookie 0 for fd %u "
+              "ignored (from %C)", fd, sptr);
+    return 0;
+  }
 
   /* Bounds-check the wire-supplied fd before indexing.  LocalClientArray is
    * [MAXCONNECTIONS], indexed by raw socket fd; os_set_fdlimit() caps real
@@ -238,42 +316,104 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   }
 
   if (reply[0] == 'C') {
-    sendrawto_one(acptr, MSG_AUTHENTICATE " %s", data);
+    /* services answered (sasl_relay_challenge(): whose turn it is) */
+    sasl_relay_challenge(acptr, data);
     return 0;
   } else if (reply[0] == 'L') {
-    /* Store account name and creation time for sasl_complete_login() on D S.
-     * No timestamp in the reply: none, not an earlier attempt's. */
-    cli_saslacccreate(acptr) = (parc > 5) ? atoi(parv[5]) : 0;
-    ircd_strncpy(cli_saslaccount(acptr), data, ACCOUNTLEN + 1);
+    /* A logged-in client's re-authentication that services answer with an
+     * account it may not take (SASL_REAUTH: another account under refresh
+     * or same, or for a bouncer session's connection) is refused here, as
+     * soon as the account is known and before anything of it is kept: the
+     * client keeps its login and its record (sasl_reauth_refused(), the
+     * rule sasl_login_apply() applies to every tier, and applies again at
+     * the D S).  The exchange ends; the D S that follows finds no cookie
+     * and reaches nobody, and services announce nothing for it. */
+    if (sasl_reauth_refused(acptr, data, NULL)) {
+      sasl_relay_end(acptr);
+      return 0;
+    }
+    /* The account (and creation time) services name for this exchange,
+     * kept for its D S (sasl_complete_login()).  Not the login identity
+     * yet: that is the success's to set, and a REGISTER login landing
+     * before it (draft/account-registration: the two may overlap) writes
+     * the identity meanwhile.  No timestamp in the reply: none, not an
+     * earlier attempt's. */
+    ircd_strncpy(cli_saslnamed(acptr), data, sizeof(cli_saslnamed(acptr)));
+    cli_saslnamedts(acptr) = (parc > 5) ? atoi(parv[5]) : 0;
   } else if (reply[0] == 'D') {
     if (data[0] == 'S') {
-      /* Success — use shared login completion function */
-      sasl_complete_login(acptr, cli_saslaccount(acptr), cli_saslacccreate(acptr), NULL, 0);   /* the wire from X3 carries no id */
+      /* Success — use shared login completion function, as the account
+       * services named in L (no id: the wire from X3 carries none), else,
+       * with no L, the identity as it stands, whole -- its name, timestamp,
+       * Keycloak id and its mark: a second exchange beside a login keeps
+       * that login exactly as it was, never its name without its id.  Its
+       * result says whether acptr survived the registration it resumed;
+       * cptr is the server link, so it must not be returned from here, and
+       * nothing touches acptr after it. */
+      char named[ACCOUNTLEN + 1];
+      char named_id[ACCOUNT_ID_LEN + 1] = "";
+      time_t named_ts = cli_saslnamedts(acptr);
+      int named_live = 0;
+
+      if (cli_saslnamed(acptr)[0])
+        ircd_strncpy(named, cli_saslnamed(acptr), sizeof(named));
+      else {
+        ircd_strncpy(named, cli_saslaccount(acptr), sizeof(named));
+        named_ts = cli_saslacccreate(acptr);
+        ircd_strncpy(named_id, cli_saslkcid(acptr), sizeof(named_id));
+        named_live = cli_saslkcidlive(acptr);
+      }
+      cli_saslnamed(acptr)[0] = '\0';
+      cli_saslnamedts(acptr) = 0;
+      sasl_complete_login(acptr, named, named_ts,
+                          named_id[0] ? named_id : NULL, named_live);
       return 0;
     } else if (data[0] == 'F') {
+      sasl_failure_count(acptr);       /* services failed it: counted */
       send_reply(acptr, ERR_SASLFAIL, "");
     } else if (data[0] == 'A') {
       send_reply(acptr, ERR_SASLABORTED);
     }
     /* Cleanup for failure/abort cases (success cleanup is in sasl_complete_login) */
-    if ((cli_saslagent(acptr) != NULL) && cli_saslagentref(cli_saslagent(acptr)))
-      cli_saslagentref(cli_saslagent(acptr))--;
-    cli_saslagent(acptr) = NULL;
-    cli_saslcookie(acptr) = 0;
-    cli_saslstart(acptr) = 0;
-    if (t_active(&cli_sasltimeout(acptr)))
-      timer_del(&cli_sasltimeout(acptr));
-
-    /* Unblock registration if SASL was holding it.  The result says
-     * whether acptr survived registration; cptr is the server link,
-     * so it must not be returned from here. */
-    if (cli_auth(acptr))
-      auth_sasl_done(cli_auth(acptr));
+    sasl_relay_end(acptr);
     return 0;
-  } else if (reply[0] == 'M')
-    return send_reply(acptr, ERR_SASLMECHS, data);
+  } else if (reply[0] == 'M') {
+    /* RPL_SASLMECHS lists what the sasl capability advertises, not the
+     * services' own list: with the local Keycloak tier the two differ
+     * (sasl=PLAIN,OAUTHBEARER,SCRAM-SHA-256 against services' PLAIN), and a
+     * client that rebuilds its list from 908 would drop working
+     * mechanisms.  Services' list only when the capability has none. */
+    const char *mechs = cap_sasl_mechanisms();
+    send_reply(acptr, ERR_SASLMECHS, mechs ? mechs : data);
+    /* A 908 answers a mechanism services do not offer: the exchange
+     * cannot go on.  It ends now, with its 904, as a D F ends it -- not at
+     * the SASL timeout, which a services implementation that sends M
+     * alone would leave it to (registration held all that time).  The D F
+     * services send after it finds no cookie and reaches nobody. */
+    send_reply(acptr, ERR_SASLFAIL, "");
+    sasl_relay_end(acptr);
+    return 0;
+  }
 
   return 0;
+}
+
+/** Pass a challenge line from services (SASL ... C) or IAuth (its SASL
+ * challenge, s_auth.c) on to our client \a cptr.  The exchange is the
+ * client's turn (SASL_MAX_FAILURES: a timeout from here is the client's)
+ * once no line of its is left unanswered -- a client that sent its
+ * response before this challenge (pipelined credentials) still waits for
+ * the backend's answer to it.  A challenge of 400 bytes or more comes in
+ * several lines: its last one hands the turn over.
+ * @param[in] cptr Our client.
+ * @param[in] data The challenge line.
+ */
+void sasl_relay_challenge(struct Client *cptr, const char *data)
+{
+  sendrawto_one(cptr, MSG_AUTHENTICATE " %s", data);
+  if (sasl_line_ends_message(data)
+      && sasl_turn_challenge_in(&con_sasl_unanswered(cli_connect(cptr))))
+    con_sasl_xflags(cli_connect(cptr)) |= SASLX_CLIENTTURN;
 }
 
 int abort_sasl(struct Client* cptr, int timeout) {
@@ -282,7 +422,10 @@ int abort_sasl(struct Client* cptr, int timeout) {
   if (t_active(&cli_sasltimeout(cptr)))
     timer_del(&cli_sasltimeout(cptr));
 
-  if (!cli_saslcookie(cptr) || IsSASLComplete(cptr))
+  /* Nothing in flight, or the exchange completed (a cookie left with the
+   * flag: none since an IAuth success drops its own).  A REGISTER login meanwhile completes no exchange: one
+   * still in flight is aborted, and its timeout fires (IsSASLExchangeDone). */
+  if (!cli_saslcookie(cptr) || IsSASLExchangeDone(cptr))
     return 0;
 
   /* Look up the target server */
@@ -300,10 +443,11 @@ int abort_sasl(struct Client* cptr, int timeout) {
     acptr = NULL;
   }
 
-  if (timeout)
+  if (timeout == SASL_ABORT_REPLY_TIMEOUT)
     send_reply(cptr, ERR_SASLFAIL, ": request timed out");
-  else
+  else if (timeout == SASL_ABORT_REPLY_ABORTED)
     send_reply(cptr, ERR_SASLABORTED);
+  /* SASL_ABORT_REPLY_NONE: the caller has answered the client already. */
 
   if (acptr)
     sendcmdto_one(&me, CMD_SASL, acptr, "%C %C!%u.%u D A", acptr,
@@ -315,8 +459,7 @@ int abort_sasl(struct Client* cptr, int timeout) {
   if ((cli_saslagent(cptr)!= NULL) && cli_saslagentref(cli_saslagent(cptr)))
     cli_saslagentref(cli_saslagent(cptr))--;
   cli_saslagent(cptr) = NULL;
-  cli_saslcookie(cptr) = 0;
-  cli_saslstart(cptr) = 0;
+  EndSASLExchange(cptr);
 
   /* Drop the registration hold.  Do not resume registration from
    * here: auth_complete_sasl() calls this from inside

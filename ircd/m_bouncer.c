@@ -105,7 +105,7 @@ static int bouncer_token(struct Client *sptr)
   bounce_broadcast(session, 'A', cli_yxx(sptr));
 
   /* Send token to client */
-  sendrawto_one(sptr, ":%s %d %s %s :%s",
+  sendrawto_one_answer(sptr, ":%s %d %s %s :%s",
                 cli_name(&me), RPL_BOUNCETOKEN, cli_name(sptr),
                 session->hs_sessid, session->hs_token);
 
@@ -217,6 +217,11 @@ static int bouncer_resume(struct Client *sptr, const char *token)
   send_note(sptr, "BOUNCER", "SESSION_RESUMED", session->hs_sessid,
             "Session resumed");
 
+  /* The line's answer ends here (its deferred labeled batch, m_bouncer()):
+   * the catch-up below is not part of it, and its pages may pause on the
+   * sendQ and outlive the line -- as on the registration and attach paths. */
+  labeled_batch_end(sptr);
+
   /* Async auto-replay for clients without draft/chathistory, gated
    * by PERSISTENCE REPLAY (account-global or active-profile). */
   if ((!CapOwnHas(sptr, CAP_DRAFT_CHATHISTORY)
@@ -273,7 +278,7 @@ static void bouncer_listsessions_emit(struct Client *sptr,
                   s->hs_alias_count);
   }
 
-  sendrawto_one(sptr, ":%s %d %s %s",
+  sendrawto_one_answer(sptr, ":%s %d %s %s",
                 cli_name(&me), RPL_BOUNCERSESSION, cli_name(sptr),
                 info);
 }
@@ -313,7 +318,7 @@ static int bouncer_listsessions(struct Client *sptr, int parc, char *parv[])
       return 0;
     }
     bounce_walk_sessions(bouncer_listsessions_walker, sptr);
-    sendrawto_one(sptr, ":%s %d %s :End of session list (all sessions)",
+    sendrawto_one_answer(sptr, ":%s %d %s :End of session list (all sessions)",
                   cli_name(&me), RPL_BOUNCERSETTINGS, cli_name(sptr));
     return 0;
   }
@@ -326,7 +331,7 @@ static int bouncer_listsessions(struct Client *sptr, int parc, char *parv[])
 
   as = bounce_find_by_account(cli_account(sptr));
   if (!as || as->as_count == 0) {
-    sendrawto_one(sptr, ":%s %d %s :No active sessions",
+    sendrawto_one_answer(sptr, ":%s %d %s :No active sessions",
                   cli_name(&me), RPL_BOUNCERSETTINGS, cli_name(sptr));
     return 0;
   }
@@ -391,6 +396,7 @@ static void bouncer_status_recount(struct Client *sptr)
   struct Client *srv;
   struct bounce_counts held;
   unsigned long r_clients = 0, r_local = 0, r_local_ann = 0, r_ann = 0;
+  unsigned long r_alias = 0;
   unsigned long servers_drift = 0;
   unsigned int servers_off = 0;
   char buf[400];
@@ -404,6 +410,7 @@ static void bouncer_status_recount(struct Client *sptr)
     r_local += held.local_clients;
     r_local_ann += held.local_announced;
     r_ann += held.announced;
+    r_alias += held.local_aliases;
   }
 
   for (srv = GlobalClientList; srv; srv = cli_next(srv)) {
@@ -444,6 +451,12 @@ static void bouncer_status_recount(struct Client *sptr)
                 UserStats.clients, r_clients, UserStats.local_clients, r_local,
                 UserStats.local_announced_clients, r_local_ann,
                 UserStats.announced_clients, r_ann);
+  send_note(sptr, "BOUNCER", "STATUS", "recount", buf);
+
+  ircd_snprintf(0, buf, sizeof(buf), "recount local_aliases_drift=%ld "
+                "(local_aliases=%u/%lu)",
+                (long)UserStats.local_aliases - (long)r_alias,
+                UserStats.local_aliases, r_alias);
   send_note(sptr, "BOUNCER", "STATUS", "recount", buf);
 }
 
@@ -905,6 +918,9 @@ static int bouncer_set(struct Client *sptr, int parc, char *parv[])
                     "Value must be 'on' or 'off'");
           return 0;
         }
+        /* The override is persisted, and a live session's record stamp
+         * reads it (bounce_record_stamp()): written at the next tick. */
+        bounce_session_mark_dirty(s);
         send_note(sptr, "BOUNCER", "SETTINGS_UPDATED", parv[3],
                   "Session preference updated");
         return 0;
@@ -962,7 +978,7 @@ static int bouncer_settings(struct Client *sptr)
 
   count = bounce_count(cli_account(sptr));
 
-  sendrawto_one(sptr, ":%s %d %s :hold=%s(%s) sessions=%d max=%d hold_time=%d",
+  sendrawto_one_answer(sptr, ":%s %d %s :hold=%s(%s) sessions=%d max=%d hold_time=%d",
                 cli_name(&me), RPL_BOUNCERSETTINGS, cli_name(sptr),
                 hold ? "on" : "off", hold_src,
                 count,
@@ -1125,7 +1141,7 @@ static int bouncer_info(struct Client *sptr)
                       s->hs_sessid);
       }
 
-      sendrawto_one(sptr, ":%s %d %s :%s",
+      sendrawto_one_answer(sptr, ":%s %d %s :%s",
                     cli_name(&me), RPL_BOUNCERSETTINGS, cli_name(sptr),
                     info);
     }
@@ -1135,7 +1151,7 @@ static int bouncer_info(struct Client *sptr)
     ircd_snprintf(0, info, sizeof(info),
                   "state=none hold=%s(%s)",
                   hold ? "on" : "off", hold_src);
-    sendrawto_one(sptr, ":%s %d %s :%s",
+    sendrawto_one_answer(sptr, ":%s %d %s :%s",
                   cli_name(&me), RPL_BOUNCERSETTINGS, cli_name(sptr),
                   info);
   }
@@ -1361,6 +1377,14 @@ int m_bouncer(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   subcmd = parv[1];
+
+  /* labeled-response: one labeled answer, whatever the subcommand sends
+   * (INFO, LISTCLIENTS, HISTORY and HELP answer with several NOTEs; SET
+   * HOLD on may join the account's session and send its channel state --
+   * a draft/persistence batch among other lines; RESUME the same): one
+   * line carries the label, several are one labeled batch, none is ACKed
+   * -- counted as they go out (labeled_batch_defer()). */
+  labeled_batch_defer(sptr);
 
   /* --- User-facing commands --- */
 
